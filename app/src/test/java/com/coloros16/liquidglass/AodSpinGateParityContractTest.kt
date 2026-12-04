@@ -1,6 +1,7 @@
 package com.coloros16.liquidglass
 
 import com.coloros16.liquidglass.engine.AodSpinGate
+import com.coloros16.liquidglass.engine.PhotoStyleMotion
 import com.coloros16.liquidglass.engine.SailLensMotion
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.TransitionEdge
@@ -16,7 +17,7 @@ import java.io.File
  * 镜片自转门契约：门控只有一份，预览与 hook 都走它。
  *
  * 治的缺陷是 hook 侧只看动态总闸不看款式与边 —— 照片类会吃到镜片自转角、
- * 锁屏/桌面静止态与收缩边仍在转，而预览侧这三处都不转。
+ * 锁屏/桌面静止态仍在转；收缩边按 650ms 加速，离场边维持满速。
  */
 class AodSpinGateParityContractTest {
 
@@ -81,26 +82,62 @@ class AodSpinGateParityContractTest {
         assertFalse(AodSpinGate.active(true, true, SceneState.HOME, null))
     }
 
-    /** 只有从息屏出发的两条展开边转，其余四边冻结。 */
+    /** 含息屏的四条边都转；锁屏↔桌面两条边冻结（那条路径上镜片不可见）。 */
     @Test
-    fun onlyExpandEdgesSpin() {
+    fun allAodEdgesSpin() {
         val spinning = TransitionEdge.entries.filter {
             AodSpinGate.active(true, true, SceneState.AOD, it)
         }
         assertEquals(
-            listOf(TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME),
+            listOf(
+                TransitionEdge.AOD_TO_LOCK,
+                TransitionEdge.LOCK_TO_AOD,
+                TransitionEdge.AOD_TO_HOME,
+                TransitionEdge.HOME_TO_AOD,
+            ),
             spinning,
         )
     }
 
-    /** 展开边判定不看当前静止态：播放期 state 是起点面，两边都必须放行。 */
+    /** 边判定不看当前静止态：播放期 state 是起点面，四条边都必须放行。 */
     @Test
-    fun expandEdgesIndependentOfStateArgument() {
+    fun aodEdgesIndependentOfStateArgument() {
         for (state in SceneState.entries) {
             assertTrue(AodSpinGate.active(true, true, state, TransitionEdge.AOD_TO_LOCK))
             assertTrue(AodSpinGate.active(true, true, state, TransitionEdge.AOD_TO_HOME))
-            assertFalse(AodSpinGate.active(true, true, state, TransitionEdge.LOCK_TO_AOD))
+            assertTrue(AodSpinGate.active(true, true, state, TransitionEdge.LOCK_TO_AOD))
+            assertTrue(AodSpinGate.active(true, true, state, TransitionEdge.HOME_TO_AOD))
+            assertFalse(AodSpinGate.active(true, true, state, TransitionEdge.LOCK_TO_HOME))
+            assertFalse(AodSpinGate.active(true, true, state, TransitionEdge.HOME_TO_LOCK))
         }
+    }
+
+    /** 进息屏边速度 0→1 加速；离场边满速（放大归位期间保持转动）。 */
+    @Test
+    fun enteringEdgesRampUpAndLeavingKeepsFullSpeed() {
+        assertEquals(0f, AodSpinGate.enterRamp(0f), 1e-6f)
+        assertEquals(0.5f, AodSpinGate.enterRamp(0.5f), 1e-3f)
+        assertEquals(1f, AodSpinGate.enterRamp(1f), 1e-6f)
+        assertEquals(1f, AodSpinGate.enterRamp(2f), 1e-6f)
+        var prev = -1f
+        for (i in 0..650) {
+            val v = AodSpinGate.enterRamp(i / 650f)
+            assertTrue("ramp 必须单调不减：$i", v >= prev - 1e-6f)
+            prev = v
+        }
+        assertEquals(0f, AodSpinGate.speedFactor(TransitionEdge.LOCK_TO_AOD, 0f), 1e-6f)
+        assertEquals(0.5f, AodSpinGate.speedFactor(TransitionEdge.HOME_TO_AOD, 0.5f), 1e-3f)
+        assertEquals(1f, AodSpinGate.speedFactor(TransitionEdge.AOD_TO_LOCK, 0.3f), 1e-6f)
+        assertEquals(1f, AodSpinGate.speedFactor(TransitionEdge.AOD_TO_HOME, 0.3f), 1e-6f)
+        assertEquals(1f, AodSpinGate.speedFactor(null, 0.3f), 1e-6f)
+    }
+
+    /** hook 自转求值必须按边进度乘加速倍率。 */
+    @Test
+    fun hookAppliesEdgeRamp() {
+        val b = body(stage(), "lensSpin")
+        assertTrue("必须乘速度倍率", b.contains("AodSpinGate.speedFactor("))
+        assertTrue("必须拿得到边进度", b.contains("t: Float"))
     }
 
     // ------------------------------------------------------------ 静止帧链
@@ -117,9 +154,25 @@ class AodSpinGateParityContractTest {
     fun anyRelevantParamArmsFrames() {
         assertTrue(AodSpinGate.stillAnimating(true, true, 12f, 0f, 0f))
         assertTrue(AodSpinGate.stillAnimating(true, true, 0f, 60f, 0f))
-        assertTrue(AodSpinGate.stillAnimating(true, false, 0f, 0f, 6f))
+        assertTrue("留光款倾斜要武装", AodSpinGate.stillAnimating(true, false, 0f, 0f, 6f, true))
+        assertFalse("其余照片款没有倾斜通道", AodSpinGate.stillAnimating(true, false, 0f, 0f, 6f, false))
         assertFalse("非镜片款没有混色通道", AodSpinGate.stillAnimating(true, false, 0f, 60f, 0f))
         assertFalse("非镜片款没有自转通道", AodSpinGate.stillAnimating(true, false, 12f, 0f, 0f))
+    }
+
+    /** 相框倾斜只对留光款生效，其余照片款拿到非零参数也不旋转。 */
+    @Test
+    fun photoTiltOnlyOnLeaveLight() {
+        assertTrue(PhotoStyleMotion.tiltEnabled(1))
+        for (id in 2..5) assertFalse("样式 $id 不该消费相框倾斜", PhotoStyleMotion.tiltEnabled(id))
+    }
+
+    /** 两侧倾斜取值都必须过同一款判定，不得只看「有照片」。 */
+    @Test
+    fun bothSidesGateTiltByStyle() {
+        assertTrue("hook 取值必须按款判定", stage().contains("PhotoStyleMotion.tiltEnabled(spec.photo.id)"))
+        assertTrue("帧链判据也按款", stage().split("PhotoStyleMotion.tiltEnabled(").size >= 3)
+        assertTrue("预览取值必须按款判定", preview().contains("PhotoStyleMotion.tiltEnabled(photo.id)"))
     }
 
     /** 总闸关时任何参数都不武装。 */
@@ -195,7 +248,7 @@ class AodSpinGateParityContractTest {
         assertTrue("必须有诊断函数", s.contains("private fun logSpinGate("))
         assertTrue("静止态要记", s.contains("logSpinGate(\"still\""))
         assertTrue("播放期要记", s.contains("logSpinGate(\"play\""))
-        assertTrue("热重载要清判重键", s.contains("lastSpinGateKeys.clear()"))
+        assertTrue("热重载要清判重键", s.contains("spinGateAt.clear()"))
     }
 
     /** 门控件必须纯 JVM。 */
@@ -249,8 +302,8 @@ class AodSpinGateParityContractTest {
         val wrong = listOf(
             Triple(false, SceneState.AOD, null),
             Triple(true, SceneState.LOCK, null),
-            Triple(true, SceneState.AOD, TransitionEdge.LOCK_TO_AOD),
             Triple(true, SceneState.AOD, TransitionEdge.LOCK_TO_HOME),
+            Triple(true, SceneState.AOD, TransitionEdge.HOME_TO_LOCK),
         )
         for ((lens, state, edge) in wrong) {
             assertTrue("旧口径会放行 $lens $state $edge", motion.active)

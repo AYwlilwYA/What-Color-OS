@@ -85,6 +85,18 @@ object SeedlingTakeoverMotion {
     const val FALLBACK_EXPAND_MS = 320L
     const val FALLBACK_COLLAPSE_MS = 280L
 
+    data class ContentAlpha(val capsule: Float, val card: Float)
+
+    fun contentAlpha(morph: Float): ContentAlpha = ContentAlpha(
+        capsule = 1f - fade(morph, 0.18f, 0.47f),
+        card = fade(morph, 0.43f, 0.86f),
+    )
+
+    private fun fade(value: Float, start: Float, end: Float): Float {
+        val t = ((value - start) / (end - start)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
     /**
      * 事件类型 → morph 方向：EXPAND_OUT=胶囊→大卡（0→1），SHRINK_IN=大卡→胶囊（1→0），
      * SHRINK_IN_EXPAND_OUT=先收后展（0→1 经中间收态），MOVE_*=平移不 morph（u 保持）。

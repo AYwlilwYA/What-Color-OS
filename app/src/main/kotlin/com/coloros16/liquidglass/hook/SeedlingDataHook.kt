@@ -1,7 +1,6 @@
 package com.coloros16.liquidglass.hook
 
 import android.os.SystemClock
-import com.coloros16.liquidglass.engine.SeedlingAction
 import com.coloros16.liquidglass.engine.SeedlingActivity
 import com.coloros16.liquidglass.engine.SeedlingCodeExtractor
 import com.coloros16.liquidglass.engine.SeedlingCompact
@@ -24,6 +23,10 @@ object SeedlingDataHook {
     private const val TAG = "LiquidGlass"
 
     private const val CLASS_UI_DATA = "com.oplus.seedling.sdk.seedling.SeedlingUIData"
+    private val icons = android.util.LruCache<String, android.graphics.Bitmap>(12)
+    private val emptyLogAt = android.util.LruCache<String, Long>(32)
+
+    fun iconOf(activityId: String): android.graphics.Bitmap? = icons.get(activityId)?.takeUnless { it.isRecycled }
 
     /** 数据入口档：管理器类 / 载体类 / 方法名 / key 字段 / pkg 字段。 */
     private enum class DataPath(
@@ -45,7 +48,9 @@ object SeedlingDataHook {
 
     @Volatile
     var onActivity: ((SeedlingActivity?, String) -> Unit)? = null
+    var onRemove: ((String) -> Unit)? = null
 
+    @Synchronized
     fun install(api: XposedInterface, classLoader: ClassLoader) {
         if (mounted) return
         val dataCls = try {
@@ -101,6 +106,25 @@ object SeedlingDataHook {
         0
     }
 
+    private fun readGetter(obj: Any, getter: String): Any? = try {
+        obj.javaClass.getMethod(getter).invoke(obj)
+    } catch (_: ReflectiveOperationException) {
+        null
+    }
+
+    private fun progressFraction(remote: Any?): Float? {
+        if (remote == null) return null
+        val map = readGetter(remote, "getProgressDataMap") as? Map<*, *> ?: return null
+        val progress = map["progress"] ?: map.values.singleOrNull() ?: return null
+        val percent = readGetter(progress, "getProgressPercent") as? Number ?: return null
+        return (percent.toFloat() / 100f).takeIf { it in 0f..1f }
+    }
+
+    private fun templateText(map: Map<*, *>?, key: String): String? {
+        val cell = map?.get(key) ?: return null
+        return (readGetter(cell, "getText") as? String)?.takeIf { it.isNotBlank() }
+    }
+
     /** 字段名漂移兜底：取第一个非空公开 String 字段当 key。 */
     private fun firstStringField(obj: Any): String? = try {
         obj.javaClass.fields.firstNotNullOfOrNull { f ->
@@ -113,19 +137,28 @@ object SeedlingDataHook {
     private fun onData(info: Any, data: Any, path: DataPath) {
         // key/pkg 字段名两档可能漂移：先按档取，回落扫 info 的 String 字段 + UIData.dataSourcePkgName
         val key = str(info, path.keyField) ?: firstStringField(info) ?: return
-        val pkg = str(info, path.pkgField) ?: str(data, "dataSourcePkgName") ?: "unknown"
-        val title = str(data, "title") ?: ""
-        val des = str(data, "des") ?: ""
-        val milestone = bool(data, "isMilestone")
-        val remindLevel = int(data, "remindLevel")
-        val category = str(data, "category") ?: ""
-        val shouldShow = try {
+        val pkg = (readGetter(data, "getDataSourcePkgName") as? String)?.takeIf { it.isNotBlank() }
+            ?: str(data, "dataSourcePkgName")?.takeIf { it.isNotBlank() }
+            ?: str(info, path.pkgField)?.takeIf { it.isNotBlank() }
+            ?: "unknown"
+        val remote = readGetter(data, "getRemoteViewUIData")
+        val textMap = remote?.let { readGetter(it, "getTextDataMap") as? Map<*, *> }
+        val title = ((readGetter(data, "getTitle") as? String) ?: str(data, "title"))?.takeIf { it.isNotBlank() }
+            ?: templateText(textMap, "title").orEmpty()
+        val des = ((readGetter(data, "getDes") as? String) ?: str(data, "des"))?.takeIf { it.isNotBlank() }
+            ?: templateText(textMap, "content").orEmpty()
+        val milestone = readGetter(data, "isMilestone") as? Boolean
+            ?: readGetter(data, "getIsMilestone") as? Boolean ?: bool(data, "isMilestone")
+        val remindLevel = (readGetter(data, "getRemindLevel") as? Number)?.toInt() ?: int(data, "remindLevel")
+        val category = (readGetter(data, "getCategory") as? String) ?: str(data, "category").orEmpty()
+        val shouldShow = (readGetter(data, "getShouldShow") as? Boolean) ?: try {
             data.javaClass.getField("shouldShow").getBoolean(data)
-        } catch (_: Throwable) {
-            true
-        }
+        } catch (_: ReflectiveOperationException) { true }
         if (!shouldShow) {
             Lg.i(TAG, "seedling-data: shouldShow=false key=$key")
+            val id = "seedling:$key"
+            onRemove?.invoke(id)
+            icons.remove(id)
             return
         }
         val kind0 = kindOf(pkg, category)
@@ -134,12 +167,34 @@ object SeedlingDataHook {
         val label = if (code != null) {
             "验证码 $code"
         } else if (des.isNotEmpty() && title.isNotEmpty()) "$title · $des" else title.ifEmpty { des }
+        val id = "seedling:$key"
+        val icon = readGetter(data, "getIcon") as? android.graphics.Bitmap
+        val progress = progressFraction(remote)
+        if (label.isBlank() && (icon == null || icon.isRecycled) && progress == null) {
+            val now = SystemClock.uptimeMillis()
+            val previous = emptyLogAt.get(id)
+            if (previous == null || now - previous >= 5_000L) {
+                emptyLogAt.put(id, now)
+                Lg.i(TAG, "seedling-data: empty payload id=$id pkg=$pkg")
+            }
+            return
+        }
+        if (icon != null && !icon.isRecycled && icon.config != android.graphics.Bitmap.Config.HARDWARE) {
+            // 插件借出的图标会被上游回收，缓存自有副本（同 SeedlingMediaSource 封面）
+            val owned = try {
+                icon.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+            } catch (t: Throwable) {
+                Lg.w(TAG, "seedling-data: icon copy failed ${t.javaClass.simpleName}")
+                null
+            }
+            if (owned != null) icons.put(id, owned) else icons.remove(id)
+        }
         val activity = SeedlingActivity(
-            id = "seedling:$key",
+            id = id,
             source = pkg,
             kind = kind,
             priority = if (milestone || remindLevel >= 11) 85 else kind.defaultPriority,
-            startedAtElapsedMs = SystemClock.elapsedRealtime(),
+            startedAtElapsedMs = if (kind == SeedlingKind.TIMER) 0L else SystemClock.elapsedRealtime(),
             updatedAtElapsedMs = SystemClock.elapsedRealtime(),
             compact = SeedlingCompact(
                 leading = SeedlingElement.Symbol(symbolOf(kind)),
@@ -150,11 +205,14 @@ object SeedlingDataHook {
                 template = templateOf(kind),
                 title = if (code != null) "验证码" else title,
                 subtitle = if (code != null) code else des,
+                progressFraction = progress,
+                timerSnapshot = if (kind == SeedlingKind.TIMER) {
+                    com.coloros16.liquidglass.engine.SeedlingTimerText.snapshot(des, title)
+                } else "",
                 milestone = milestone || remindLevel >= 11,
-                actions = defaultActions(kind),
             ),
         )
-        Lg.i(TAG, "seedling-data: key=$key pkg=$pkg kind=$kind milestone=$milestone remind=$remindLevel title=$title code=${code != null}")
+        Lg.i(TAG, "seedling-data: key=$key pkg=$pkg kind=$kind milestone=$milestone remind=$remindLevel icon=${icon != null} progress=${progress != null} code=${code != null}")
         onActivity?.invoke(activity, "data")
     }
 
@@ -192,15 +250,4 @@ object SeedlingDataHook {
         else -> SeedlingTemplate.GENERIC
     }
 
-    private fun defaultActions(kind: SeedlingKind): List<SeedlingAction> = when (kind) {
-        SeedlingKind.TIMER -> listOf(
-            SeedlingAction("pause", "暂停", "PAUSE"),
-            SeedlingAction("stop", "停止", "CLOSE"),
-        )
-        SeedlingKind.CALL -> listOf(
-            SeedlingAction("answer", "接听", "PHONE"),
-            SeedlingAction("hangup", "挂断", "PHONE_END", primary = false),
-        )
-        else -> emptyList()
-    }
 }

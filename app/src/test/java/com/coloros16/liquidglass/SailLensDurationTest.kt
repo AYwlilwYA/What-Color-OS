@@ -53,12 +53,17 @@ class SailLensDurationTest {
     }
 
     @Test
-    fun photoAngleFinishesWithinFirstPercent() {
+    fun photoAngleIsUprightFromFirstFrame() {
         val angleFraction = SailLensMotion.LOCK_TO_HOME_ANGLE_MS / SailLensMotion.LOCK_TO_HOME_MS
-        val early = at(angleFraction).angleDeg
-        val late = at(1f).angleDeg
-        assertEquals(late, early, 0.01f)
-        assertTrue(angleFraction < 0.02f)
+        assertTrue("角轨必须落在首 2% 内：$angleFraction", angleFraction < 0.02f)
+        for (t in listOf(0f, angleFraction, 0.01f, 0.5f, 1f)) {
+            assertEquals(
+                "t=$t 非零自转角下也必须正立",
+                0f,
+                SailLensMotion.wallpaperAngle(TransitionEdge.LOCK_TO_HOME, t, -125f),
+                1e-5f,
+            )
+        }
     }
 
     @Test
@@ -72,12 +77,13 @@ class SailLensDurationTest {
         assertEquals(SystemSceneMotion.HOME_TO_LOCK_MS, SailLensMotion.durationMs(TransitionEdge.HOME_TO_LOCK))
     }
 
+    /** 桌面→锁屏的模糊轨为零时长：首帧就接静止锁屏的 0，不保留桌面的 16。 */
     @Test
-    fun homeToLockBlurIsInstant() {
-        SailLensMotion.sample(TransitionEdge.HOME_TO_LOCK, 0f, 0.5f, 0.435f, 1.24f, pose)
-        assertEquals(0f, pose.blur, 0.001f)
-        SailLensMotion.sample(TransitionEdge.HOME_TO_LOCK, 0.01f, 0.5f, 0.435f, 1.24f, pose)
-        assertEquals(0f, pose.blur, 0.001f)
+    fun homeToLockBlurIsInstantToLockState() {
+        for (i in 0..10) {
+            SailLensMotion.sample(TransitionEdge.HOME_TO_LOCK, i / 10f, 0.5f, 0.435f, 1.24f, pose)
+            assertEquals("p=${i / 10f}", 0f, pose.blur, 0.001f)
+        }
     }
 
     @Test

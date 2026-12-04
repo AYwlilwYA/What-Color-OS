@@ -139,3 +139,26 @@
 | 上游 | https://github.com/proify/Lyricon（开源歌词桥） |
 | 使用方式 | **协议互操作，非代码复制**：`hook/SeedlingLyricsBridge.kt` 按 Lyricon 公开的广播 action（`REGISTER_PROVIDER`/`CENTRAL_BOOT_COMPLETED`）与 AIDL 接口描述符（`IProviderBinder`/`IRemoteService`/`IRemotePlayer`）独立重写 Binder 收发，使本模块可作为歌词消费端接入 Lyricon 生态提供者 App。 |
 | 字符串保留原因 | `io.github.proify.lyricon.*` 为跨进程 IPC 功能标识符（广播 action / Binder descriptor），协议互操作必须逐字一致，不属于品牌署名展示。 |
+
+## 3D 场景贴图（地球 / 火星 / 土星）
+
+| 项 | 说明 |
+|------|------|
+| 来源 | [Solar System Scope](https://www.solarsystemscope.com/textures/) 公开贴图库 |
+| 许可 | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| 署名 | Solar System Scope（https://www.solarsystemscope.com） |
+| 修改 | 原 JPG/PNG 转码为 WebP 并随包分发，像素内容未改动 |
+| 文件 | `app/src/main/assets/wallpaper/earth_day.webp`、`mars_day.webp`、`saturn_day.webp`、`saturn_ring.webp` |
+
+贴图仅用于 3D 场景壁纸的行星表面与土星环；许可要求保留上述署名与许可链接。
+
+## 月球表面贴图（albedo / normal）
+
+| 项 | 说明 |
+|------|------|
+| 来源 | NASA Lunar Reconnaissance Orbiter Camera（LROC）公开月面影像 |
+| 许可 | 公有领域（NASA 媒体使用指南） |
+| 修改 | 转码为 WebP 并随包分发，像素内容未改动 |
+| 文件 | `app/src/main/assets/wallpaper/moon_albedo.webp`、`moon_normal.webp` |
+
+贴图仅用于 3D 月球壁纸与 AOD 月面渲染。

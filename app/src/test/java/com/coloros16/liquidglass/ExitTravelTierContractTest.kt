@@ -426,7 +426,7 @@ class ExitTravelTierContractTest {
         assertTrue("解锁边短路必须在形状分派之前", unlockAt in 0 until squareAt)
         val cardAt = body.indexOf("LOCK_CARD_INDEX")
         assertTrue("解锁边短路也必须在元素分档之前", unlockAt in 0 until cardAt)
-        assertTrue("边取自 scrub 或播放同一口径", body.contains("if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge"))
+        assertTrue("边取自 scrub 或播放同一口径", body.contains("if (scrubP >= 0f) scrubEdge else edge"))
     }
 
     /** 阳性对照：解锁边用 0.44 会把天气行甩出屏顶，用 0.06 只走 95px。 */

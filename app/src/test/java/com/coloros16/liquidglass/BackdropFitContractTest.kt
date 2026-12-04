@@ -246,7 +246,7 @@ class BackdropFitContractTest {
             src.contains("applyEffect(layer, EffectOverlayPolicy.visibilityOf(state), sceneLayers.wallpaperScale)"),
         )
         assertTrue("applyEffect 签名收 zoom", body(src, "applyEffect").contains("zoom: Float"))
-        assertTrue("传给 bindEffect", body(src, "applyEffect").contains("slot.intensity, wall, zoom"))
+        assertTrue("传给 bindEffect", body(src, "applyEffect").contains("special, spIntensity, wall, zoom"))
     }
 
     /** 世界层底图与效果层必须走同一个折算件，否则两侧公式会各自漂。 */

@@ -84,15 +84,14 @@ class PreviewSeamWiringContractTest {
         assertTrue("必须有诊断", b.contains("logSeam("))
     }
 
-    /** 分流判据与目录一致：三款无契约样式吃接缝，六款有契约走交叠。 */
+    /** 分流判据与目录一致：两款无契约样式吃接缝，七款有契约走交叠（含人像）。 */
     @Test
     fun sceneClassificationMatchesCatalog() {
-        val nonScene = listOf(
-            AodStyleCatalog.ID_FULLSCREEN, AodStyleCatalog.ID_TEXT, AodStyleCatalog.ID_PORTRAIT,
-        )
+        val nonScene = listOf(AodStyleCatalog.ID_FULLSCREEN, AodStyleCatalog.ID_TEXT)
         val scene = listOf(
             AodStyleCatalog.ID_SAIL, AodStyleCatalog.ID_HANDPAINT, AodStyleCatalog.ID_LEAVE_LIGHT,
             AodStyleCatalog.ID_STARMOON, AodStyleCatalog.ID_MOUNTAIN, AodStyleCatalog.ID_GALAXY,
+            AodStyleCatalog.ID_PORTRAIT,
         )
         for (id in nonScene) assertTrue("款 $id 应无世界契约", AodSceneCatalog.forStyle(id) == null)
         for (id in scene) assertTrue("款 $id 应有世界契约", AodSceneCatalog.forStyle(id) != null)

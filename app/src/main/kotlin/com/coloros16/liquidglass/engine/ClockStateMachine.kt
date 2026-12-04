@@ -12,6 +12,9 @@ data class ClockAnchor(
     val rotationDeg: Float = 0f,
     val stretchX: Float = 1f,
     val stretchY: Float = 1f,
+    val tiltX: Float = 0f,
+    val tiltY: Float = 0f,
+    val perspective: Float = ClockPerspective.DEFAULT_DISTANCE,
 )
 
 /** 时钟当前形态；复用实例，逐帧不分配。 */
@@ -23,6 +26,9 @@ class ClockPose {
     var rotationDeg: Float = 0f
     var stretchX: Float = 1f
     var stretchY: Float = 1f
+    var tiltX: Float = 0f
+    var tiltY: Float = 0f
+    var perspective: Float = ClockPerspective.DEFAULT_DISTANCE
 
     fun set(anchor: ClockAnchor) {
         centerX = anchor.centerX
@@ -32,6 +38,9 @@ class ClockPose {
         rotationDeg = anchor.rotationDeg
         stretchX = anchor.stretchX
         stretchY = anchor.stretchY
+        tiltX = anchor.tiltX
+        tiltY = anchor.tiltY
+        perspective = anchor.perspective
     }
 
     fun copyFrom(other: ClockPose) {
@@ -42,6 +51,9 @@ class ClockPose {
         rotationDeg = other.rotationDeg
         stretchX = other.stretchX
         stretchY = other.stretchY
+        tiltX = other.tiltX
+        tiltY = other.tiltY
+        perspective = other.perspective
     }
 
     /** 可见性只由 alpha 推导，避免出现「透明但占位」的中间态。 */
@@ -138,6 +150,9 @@ class ClockStateMachine(
         pose.rotationDeg = lerp(from.rotationDeg, to.rotationDeg, e)
         pose.stretchX = lerp(from.stretchX, to.stretchX, e)
         pose.stretchY = lerp(from.stretchY, to.stretchY, e)
+        pose.tiltX = lerp(from.tiltX, to.tiltX, e)
+        pose.tiltY = lerp(from.tiltY, to.tiltY, e)
+        pose.perspective = lerp(from.perspective, to.perspective, e)
     }
 
     /** 整轨直控：u=0 息屏 / 0.5 锁屏 / 1 桌面，不走缓动，拖动时与手指 1:1。 */
@@ -160,6 +175,9 @@ class ClockStateMachine(
         pose.rotationDeg = lerp(from.rotationDeg, to.rotationDeg, f)
         pose.stretchX = lerp(from.stretchX, to.stretchX, f)
         pose.stretchY = lerp(from.stretchY, to.stretchY, f)
+        pose.tiltX = lerp(from.tiltX, to.tiltX, f)
+        pose.tiltY = lerp(from.tiltY, to.tiltY, f)
+        pose.perspective = lerp(from.perspective, to.perspective, f)
     }
 
     /** 转场结束：若当前态与进度终点不一致，补间收尾到当前态锚点。 */
@@ -186,6 +204,9 @@ class ClockStateMachine(
         pose.rotationDeg = lerp(start.rotationDeg, t.rotationDeg, e)
         pose.stretchX = lerp(start.stretchX, t.stretchX, e)
         pose.stretchY = lerp(start.stretchY, t.stretchY, e)
+        pose.tiltX = lerp(start.tiltX, t.tiltX, e)
+        pose.tiltY = lerp(start.tiltY, t.tiltY, e)
+        pose.perspective = lerp(start.perspective, t.perspective, e)
         if (raw >= 1f) target = null
         return pose
     }

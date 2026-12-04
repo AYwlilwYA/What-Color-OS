@@ -2,6 +2,7 @@ package com.coloros16.liquidglass.hook.aod
 
 import android.os.SystemClock
 import android.view.View
+import com.coloros16.liquidglass.engine.AodClockTargetPolicy
 import com.coloros16.liquidglass.engine.AodDrift
 import com.coloros16.liquidglass.engine.ClockAnchor
 import com.coloros16.liquidglass.engine.ClockAnchorMapper
@@ -58,12 +59,22 @@ object ClockAnchorApply {
      *
      * 锚点坐标是屏幕归一化值，视图坐标是父容器本地值，需要减掉父容器在屏幕上的偏移。
      */
-    fun apply(view: View, state: SceneState, anchor: ClockAnchor?, reason: String) {
+    fun apply(
+        view: View,
+        state: SceneState,
+        anchor: ClockAnchor?,
+        reason: String,
+        driftWeight: Float = 1f,
+        rest: ClockAnchor? = null,
+    ) {
         if (anchor == null) {
             logThrottled("apply-null", "锚点为空 state=$state reason=$reason")
             return
         }
-        val root = view.rootView ?: return
+        val root = view.rootView ?: run {
+            logThrottled("apply-noroot", "时钟无根视图 state=$state reason=$reason")
+            return
+        }
         val screenW = root.width
         val screenH = root.height
         if (screenW <= 0 || screenH <= 0) {
@@ -76,18 +87,53 @@ object ClockAnchorApply {
             logThrottled("apply-size", "时钟未布局 ${w}x$h state=$state")
             return
         }
-        val parent = view.parent as? View ?: return
+        val parent = view.parent as? View ?: run {
+            logThrottled("apply-noparent", "时钟无父视图 state=$state reason=$reason")
+            return
+        }
         val parentLoc = IntArray(2)
         parent.getLocationOnScreen(parentLoc)
-        val targetCx = anchor.centerX * screenW - parentLoc[0]
-        val targetCy = anchor.centerY * screenH - parentLoc[1]
-        val dx = targetCx - (view.left + w * 0.5f)
-        val dy = targetCy - (view.top + h * 0.5f)
-        val scale = anchor.scale.coerceIn(ClockAnchorMapper.SCALE_MIN, ClockAnchorMapper.SCALE_MAX)
-        val sx = scale * anchor.stretchX
-        val sy = scale * anchor.stretchY
+        // 有静止锚时按相对位移落地：目标视图可能是一整块包住时钟的容器，
+        // 拿它的几何中心对齐锚点会把时钟整体推出屏幕
+        // 共用时钟宿主是整屏容器：对它做平移/缩放会把整个界面一起搬走，
+        // 这类目标只吃透明度，位置与尺寸交给系统
+        val container = AodClockTargetPolicy.isFullScreen(w, h, screenW, screenH)
+        val dx: Float
+        val dy: Float
+        val pivotX: Float
+        val pivotY: Float
+        if (container) {
+            dx = 0f
+            dy = 0f
+            pivotX = w * 0.5f
+            pivotY = h * 0.5f
+            logThrottled(
+                "apply-container",
+                "目标为整屏容器，只落透明度 state=$state reason=$reason size=${w}x$h",
+            )
+        } else if (rest != null) {
+            dx = (anchor.centerX - rest.centerX) * screenW
+            dy = (anchor.centerY - rest.centerY) * screenH
+            pivotX = rest.centerX * screenW - parentLoc[0] - view.left
+            pivotY = rest.centerY * screenH - parentLoc[1] - view.top
+        } else {
+            val targetCx = anchor.centerX * screenW - parentLoc[0]
+            val targetCy = anchor.centerY * screenH - parentLoc[1]
+            dx = targetCx - (view.left + w * 0.5f)
+            dy = targetCy - (view.top + h * 0.5f)
+            pivotX = w * 0.5f
+            pivotY = h * 0.5f
+        }
+        val restScale = if (rest != null && rest.scale > 0f) rest.scale else 1f
+        val scale = if (container) {
+            1f
+        } else {
+            (anchor.scale / restScale).coerceIn(ClockAnchorMapper.SCALE_MIN, ClockAnchorMapper.SCALE_MAX)
+        }
+        val sx = if (container) 1f else scale * anchor.stretchX
+        val sy = if (container) 1f else scale * anchor.stretchY
 
-        val rot = anchor.rotationDeg
+        val rot = if (container) 0f else anchor.rotationDeg
         val key = keyOf(view, state)
         val prev = applied[key]
         // 去重必须连「视图当前实际属性」一起比：系统转场会改写 translation/scale，
@@ -107,8 +153,8 @@ object ClockAnchorApply {
                 view.alpha, view.pivotX, view.pivotY, view.rotation,
             ),
         )
-        view.pivotX = w * 0.5f
-        view.pivotY = h * 0.5f
+        view.pivotX = pivotX
+        view.pivotY = pivotY
         view.translationX = dx
         view.translationY = dy
         view.scaleX = sx
@@ -124,7 +170,7 @@ object ClockAnchorApply {
                 state, dx, dy, sx, sy, anchor.alpha, rot, reason,
             ),
         )
-        logGeometry(view, state, anchor, w, h, parentLoc, dx, dy, screenW, screenH, reason)
+        logGeometry(view, state, anchor, rest, w, h, parentLoc, dx, dy, screenW, screenH, reason, driftWeight)
     }
 
     /**
@@ -137,6 +183,7 @@ object ClockAnchorApply {
         view: View,
         state: SceneState,
         anchor: ClockAnchor,
+        rest: ClockAnchor?,
         w: Int,
         h: Int,
         parentLoc: IntArray,
@@ -145,20 +192,30 @@ object ClockAnchorApply {
         screenW: Int,
         screenH: Int,
         reason: String,
+        driftWeight: Float,
     ) {
         val center = ClockPlacementMath.screenCenter(
             view.left.toFloat(), view.top.toFloat(), w.toFloat(), h.toFloat(),
             parentLoc[0].toFloat(), parentLoc[1].toFloat(), dx, dy,
         )
-        val drift = if (state == SceneState.AOD) AodDrift.offsetY(SystemClock.uptimeMillis()) else 0f
+        val drift = if (state == SceneState.AOD) {
+            AodDrift.offsetY(SystemClock.uptimeMillis()) * driftWeight.coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val restText = if (rest != null) {
+            String.format(Locale.US, "(%.4f,%.4f)", rest.centerX, rest.centerY)
+        } else {
+            "none"
+        }
         logThrottled(
             "apply-geo",
             String.format(
                 Locale.US,
                 "state=%s reason=%s lt=(%d,%d) wh=(%dx%d) parent=(%d,%d) anchor=(%.4f,%.4f) " +
-                    "drift=%.5f screen=%dx%d center=(%.1f,%.1f) impliedY=%.4f",
+                    "rest=%s drift=%.5f w=%.3f screen=%dx%d center=(%.1f,%.1f) impliedY=%.4f",
                 state, reason, view.left, view.top, w, h, parentLoc[0], parentLoc[1],
-                anchor.centerX, anchor.centerY, drift, screenW, screenH,
+                anchor.centerX, anchor.centerY, restText, drift, driftWeight, screenW, screenH,
                 center[0], center[1],
                 ClockPlacementMath.impliedAnchorY(center[1], screenH.toFloat()),
             ),

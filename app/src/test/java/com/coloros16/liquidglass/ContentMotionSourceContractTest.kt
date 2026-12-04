@@ -211,7 +211,7 @@ class ContentMotionSourceContractTest {
         assertTrue("有窗口的分支必须删 gate", p.contains("contentGate = 1f"))
         assertFalse("预览不得再赋交叠闸", p.contains("contentGate = sailFade.contentGate"))
         assertTrue(p.contains("val scale = if (lockHome) 1f else layers.lockScale"))
-        assertTrue(p.contains("val scale = if (lockHome) 1f else layers.homeScale"))
+        assertTrue(p.contains("val scale = if (lockHome || iconEntranceElapsedMs() >= 0L) 1f else layers.homeScale"))
         val photo = p.substring(p.indexOf("private fun drawPhotoScene"), p.indexOf("private fun captureRevealTarget"))
         assertTrue("照片分支不得再读交叠真值", !photo.contains("sailFade"))
         assertTrue("照片分支必须有裁切承担进出场", photo.contains("ContentWindow.photo("))

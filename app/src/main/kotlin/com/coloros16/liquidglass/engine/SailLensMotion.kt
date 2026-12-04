@@ -55,6 +55,9 @@ object SailLensMotion {
     const val AOD_TO_HOME_MS = 1000f
     const val EXIT_MS = 650f
 
+    /** 退出息屏整幅淡出的起点进度：留 20% 时长做交叠，稀疏帧也摊得开。 */
+    const val EXIT_FADE_FROM = 0.80f
+
     /** 锁屏→桌面最长轨：模糊慢焦点拉伸，内容层早已落位它还在爬。 */
     const val LOCK_TO_HOME_MS = 3840f
 
@@ -160,6 +163,100 @@ object SailLensMotion {
         TransitionEdge.LOCK_TO_HOME -> 1f - FADE.map(win(t, 0.02f, 0.55f))
         TransitionEdge.HOME_TO_LOCK -> FADE.map(win(t, 0.45f, 0.95f))
         else -> 0f
+    }
+
+    fun wallpaperBlur(edge: TransitionEdge?, t: Float, sampled: Float): Float = when (edge) {
+        TransitionEdge.LOCK_TO_HOME, TransitionEdge.HOME_TO_LOCK -> 0f
+        else -> sampled
+    }
+
+    fun wallpaperVisibility(edge: TransitionEdge?, t: Float, sampled: Float): Float = when (edge) {
+        TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME -> 1f - FADE.map(win(t, EXIT_FADE_FROM, 1f))
+        TransitionEdge.LOCK_TO_AOD -> FADE.map(win(t, 0f, 0.04f))
+        TransitionEdge.HOME_TO_AOD -> FADE.map(win(t, 0f, 0.18f))
+        TransitionEdge.LOCK_TO_HOME, TransitionEdge.HOME_TO_LOCK -> 0f
+        null -> sampled
+    }
+
+    fun wallpaperAlignment(edge: TransitionEdge?, t: Float): Float = when (edge) {
+        TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME -> FADE.map(win(t, 0f, 0.86f))
+        TransitionEdge.LOCK_TO_AOD, TransitionEdge.HOME_TO_AOD -> 1f - FADE.map(win(t, 0f, 0.86f))
+        else -> 0f
+    }
+
+    fun alignWallpaperPose(pose: Pose, alignment: Float) {
+        val settle = FADE.map(win(alignment, 0.72f, 1f))
+        pose.centerX = lerp(pose.centerX, 0.5f, settle)
+        pose.centerY = lerp(pose.centerY, 0.5f, settle)
+        pose.scale = lerp(pose.scale, pose.expandedScale, settle)
+        pose.distortion = lerp(pose.distortion, 0f, settle)
+        pose.blur = lerp(pose.blur, 0f, settle)
+        pose.decorAlpha = lerp(pose.decorAlpha, 0f, settle)
+    }
+
+    /** 仅在离开息屏的收尾段做端点配准，进入息屏不反拉收拢曲线。 */
+    fun alignWallpaperPose(pose: Pose, edge: TransitionEdge?, alignment: Float) {
+        if (edge == TransitionEdge.AOD_TO_LOCK || edge == TransitionEdge.AOD_TO_HOME) {
+            alignWallpaperPose(pose, alignment)
+        }
+    }
+
+    fun wallpaperAngle(spin: Float, alignment: Float): Float {
+        val shortest = ((spin % 360f + 540f) % 360f) - 180f
+        return shortest * (1f - alignment)
+    }
+
+    /** 离开息屏在起手小圆段快速回正照片，进入息屏保持正立收拢。 */
+    fun wallpaperAngle(edge: TransitionEdge?, t: Float, spin: Float): Float = when (edge) {
+        TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME -> {
+            val shortest = ((spin % 360f + 540f) % 360f) - 180f
+            shortest * (1f - ROTATE.map(win(t, 0f, 0.04f)))
+        }
+        TransitionEdge.LOCK_TO_AOD, TransitionEdge.HOME_TO_AOD -> 0f
+        else -> 0f
+    }
+
+    /** 过渡期抑制外圈径向回折（静态息屏小球保持原畸变强度）。 */
+    fun transitionDistortion(edge: TransitionEdge?, scale: Float, sampledDistortion: Float): Float {
+        if (edge == null || sampledDistortion <= 0f) return sampledDistortion
+        val monotonicCap = 0.62f / scale.coerceAtLeast(0.1f)
+        val blend = FADE.map(win(scale, 0.24f, 0.34f))
+        return lerp(sampledDistortion, min(sampledDistortion, monotonicCap), blend)
+    }
+
+    /** 镜片息屏小组件的可见度：离开息屏快速淡出不与锁屏组件重影，进入息屏落球后再淡入。 */
+    fun aodWidgetVisibility(edge: TransitionEdge?, t: Float, sampled: Float): Float = when (edge) {
+        TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME -> 1f - FADE.map(win(t, 0f, 0.22f))
+        TransitionEdge.LOCK_TO_AOD, TransitionEdge.HOME_TO_AOD -> FADE.map(win(t, 0.62f, 0.96f))
+        TransitionEdge.LOCK_TO_HOME, TransitionEdge.HOME_TO_LOCK -> 0f
+        null -> sampled
+    }
+
+    fun wallpaperSampleZoom(scale: Float, wallpaperZoom: Float, alignment: Float): Float =
+        lerp(lensZoom(scale), 0.5f / wallpaperZoom.coerceAtLeast(0.01f), alignment)
+
+    /** 息屏与桌面直连时的圆内模糊混合：展开前段转清、收拢前段从清晰起糊。 */
+    fun lensBlur(edge: TransitionEdge?, t: Float, sampledBlur: Float): Float = when (edge) {
+        TransitionEdge.AOD_TO_HOME -> sampledBlur * (1f - EASE.map(win(t, 0f, 0.30f)))
+        TransitionEdge.HOME_TO_AOD -> sampledBlur * EASE.map(win(t, 0f, 0.45f))
+        else -> sampledBlur
+    }
+
+    /** 镜片圆内压暗系数：在交接端与底图压暗一致，息屏静止球保持零压暗。 */
+    fun lensDimFactor(edge: TransitionEdge?, t: Float): Float = when (edge) {
+        TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME -> FADE.map(win(t, 0.12f, 0.72f))
+        TransitionEdge.LOCK_TO_AOD, TransitionEdge.HOME_TO_AOD -> 1f - FADE.map(win(t, 0f, 0.45f))
+        else -> 0f
+    }
+
+    /** 镜片息屏边的内容层窗口进度：展开过半再入场、收拢前段先清空。 */
+    fun contentWindowProgress(edge: TransitionEdge, t: Float): Float? = when (edge) {
+        TransitionEdge.AOD_TO_LOCK -> win(t, 0.35f, 0.88f)
+        TransitionEdge.LOCK_TO_AOD -> win(t, 0f, 0.30f)
+        TransitionEdge.AOD_TO_HOME -> win(t, 0.38f, 0.94f)
+        TransitionEdge.HOME_TO_AOD -> win(t, 0f, 0.26f)
+        TransitionEdge.LOCK_TO_HOME -> win(t, 0.18f, 0.88f)
+        else -> null
     }
 
     private fun win(p: Float, from: Float, to: Float): Float =
@@ -311,7 +408,7 @@ object SailLensMotion {
                 out.centerX = lerp(aodX, 0.5f, move)
                 out.centerY = lerp(aodY, 0.5f, move)
                 out.distortion = lerp(DISTORTION, 0f, f(DISTORT, p, 900f / total, direct))
-                out.blur = lerp(BLUR, 0f, f(EASE, p, 183f / total, direct))
+                out.blur = lerp(BLUR, 16f, f(EASE, p, 183f / total, direct))
                 out.decorAlpha = lerp(DECOR_ALPHA, 0f, f(EASE, p, 33f / total, direct))
                 out.decorAngleDeg = lerp(0f, DECOR_ANGLE_DEG, f(DEFAULT, p, 1f, direct))
                 out.angleDeg = spinDeg
@@ -365,7 +462,7 @@ object SailLensMotion {
                 out.centerY = 0.5f
                 out.distortion = 0f
                 out.decorAlpha = 0f
-                out.blur = lerp(16f, 0f, f(EASE, p, 0f, direct))
+                out.blur = 0f
                 out.angleDeg = spinDeg
                 out.decorAngleDeg = DECOR_ANGLE_DEG
                 out.ripple = 1.24f

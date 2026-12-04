@@ -184,8 +184,8 @@ class ClockAnchorComposeContractTest {
 
     @Test
     fun nonSceneStyleHasNoSpec() {
-        assertNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_PORTRAIT))
         assertNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_TEXT))
+        assertNotNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_PORTRAIT))
     }
 
     @Test

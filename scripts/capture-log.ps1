@@ -7,6 +7,7 @@ param(
     [string]$Topic = 'run',
     [int]$Seconds = 60,
     [string]$Device = "",
+    [string]$Buffers = 'all',
     [switch]$Clear
 )
 
@@ -71,19 +72,19 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host ("ADB_DEVICE_MISSING: 设备 {0} 不在线" -f $target)
     exit 1
 }
-if ($Clear) { & $adb @adbPrefix logcat -c 1>$null 2>$null }
+if ($Clear) { & $adb @adbPrefix logcat -b $Buffers -c 1>$null 2>$null }
 
 Set-Content -LiteralPath $latest -Value $out -Encoding UTF8
 Write-Host ("LOG_CAPTURING topic={0} seconds={1} clear={2} device={3}" -f $Topic, $Seconds, [bool]$Clear, $target)
 Write-Host ("LOG_FILE={0}" -f $out)
 
 if ($Seconds -le 0) {
-    $args = @($adbPrefix) + @('logcat', '-b', 'all', '-v', 'threadtime', '-d')
+    $args = @($adbPrefix) + @('logcat', '-b', $Buffers, '-v', 'threadtime', '-d')
     $proc = Start-Process -FilePath $adb -ArgumentList $args `
         -RedirectStandardOutput $out -NoNewWindow -PassThru
     $proc.WaitForExit()
 } else {
-    $args = @($adbPrefix) + @('logcat', '-b', 'all', '-v', 'threadtime')
+    $args = @($adbPrefix) + @('logcat', '-b', $Buffers, '-v', 'threadtime')
     $proc = Start-Process -FilePath $adb -ArgumentList $args `
         -RedirectStandardOutput $out -NoNewWindow -PassThru
     Start-Sleep -Seconds $Seconds

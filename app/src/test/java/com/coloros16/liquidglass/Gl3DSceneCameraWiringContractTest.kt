@@ -55,13 +55,21 @@ class Gl3DSceneCameraWiringContractTest {
     fun sceneModeUsesExplicitFarPlane() {
         val b = body(source(), "draw")
         assertTrue(
-            "场景模式必须用指定远面的重载",
-            b.contains("CameraMatrices.buildProjection(active, aspect, sceneFar, projection)"),
+            "场景模式必须用指定远面与镜头位移的重载",
+            b.contains("CameraMatrices.buildProjection(active, aspect, sceneFar, projection, sceneShiftX)"),
         )
         assertTrue(
             "曲线模式仍用默认远面",
             b.contains("CameraMatrices.buildProjection(active, aspect, projection)"),
         )
+    }
+
+    @Test
+    fun sceneShiftOnlyCarriedByProjection() {
+        val b = body(source(), "draw")
+        assertTrue("镜头位移只进投影", b.contains("sceneShiftX"))
+        assertFalse("镜头位移不得改写场景位姿", b.contains("scenePose.x +="))
+        assertTrue("位移有逐帧写入口", body(source(), "setSceneShiftX").contains("sceneShiftX = shiftX"))
     }
 
     @Test

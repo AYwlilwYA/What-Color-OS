@@ -220,7 +220,12 @@ object KeyguardEdgeHook {
             TransitionEdge.LOCK_TO_HOME -> AodHandoffHook.noteScene(SceneState.HOME)
             else -> Unit
         }
-        val layer = AodStageHook.anyLayer()
+        if (com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.dispatch(edge, "kgd")) {
+            Lg.i(TAG, "kgd-fire edge=$edge $reason -> v2")
+            return
+        }
+        AodStageHook.prepareLockStage(edge)
+        val layer = AodStageHook.layerForEdge(edge)
         if (layer == null) {
             logThrottled("kgd-nolayer", "自绘层未挂，边沿丢弃 edge=$edge")
             return

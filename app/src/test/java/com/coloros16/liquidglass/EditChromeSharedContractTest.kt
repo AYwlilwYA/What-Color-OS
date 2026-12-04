@@ -66,9 +66,9 @@ class EditChromeSharedContractTest {
             c.contains("const val HOOK_CENTER_PAD_DP = HOOK_RADIUS_DP * HOOK_OFFSET_RATIO"),
         )
         val hit = body(c, "nearHook")
-        assertTrue("命中用同一偏移", hit.contains("HOOK_CENTER_PAD_DP"))
+        assertTrue("命中走统一的钩心求值", hit.contains("hookCenter(rect.right, width, density)"))
         val draw = body(c, "drawClockHandles")
-        assertTrue("绘制用同一比例", draw.contains("HOOK_OFFSET_RATIO"))
+        assertTrue("绘制走统一的钩心求值", draw.contains("hookCenter(rect.right, width, density)"))
     }
 
     /** ★阳性对照：旧写法命中取框角、钩画在框外，两者必然错开。 */
@@ -114,8 +114,8 @@ class EditChromeSharedContractTest {
         assertTrue("共享件定义留白", chrome().contains("const val CLOCK_PAD_DP = 12f"))
         val v = editView()
         val d = delegate()
-        assertEquals("独立页五处用留白常量（绘制/离屏测量/扣量/拉伸钳制/降级态收紧）", 5, v.split("EditChromePainter.CLOCK_PAD_DP").size - 1)
-        assertEquals("预览五处用留白常量（绘制/离屏测量/扣量/拉伸钳制/降级态收紧）", 5, d.split("EditChromePainter.CLOCK_PAD_DP").size - 1)
+        assertEquals("独立页四处用留白常量", 4, v.split("EditChromePainter.CLOCK_PAD_DP").size - 1)
+        assertEquals("预览四处用留白常量", 4, d.split("EditChromePainter.CLOCK_PAD_DP").size - 1)
         assertFalse("独立页不得再写 28dp 扣量", v.contains("28f * density"))
         assertFalse("预览不得再写 24dp 扣量", d.contains("24f * density"))
         // 按被治对象的三个函数点名，不对全文禁某个数值（同值的无关用途会被误伤）

@@ -10,10 +10,20 @@ package com.coloros16.liquidglass.engine
 object WallpaperZoomSettle {
 
     /** 补间时长：落位那 9.1% 缩水分到约 10 帧，每帧上沿移约 12px。 */
-    const val SETTLE_MS = 160L
+    const val SETTLE_MS = 320L
 
     /** 差值小于此值视为同口径，不起补间（避免浮点噪声触发无意义动画）。 */
     const val EPS = 1e-3f
+
+    fun edgeZoom(edge: TransitionEdge?, t: Float, sampled: Float): Float = when (edge) {
+        TransitionEdge.LOCK_TO_HOME, TransitionEdge.HOME_TO_LOCK -> {
+            val from = if (edge.from == SceneState.LOCK) SystemSceneMotion.WALLPAPER_SCALE_LOCK else SystemSceneMotion.WALLPAPER_SCALE_HOME
+            val to = if (edge.to == SceneState.LOCK) SystemSceneMotion.WALLPAPER_SCALE_LOCK else SystemSceneMotion.WALLPAPER_SCALE_HOME
+            val progress = SystemSceneMotion.WALLPAPER.map(t.coerceIn(0f, 1f))
+            from + (to - from) * progress
+        }
+        else -> sampled
+    }
 
     /** 该次落位是否需要补间：两端缩放不同才补。 */
     fun needed(fromZoom: Float, toZoom: Float): Boolean =

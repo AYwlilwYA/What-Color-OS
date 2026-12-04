@@ -174,7 +174,7 @@ class AodEditController(
                 if (settings.widget(def.id) != null) {
                     settings.removeWidget(def.id)
                 } else {
-                    WidgetCatalog.create(def.id)?.let { settings.setWidget(it) }
+                    WidgetCatalog.create(def.id, surface = settings.surface)?.let { settings.setWidget(it) }
                 }
                 canvas?.invalidate()
                 persist()
@@ -191,6 +191,7 @@ class AodEditController(
     private fun sizeMenu(def: WidgetDef) {
         val labels = arrayOf(
             context.getString(R.string.settings_aod_edit_size_1x1),
+            context.getString(R.string.settings_aod_edit_size_2x1),
             context.getString(R.string.settings_aod_edit_size_2x2),
             context.getString(R.string.settings_aod_edit_size_1x4),
             context.getString(R.string.settings_aod_edit_widget_remove),
@@ -198,11 +199,12 @@ class AodEditController(
         AlertDialog.Builder(context)
             .setTitle(widgetName(def))
             .setItems(labels) { _, which ->
-                val base = settings.widget(def.id) ?: WidgetCatalog.create(def.id) ?: return@setItems
+                val base = settings.widget(def.id) ?: WidgetCatalog.create(def.id, surface = settings.surface) ?: return@setItems
                 when (which) {
                     0 -> settings.setWidget(base.copy(size = WidgetSize.SPAN_1X1))
-                    1 -> settings.setWidget(base.copy(size = WidgetSize.SPAN_2X2))
-                    2 -> settings.setWidget(base.copy(size = WidgetSize.SPAN_1X4))
+                    1 -> settings.setWidget(base.copy(size = WidgetSize.SPAN_2X1))
+                    2 -> settings.setWidget(base.copy(size = WidgetSize.SPAN_2X2))
+                    3 -> settings.setWidget(base.copy(size = WidgetSize.SPAN_1X4))
                     else -> settings.removeWidget(def.id)
                 }
                 canvas?.invalidate()

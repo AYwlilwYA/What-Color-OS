@@ -64,9 +64,16 @@ class StyleDurationContractTest {
     }
 
     @Test
+    fun fullscreenKeepsOwnTransitionDuration() {
+        assertEquals(250L, AodSceneCatalog.durationOf(AodStyleCatalog.ID_FULLSCREEN, TransitionEdge.AOD_TO_LOCK))
+        assertEquals(1300L, AodSceneCatalog.durationOf(AodStyleCatalog.ID_FULLSCREEN, TransitionEdge.LOCK_TO_AOD))
+    }
+
+    @Test
     fun nonSceneStylesFallBackToSystemDuration() {
         for (id in AodStyleCatalog.allIds()) {
             if (AodSceneCatalog.forStyle(id) != null) continue
+            if (id == AodStyleCatalog.ID_FULLSCREEN) continue
             for (e in allEdges) {
                 assertEquals(
                     "非场景样式 $id edge=$e 应回系统时长",

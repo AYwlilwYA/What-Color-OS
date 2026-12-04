@@ -68,6 +68,12 @@ class EffectSettingsTest {
         s.aodInfoNotificationIcon = false
         s.aodSceneInfo = true
         s.aodNewNotification = false
+        s.aodGlassWeak = true
+        s.lockGlassWeak = true
+        s.specialArea = EffectSettings.AREA_SUBJECT
+        s.specialMask = "mask-1.png"
+        s.liquidRefraction = 3
+        s.flashPattern = "starlight"
         s.setParam(EffectParams.AOD_PHOTO_TILT, 9.5f)
         s.setParam(EffectParams.HOME_ICON_STAGGER, 40f)
         s.aodFramePair = false
@@ -100,6 +106,12 @@ class EffectSettingsTest {
         assertEquals(s.aodInfoNotificationIcon, parsed.aodInfoNotificationIcon)
         assertEquals(s.aodSceneInfo, parsed.aodSceneInfo)
         assertEquals(s.aodNewNotification, parsed.aodNewNotification)
+        assertEquals(s.aodGlassWeak, parsed.aodGlassWeak)
+        assertEquals(s.lockGlassWeak, parsed.lockGlassWeak)
+        assertEquals(s.specialArea, parsed.specialArea)
+        assertEquals(s.specialMask, parsed.specialMask)
+        assertEquals(s.liquidRefraction, parsed.liquidRefraction)
+        assertEquals(s.flashPattern, parsed.flashPattern)
         assertEquals(s.paramOverrides(), parsed.paramOverrides())
     }
 
@@ -152,5 +164,20 @@ class EffectSettingsTest {
         assertEquals(EffectCatalog.LOCK_SP_LIQUID, s.lockSpecialEffect)
         val written = s.toText()
         assertFalse(written.contains("lock.sp.vivo"))
+    }
+
+    @Test
+    fun specialAreaAndRefractionAreValidated() {
+        val bad = EffectSettings.parse("special_area=diagonal\nliquid_refraction=9\n")
+        assertEquals(EffectSettings.AREA_FULL, bad.specialArea)
+        assertEquals(EffectSettings.MAX_REFRACTION, bad.liquidRefraction)
+        val low = EffectSettings.parse("liquid_refraction=-3\n")
+        assertEquals(EffectSettings.MIN_REFRACTION, low.liquidRefraction)
+        for (area in listOf(
+            EffectSettings.AREA_FULL, EffectSettings.AREA_SUBJECT,
+            EffectSettings.AREA_BACKGROUND, EffectSettings.AREA_CUSTOM,
+        )) {
+            assertEquals(area, EffectSettings.parse("special_area=$area").specialArea)
+        }
     }
 }

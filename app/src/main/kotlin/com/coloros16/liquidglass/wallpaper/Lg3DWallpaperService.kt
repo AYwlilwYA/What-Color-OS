@@ -19,12 +19,24 @@ import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.view.Choreographer
 import android.view.SurfaceHolder
+import com.coloros16.liquidglass.App
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.CameraOrientation
+import com.coloros16.liquidglass.engine.LunarDate
+import com.coloros16.liquidglass.engine.MoonLandingSession
+import com.coloros16.liquidglass.engine.MoonSceneCamera
+import com.coloros16.liquidglass.engine.MoonSceneDriver
+import com.coloros16.liquidglass.engine.MoonSceneLanding
+import com.coloros16.liquidglass.engine.MoonScenePhrase
+import com.coloros16.liquidglass.engine.Scene3DKind
 import com.coloros16.liquidglass.engine.SceneCameraDriver
+import com.coloros16.liquidglass.engine.SceneDriver
 import com.coloros16.liquidglass.engine.SceneModeResolver
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.log.Lg
+import java.time.LocalDate
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 3D 相机壁纸服务：EGL/GLES 真三维渲染，相机视角由可配置曲线驱动。
@@ -40,6 +52,15 @@ class Lg3DWallpaperService : WallpaperService() {
         const val COMMAND_GOING_TO_SLEEP = "android.wallpaper.goingtosleep"
         const val COMMAND_WAKING_UP = "android.wallpaper.wakingup"
         const val COMMAND_KEYGUARD_GOING_AWAY = "android.wallpaper.keyguardgoingaway"
+        const val COMMAND_LAND = "action_land"
+        const val EXTRA_POSITION = "position"
+        const val ACTION_LAND_CHANGE = "miui.miwallpaper.action.LAND_CHANGE"
+
+        /** 桌面页落定判据：偏移与整页的相对偏差上限。 */
+        const val LAND_SETTLE_EPS = 0.02f
+
+        /** 锁屏落地点跨引擎共享：系统与锁屏两个引擎必须发布同一个下标。 */
+        private val moonLandingSession = MoonLandingSession()
     }
 
     private inner class SceneEngine : Engine() {
@@ -62,18 +83,31 @@ class Lg3DWallpaperService : WallpaperService() {
         private var lastRenderMs = 0L
         private var configAtMs = 0L
         private var offsetX = 0.5f
+        private var offsetStep = 0f
+        private var pendingOffsetApply = false
+        private var shiftCurrent = 0f
+        private var shiftFrom = 0f
+        private var shiftTarget = 0f
+        private var shiftStartMs = 0L
+        private var shiftActive = false
+        private var shiftFrameCount = 0
         private var config: WallpaperSettings.Scene3D = WallpaperSettings.defaults3D()
         private var lastCurveId: String? = null
         private var lastCustom: String? = null
         private var firstFrameLogged = false
 
-        private val driver = SceneCameraDriver()
+        private var driver: SceneDriver = SceneCameraDriver()
+        private val moonLight = FloatArray(3)
+        private val moonPose = MoonSceneLanding.Pose()
+        private val satelliteWorldPos = FloatArray(3)
         private var sceneActive = false
         private var ambient = false
         private var lastSceneFrameMs = 0L
         private var lockSettlePending = false
         private var sceneStateLogged: SceneState? = null
         private var screenReceiver: BroadcastReceiver? = null
+        private var landReceiver: BroadcastReceiver? = null
+        private var homeLanding = MoonSceneLanding.HOME_DEFAULT_INDEX
 
         private val lockSettle = Runnable {
             lockSettlePending = false
@@ -97,7 +131,7 @@ class Lg3DWallpaperService : WallpaperService() {
                     lastRenderMs = now
                     renderFrame(now)
                 }
-                if (sceneActive && !driver.needsFrame() && !lockSettlePending) {
+                if (sceneActive && !driver.needsFrame() && !lockSettlePending && !shiftActive) {
                     loopRunning = false
                     Lg.i(WallpaperSettings.TAG, "3d scene settled, frames parked state=${driver.state}")
                     return
@@ -112,11 +146,13 @@ class Lg3DWallpaperService : WallpaperService() {
             handler = Handler(thread.looper)
             Prefs.read(this@Lg3DWallpaperService).registerOnSharedPreferenceChangeListener(prefsListener)
             registerScreenState()
+            registerLandChange()
             Lg.i(WallpaperSettings.TAG, "3d wallpaper engine created")
         }
 
         override fun onDestroy() {
             unregisterScreenState()
+            unregisterLandChange()
             Prefs.read(this@Lg3DWallpaperService).unregisterOnSharedPreferenceChangeListener(prefsListener)
             handler.removeCallbacks(lockSettle)
             handler.post {
@@ -181,6 +217,82 @@ class Lg3DWallpaperService : WallpaperService() {
             }
         }
 
+        /**
+         * 桌面落地点变更广播：与壁纸命令同源，收到后按位置换桌面月球落点。
+         *
+         * 广播来自桌面进程，需允许跨应用接收。
+         */
+        private fun registerLandChange() {
+            unregisterLandChange()
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action != ACTION_LAND_CHANGE) return
+                    val position = intent.getIntExtra(EXTRA_POSITION, MoonSceneLanding.HOME_DEFAULT_INDEX)
+                    handler.post { applyHomeLanding(position, "broadcast") }
+                }
+            }
+            landReceiver = receiver
+            val filter = IntentFilter(ACTION_LAND_CHANGE)
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    registerReceiver(receiver, filter)
+                }
+            } catch (t: Throwable) {
+                landReceiver = null
+                Lg.w(WallpaperSettings.TAG, "3d land receiver register failed", t)
+            }
+        }
+
+        private fun unregisterLandChange() {
+            val receiver = landReceiver ?: return
+            landReceiver = null
+            try {
+                unregisterReceiver(receiver)
+            } catch (t: Throwable) {
+                Lg.w(WallpaperSettings.TAG, "3d land receiver unregister failed", t)
+            }
+        }
+
+        /** 桌面落地点变更：先记下位置，驱动就绪后按当前三态即时换位姿或暂存。 */
+        private fun applyHomeLanding(position: Int, source: String) {
+            homeLanding = position
+            if (!sceneActive) return
+            val moon = driver as? MoonSceneDriver ?: return
+            val changed = moon.setHomeLanding(position)
+            Lg.i(
+                WallpaperSettings.TAG,
+                "3d moon land source=$source position=$position changed=$changed",
+            )
+            if (changed) {
+                publishMoonLanding(SceneState.HOME)
+                armSceneFrames()
+            }
+        }
+
+        /** 把当前月球落地点写到框架侧，供 AOD 蒙层在交接边内取同一颗月球。 */
+        private fun publishMoonLanding(state: SceneState) {
+            val moon = driver as? MoonSceneDriver ?: return
+            val index = when (state) {
+                SceneState.AOD -> moon.pendingLockLandingIndex()
+                SceneState.LOCK -> moon.landingIndex()
+                SceneState.HOME -> moon.homeLandingIndex()
+            }
+            if (index < 0) return
+            val key = if (state == SceneState.HOME) Prefs.KEY_MOON_HOME_LANDING else Prefs.KEY_MOON_LOCK_LANDING
+            val svc = App.serviceRef ?: run {
+                Lg.i(
+                    WallpaperSettings.TAG,
+                    "3d moon landing publish skipped: no framework service state=$state",
+                )
+                return
+            }
+            runCatching { Prefs.remote(svc).edit().putInt(key, index).apply() }
+                .onFailure { Lg.w(WallpaperSettings.TAG, "3d moon landing publish failed state=$state", it) }
+            Lg.i(WallpaperSettings.TAG, "3d moon landing publish state=$state $key=$index")
+        }
+
         private fun keyguardLocked(): Boolean = try {
             getSystemService(KeyguardManager::class.java)?.isKeyguardLocked ?: false
         } catch (t: Throwable) {
@@ -221,6 +333,14 @@ class Lg3DWallpaperService : WallpaperService() {
                     }
                     applySceneState(SceneState.HOME, snap = false)
                 }
+                COMMAND_LAND -> {
+                    val position = extras?.getInt(EXTRA_POSITION, MoonSceneLanding.HOME_DEFAULT_INDEX)
+                        ?: MoonSceneLanding.HOME_DEFAULT_INDEX
+                    handler.post { applyHomeLanding(position, "cmd") }
+                }
+                else -> if (action != null) {
+                    Lg.i(WallpaperSettings.TAG, "3d cmd=$action extras=${extras?.keySet()?.toList()}")
+                }
             }
             return super.onCommand(action, x, y, z, extras, resultRequested)
         }
@@ -252,7 +372,7 @@ class Lg3DWallpaperService : WallpaperService() {
                     false
                 }
                 if (ok) {
-                    val sceneRenderer = Gl3DSceneRenderer()
+                    val sceneRenderer = Gl3DSceneRenderer(this@Lg3DWallpaperService.assets)
                     try {
                         sceneRenderer.onSurfaceChanged(width, height)
                         sceneRenderer.onSurfaceCreated()
@@ -297,6 +417,50 @@ class Lg3DWallpaperService : WallpaperService() {
             yPixelOffset: Int,
         ) {
             offsetX = xOffset
+            if (xOffsetStep != offsetStep) {
+                offsetStep = xOffsetStep
+                Lg.i(WallpaperSettings.TAG, "3d offset step=$offsetStep")
+            }
+            if (!sceneActive || !this::handler.isInitialized) {
+                pendingOffsetApply = true
+                return
+            }
+            handler.post {
+                pendingOffsetApply = false
+                beginShiftAnimation()
+                applyLandingFromOffset()
+            }
+        }
+
+        /**
+         * 桌面页落定后按页序换月球落地点：偏移恰好落在整页时才算落定，滑动中不动。
+         *
+         * 页序即落地点下标，越界由驱动夹紧到表内。
+         */
+        private fun applyLandingFromOffset() {
+            val step = offsetStep
+            if (step <= 0f) return
+            val raw = offsetX / step
+            val page = raw.roundToInt()
+            if (abs(raw - page) > LAND_SETTLE_EPS) return
+            applyHomeLanding(page, "offset")
+        }
+
+        /** 桌面页偏移变化：从当前镜头位移缓动到新目标，只在桌面态生效。 */
+        private fun beginShiftAnimation() {
+            if (!sceneActive || driver.state != SceneState.HOME) return
+            val target = MoonSceneCamera.projectionShiftX(offsetX)
+            if (!shiftActive && target == shiftTarget) return
+            val wasActive = shiftActive
+            shiftFrom = shiftCurrent
+            shiftTarget = target
+            shiftStartMs = SystemClock.elapsedRealtime()
+            shiftActive = true
+            if (!wasActive) {
+                shiftFrameCount = 0
+                Lg.i(WallpaperSettings.TAG, "3d shift start from=$shiftFrom to=$target")
+            }
+            armSceneFrames()
         }
 
         /**
@@ -310,20 +474,68 @@ class Lg3DWallpaperService : WallpaperService() {
                 return
             }
             sceneActive = true
+            val kind = WallpaperSettings.sceneKind(config.sceneId)
+            val body = kind.isBody
+            driver = if (body) MoonSceneDriver(session = moonLandingSession) else SceneCameraDriver()
+            target.setSceneKind(kind)
             target.setSceneCamera(driver.farPlane())
+            if (kind == Scene3DKind.MOON) {
+                val day = LunarDate.dayOf(LocalDate.now())
+                MoonScenePhrase.phaseLightDirection(day, moonLight)
+                (driver as? MoonSceneDriver)?.setHomeLanding(homeLanding)
+                (driver as? MoonSceneDriver)?.setAodLight(moonLight[0], moonLight[1], moonLight[2])
+                Lg.i(
+                    WallpaperSettings.TAG,
+                    "3d moon lunar-day=$day phase=${MoonScenePhrase.phaseOfLunarDay(day)} " +
+                        "lit=${MoonScenePhrase.illuminatedFraction(day)} light=${moonLight.toList()}",
+                )
+            }
             driver.reset(SceneModeResolver.resolve(ambient, keyguardLocked()))
+            publishMoonLanding(driver.state)
             lastSceneFrameMs = SystemClock.elapsedRealtime()
             pushScenePose(target)
             sceneStateLogged = driver.state
             Lg.i(
                 WallpaperSettings.TAG,
-                "3d mode=scene id=${config.sceneId} state=${driver.state} far=${driver.farPlane()}",
+                "3d mode=scene id=${config.sceneId} kind=${kind.name} " +
+                    "state=${driver.state} far=${driver.farPlane()}",
             )
+            if (pendingOffsetApply) {
+                pendingOffsetApply = false
+                beginShiftAnimation()
+                applyLandingFromOffset()
+            }
+        }
+
+        /** 推进桌面镜头位移缓动：与系统同形的 4s 减速曲线。 */
+        private fun advanceSceneShift(now: Long) {
+            if (!shiftActive) return
+            val t = ((now - shiftStartMs).toFloat() / MoonSceneCamera.SHIFT_MS).coerceIn(0f, 1f)
+            val d = 1f - (1f - t) * (1f - t)
+            shiftCurrent = shiftFrom + (shiftTarget - shiftFrom) * d
+            if (t >= 1f) {
+                shiftActive = false
+                Lg.i(WallpaperSettings.TAG, "3d shift done x=$shiftCurrent frames=$shiftFrameCount")
+            }
         }
 
         private fun pushScenePose(target: Gl3DSceneRenderer) {
             target.setScenePose(driver.pose())
             target.setSceneMaterial(driver.dark(), driver.rot())
+            val moon = driver as? MoonSceneDriver ?: return
+            val pose = moon.moonPose()
+            moonPose.copyFrom(pose)
+            target.setSceneMoonPose(moonPose.pos, moonPose.euler, moonPose.light)
+            val satellite = moon.satellitePose()
+            satelliteWorldPos[0] = moonPose.pos[0] + satellite.pos[0]
+            satelliteWorldPos[1] = moonPose.pos[1] + satellite.pos[1]
+            satelliteWorldPos[2] = moonPose.pos[2] + satellite.pos[2]
+            target.setSceneSatellitePose(
+                satelliteWorldPos,
+                satellite.euler,
+                satellite.scale,
+                satellite.visible,
+            )
         }
 
         /**
@@ -351,11 +563,36 @@ class Lg3DWallpaperService : WallpaperService() {
 
         private fun applySceneState(next: SceneState, snap: Boolean) {
             if (!sceneActive) return
+            if (next != SceneState.HOME) {
+                shiftActive = false
+                shiftCurrent = shiftTarget
+            }
             val changed = driver.retarget(next, snap)
             if (changed || sceneStateLogged != next) {
                 sceneStateLogged = next
                 Lg.i(WallpaperSettings.TAG, "3d scene state=$next snap=$snap")
+                val moon = driver as? MoonSceneDriver
+                if (moon != null) {
+                    val pose = moon.moonTargetPose()
+                    Lg.i(
+                        WallpaperSettings.TAG,
+                        "3d moon landing state=$next index=${moon.landingIndex()} " +
+                            "pos=${pose.pos.toList()} euler=${pose.euler.toList()} light=${pose.light.toList()}",
+                    )
+                    Lg.i(
+                        WallpaperSettings.TAG,
+                        "3d moon satellite state=$next running=${moon.satelliteRunning()}",
+                    )
+                    if (moon.flyRunning()) {
+                        val pose = driver.pose()
+                        Lg.i(
+                            WallpaperSettings.TAG,
+                            "3d moon fly start z=${pose.z} fov=${pose.fovDeg}",
+                        )
+                    }
+                }
             }
+            if (changed) publishMoonLanding(next)
             if (changed || snap) armSceneFrames()
         }
 
@@ -369,6 +606,7 @@ class Lg3DWallpaperService : WallpaperService() {
             if (loopRunning) return
             ensureChoreographer()
             resumeAnchorMs = SystemClock.elapsedRealtime()
+            lastSceneFrameMs = resumeAnchorMs
             loopRunning = true
             lastRenderMs = 0L
             configAtMs = 0L
@@ -393,6 +631,7 @@ class Lg3DWallpaperService : WallpaperService() {
 
         private fun renderFrame(now: Long) {
             if (!surfaceReady) return
+            if (shiftActive) shiftFrameCount++
             if (now - configAtMs >= 1000L) {
                 configAtMs = now
                 val fresh = WallpaperSettings.read3D(this@Lg3DWallpaperService)
@@ -423,9 +662,22 @@ class Lg3DWallpaperService : WallpaperService() {
                     if (sceneActive) {
                         val delta = now - lastSceneFrameMs
                         lastSceneFrameMs = now
+                        val moon = driver as? MoonSceneDriver
+                        val flyBefore = moon?.flyRunning() == true
                         driver.advance(delta)
+                        if (flyBefore && moon?.flyRunning() == false) {
+                            val pose = driver.pose()
+                            Lg.i(
+                                WallpaperSettings.TAG,
+                                "3d moon fly done z=${pose.z} fov=${pose.fovDeg}",
+                            )
+                        }
                         pushScenePose(scene)
                     }
+                    advanceSceneShift(now)
+                    scene.setSceneShiftX(
+                        if (sceneActive && driver.state == SceneState.HOME) shiftCurrent else 0f,
+                    )
                     scene.draw(progress, offsetX, config.parallax, elapsed / 1000f)
                 } catch (t: Throwable) {
                     Lg.e(WallpaperSettings.TAG, "3d draw failed, fallback to solid clear", t)

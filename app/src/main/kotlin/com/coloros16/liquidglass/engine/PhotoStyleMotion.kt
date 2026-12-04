@@ -73,7 +73,7 @@ object PhotoStyleMotion {
 
     private val EASE = CubicBezierEasing(0.33f, 0f, 0.67f, 1f)
     private val LINEAR = Easing.LINEAR
-    private val DEFAULT: Easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
+    private val DEFAULT: Easing = Easing.ACCELERATE_DECELERATE
 
     private fun track(durationMs: Long, delayMs: Long, x1: Float, y1: Float, x2: Float, y2: Float) =
         PhotoTrack(durationMs, delayMs, CubicBezierEasing(x1, y1, x2, y2))
@@ -159,6 +159,9 @@ object PhotoStyleMotion {
 
     /** 双图配对只在留光款成立，其余款式即使开了开关也不配对。 */
     fun pairedEnabled(styleId: Int, framePair: Boolean): Boolean = framePair && styleId == 1
+
+    /** 相框倾斜只在留光款生效，其余照片款拿到该参数也不旋转。 */
+    fun tiltEnabled(styleId: Int): Boolean = styleId == 1
 
     /** 配对是否真的生效：款式支持、开关开、且第二张照片已解出。 */
     fun pairedActive(styleId: Int, framePair: Boolean, hasFramePhoto: Boolean): Boolean =
@@ -281,6 +284,10 @@ object PhotoStyleMotion {
             val p = if (duration <= 0.01f) 1f else ((elapsed - delay) / duration).coerceIn(0f, 1f)
             out.v[slot] = from[slot] + (to[slot] - from[slot]) * curve.map(p)
         }
+
+        // 到 1 必须精确落在目标态：视频跨度按整毫秒取整会让 p 差一丝，
+        // 端点残留约 667µs，帧序号会掉到 000 而不是 start/end。
+        if (t >= 1f) for (slot in 0 until 8) out.v[slot] = to[slot]
 
         val blend = style.blendDuration(tr).toFloat()
         val q = if (blend <= 0f) 1f else (elapsed / blend).coerceIn(0f, 1f)

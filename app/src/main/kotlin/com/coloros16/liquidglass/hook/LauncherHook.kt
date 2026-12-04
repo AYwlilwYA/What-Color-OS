@@ -281,6 +281,12 @@ object LauncherHook {
     private const val ELEMENT_CAPTURE_COOLDOWN_MS = 2000L
     /** 运动追踪连续无位移帧数上限：达到即停帧回调，由后续宿主登记/位移重新武装。 */
     private const val MOTION_IDLE_FRAMES = 6
+    /** 宿主登记几何的最小可见面积比：低于它视为动画期裁剪/屏外，保留上一次完整映射。 */
+    private const val REGION_MIN_VISIBLE_AREA_RATIO = 0.2f
+    /** 页面滚动信号的最小重绘间隔（ms）：每个 vsync 最多一次，offset 高频回调不叠加重绘。 */
+    private const val SCROLL_INVALIDATE_MIN_INTERVAL_MS = 16L
+    /** 文件夹开合动画结束后补一次重录的延迟（ms）：盖住壁纸缩放结束后的工作区落位。 */
+    private const val FOLDER_SETTLE_INVALIDATE_MS = 250L
     /** CONIC 角权重默认（本模块未用 CONIC，保留常量占位） */
     @Suppress("unused")
     private const val DEFAULT_CORNER_WEIGHT = (8.0f * 1.1f) / (3.0f * 1.1f + 3.0f)
@@ -660,9 +666,18 @@ object LauncherHook {
     /** 材质参数变化重录合并标志（避免连续调参时每帧都全量 invalidate） */
     @Volatile
     private var materialInvalidatePosted = false
-    /** 滚动事件监听是否已挂上（桌面滑动时重新武装运动追踪） */
+    /** 已挂滚动监听的 ViewTreeObserver（view 树重建后是新实例，按实例去重；弱引用防泄漏）。 */
+    private val scrollTrackingVtos = java.util.WeakHashMap<android.view.ViewTreeObserver, Boolean>()
+    /** 上一次壁纸 offset 信号（页面滚动的可靠来源，与壁纸条带是否可滚无关）。 */
     @Volatile
-    private var scrollTrackingAttached = false
+    private var lastWallpaperOffsetSignalX = Float.NaN
+    @Volatile
+    private var lastWallpaperOffsetSignalY = Float.NaN
+    /** 滚动信号重绘节流（跨线程读写，按毫秒时间戳）。 */
+    @Volatile
+    private var lastScrollInvalidateAtMs = 0L
+    /** 文件夹开合动画结束后的单次补录（事件驱动一次，不轮询）。 */
+    private val folderSettleInvalidate = Runnable { invalidateRegisteredHostViews() }
     /** 框架 prefs 变更监听（跨进程实现可能不支持，注册失败即只依赖 TTL 重读） */
     private var materialPrefsListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
     /** 缓存的 Launcher 根 SurfaceControl（反射 hostView.getRootView().getViewRootImpl().getSurfaceControl()） */
@@ -2214,6 +2229,7 @@ object LauncherHook {
                         if (args != null && args.size >= 3) {
                             val x = (args[1] as? Float) ?: 0f
                             val y = (args[2] as? Float) ?: 0f
+                            onWallpaperOffsetSignal(x, y)
                             wallpaperOffsetX = x
                             wallpaperOffsetY = y
                             applyWallpaperParallaxShift()
@@ -2227,6 +2243,25 @@ object LauncherHook {
         } catch (t: Throwable) {
             Lg.e(TAG, "LauncherHook mount FAILED: $CLASS_WALLPAPER_MANAGER#$METHOD_SET_WALLPAPER_OFFSETS", t)
         }
+    }
+
+    /** 页面滚动信号：壁纸 offset 变化即宿主在平移（与壁纸条带是否可滚无关）→ 重武装并重录。
+     *  hook 来自 WALLPAPER_TRANSACTION_EXECUTOR 线程，View/Choreographer 操作统一回主线程。 */
+    private fun onWallpaperOffsetSignal(x: Float, y: Float) {
+        val changed = lastWallpaperOffsetSignalX.isNaN() || lastWallpaperOffsetSignalY.isNaN() ||
+            abs(x - lastWallpaperOffsetSignalX) > WP_SCALE_EPS ||
+            abs(y - lastWallpaperOffsetSignalY) > WP_SCALE_EPS
+        lastWallpaperOffsetSignalX = x
+        lastWallpaperOffsetSignalY = y
+        if (!changed) return
+        mainHandler().post {
+            motionIdleFrames = 0
+            kickMotionTracker()
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastScrollInvalidateAtMs < SCROLL_INVALIDATE_MIN_INTERVAL_MS) return
+        lastScrollInvalidateAtMs = now
+        postInvalidateRegistered()
     }
 
     /** offset 变化 → 平移壁纸条带快照的 region（复用同一位图，零重裁、零入队）；region 未变则完全静默。 */
@@ -2314,6 +2349,7 @@ object LauncherHook {
             if (from.isNaN() || to.isNaN()) return
             if (from == to) {
                 applyWallpaperZoom(to)
+                scheduleFolderSettleInvalidate(FOLDER_SETTLE_INVALIDATE_MS)
                 return
             }
             val durRaw = readWallpaperNumber(b, WP_KEY_DURATION)
@@ -2340,9 +2376,21 @@ object LauncherHook {
                 zoomAnimRunning = true
                 mainHandler().removeCallbacks(zoomTick)
                 mainHandler().post(zoomTick)
+                scheduleFolderSettleInvalidate(durationMs + FOLDER_SETTLE_INVALIDATE_MS)
             }
         } catch (t: Throwable) {
             Lg.e(TAG, "wallpaper zoom: parse command failed", t)
+        }
+    }
+
+    /** 文件夹/应用开合动画结束后的单次重录：动画期窄条/屏外几何不残留到落位后。 */
+    private fun scheduleFolderSettleInvalidate(delayMs: Long) {
+        try {
+            val handler = mainHandler()
+            handler.removeCallbacks(folderSettleInvalidate)
+            handler.postDelayed(folderSettleInvalidate, delayMs.coerceAtLeast(0L))
+        } catch (t: Throwable) {
+            Lg.w(TAG, "folder settle: schedule invalidate failed", t)
         }
     }
 
@@ -2463,6 +2511,22 @@ object LauncherHook {
         applyLauncherCornerWrite(blurLayerForCorner, key, resolvedCorner, bw.toFloat(), bh.toFloat(), "$hostName")
         registerHostView(hostView)
         val previous = screenRegionMap[key]
+        // 动画/跨页期间 getGlobalVisibleRect 会给出被裁掉的窄条或屏外矩形；
+        // 用它覆盖完整映射会让玻璃按错误采样窗录制，之后没有重绘就一直错下去。
+        if (isDegenerateRegion(region, bw, bh)) {
+            if (previous == null) {
+                logOncePerSecond("region-geom-skip") {
+                    Lg.w(TAG, "coord: $hostName 跳过退化几何 region=$region raw=${bw}x${bh}")
+                }
+                return
+            }
+            motionIdleFrames = 0
+            kickMotionTracker()
+            logOncePerSecond("region-geom-keep") {
+                Lg.d(TAG, "coord: $hostName 保留上次映射（本帧 region 退化 $region raw=${bw}x${bh}）")
+            }
+            return
+        }
         screenRegionMap[key] = RegionEntry(
             region,
             Rect(0, 0, bw, bh),
@@ -2471,11 +2535,9 @@ object LauncherHook {
             SystemClock.uptimeMillis(),
             WeakReference(hostView),
         )
-        // 位移重新武装运动追踪（静止后帧回调已停，后续位移仍要被观测到）
-        if (previous != null && previous.region != region) {
-            motionIdleFrames = 0
-            kickMotionTracker()
-        }
+        // 每次登记都重新武装：动画期 onDraw 会反复进来，静止 6 帧后才自然停
+        motionIdleFrames = 0
+        kickMotionTracker()
         if (previous == null) {
             if (screenRegionMap.size > 512) screenRegionMap.clear()
             Lg.i(
@@ -2487,6 +2549,22 @@ object LauncherHook {
             triggerBackgroundCapture()
         }
         // 位置/尺寸/重绘更新仅写表不重抓（背景为静态壁纸快照，srcRect 渲染侧实时折算已跟手）
+    }
+
+    /** 登记几何是否退化：裁剪到屏内后不足原始面积的阈值（动画期窄条/整块屏外）。 */
+    private fun isDegenerateRegion(region: RectF, rawW: Int, rawH: Int): Boolean {
+        if (region.width() <= 0f || region.height() <= 0f) return true
+        val rawArea = rawW.toFloat() * rawH.toFloat()
+        if (rawArea <= 0f) return true
+        val dm = android.content.res.Resources.getSystem().displayMetrics
+        val left = maxOf(region.left, 0f)
+        val top = maxOf(region.top, 0f)
+        val right = minOf(region.right, dm.widthPixels.toFloat())
+        val bottom = minOf(region.bottom, dm.heightPixels.toFloat())
+        val visibleW = right - left
+        val visibleH = bottom - top
+        if (visibleW <= 0f || visibleH <= 0f) return true
+        return visibleW * visibleH < rawArea * REGION_MIN_VISIBLE_AREA_RATIO
     }
 
     /** 调试快照条目 TTL（超时条目视为已回收，不进快照）。 */
@@ -4383,16 +4461,18 @@ object LauncherHook {
      * 挂滚动监听：桌面左右滑动时宿主自身会被平移/滚动，getLocationOnScreen 未必变化，
      * 只靠逐帧比对会误判静止而停掉运动追踪 → 玻璃内容冻结。
      * 滚动事件（页面切换、工作区滚动）一到就清零静止计数并重新武装。
+     * 按 ViewTreeObserver 实例去重：宿主换到重建后的新树上要重新挂，旧树不再重复挂。
      */
     private fun ensureScrollTracking(view: View) {
-        if (scrollTrackingAttached) return
         try {
             val vto = view.viewTreeObserver ?: return
+            if (scrollTrackingVtos.containsKey(vto)) return
+            if (!vto.isAlive) return
             vto.addOnScrollChangedListener {
                 motionIdleFrames = 0
                 kickMotionTracker()
             }
-            scrollTrackingAttached = true
+            scrollTrackingVtos[vto] = true
             Lg.i(TAG, "launcher motion: scroll listener attached")
         } catch (t: Throwable) {
             Lg.w(TAG, "launcher motion: attach scroll listener failed", t)

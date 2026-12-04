@@ -1,6 +1,7 @@
 package com.coloros16.liquidglass
 
 import com.coloros16.liquidglass.engine.EffectOverlayPolicy
+import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -92,5 +93,13 @@ class EffectOverlayPolicyTest {
         assertEquals(1f, EffectOverlayPolicy.strengthFor(1f), 0.0001f)
         assertEquals(0f, EffectOverlayPolicy.strengthFor(-0.3f), 0.0001f)
         assertEquals(1f, EffectOverlayPolicy.strengthFor(1.7f), 0.0001f)
+    }
+
+    @Test
+    fun drawableSlotCoversWallpaperAndSpecialAlone() {
+        assertTrue(EffectOverlayPolicy.hasDrawableSlot(EffectCatalog.LOCK_WP_STRIPES_FINE, null))
+        assertTrue(EffectOverlayPolicy.hasDrawableSlot(null, EffectCatalog.LOCK_SP_BOKEH))
+        assertFalse(EffectOverlayPolicy.hasDrawableSlot(null, null))
+        assertFalse(EffectOverlayPolicy.hasDrawableSlot(EffectCatalog.LOCK_WP_NONE, EffectCatalog.LOCK_SP_NONE))
     }
 }

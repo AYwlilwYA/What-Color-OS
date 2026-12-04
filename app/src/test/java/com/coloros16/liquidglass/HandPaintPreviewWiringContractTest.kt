@@ -112,10 +112,26 @@ class HandPaintPreviewWiringContractTest {
         assertTrue("非自播进度必须是整幅", Regex("""HandPaintTimeline\.stop\(handPaintPlay\)\s*\n\s*1f""").containsMatchIn(fn))
     }
 
+    /** 单帧补画有点数预算，未补完必须续帧，否则预览停在半幅。 */
+    @Test
+    fun previewKeepsFramesWhilePointsPending() {
+        val fn = body(src("ui/aod/AodPreviewView.kt"), "drawHandPaintScene")
+        assertTrue("必须取未补完数", fn.contains("handPaintPending = r.pending()"))
+        assertTrue("未补完必须续帧", fn.contains("if (silk != null && (handPaintPending > 0 ||"))
+        assertTrue(
+            "阳性对照：只按时间轴续帧会在补画中途停下",
+            !fn.contains("if (playing && silk != null && HandPaintTimeline.needsFrame(handPaintPlay, now)) postInvalidateOnAnimation()"),
+        )
+        assertTrue("补画收口必须有正向日志", fn.contains("\"handpaint done style=\$style"))
+        assertTrue(
+            "同一款同一轮只记一次",
+            fn.contains("(style != handPaintDoneStyle || handPaintPlay.originMs != handPaintDoneOrigin)"),
+        )
+    }
+
     /** 轨迹未就绪不许早退：锁屏/桌面内容层与时钟照画，只是没有花。 */
     @Test
-    fun pendingStillDrawsLockHomeAndClock() {
-        val fn = body(src("ui/aod/AodPreviewView.kt"), "drawHandPaintScene")
+    fun pendingStillDrawsLockHomeAndClock() {        val fn = body(src("ui/aod/AodPreviewView.kt"), "drawHandPaintScene")
         assertTrue("未就绪必须留日志", fn.contains("logHandPaint(\"pending style="))
         val pending = fn.substring(fn.indexOf("if (silk == null)"), fn.indexOf("val lockHome ="))
         assertTrue("未就绪分支不许 return", !pending.contains("return"))

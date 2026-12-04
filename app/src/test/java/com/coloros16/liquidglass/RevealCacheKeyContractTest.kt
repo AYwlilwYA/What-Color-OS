@@ -96,19 +96,19 @@ class RevealCacheKeyContractTest {
 
     /** 键必须含 UI 缩放与图标集与页数：它们决定桌面图标的几何与内容。 */
     @Test
-    fun keyCarriesHomeGeometryInputs() {
+    fun keyIgnoresLiveDesktopIconGeometry() {
         assertTrue("键缺 uiScale", capture.contains("\$uiScale"))
-        assertTrue("键缺图标集身份", capture.contains("System.identityHashCode(homeIcons)"))
-        assertTrue("键缺桌面页数", capture.contains("\$homePages"))
+        assertFalse("键不得依赖图标集身份", capture.contains("System.identityHashCode(homeIcons)"))
+        assertFalse("键不得依赖桌面页数", capture.contains("\$homePages"))
     }
 
     /** 快照必须画静态图标（目标态已落位），不许带入场相位与错峰位移。 */
     @Test
-    fun revealSnapshotUsesStaticIcons() {
-        assertTrue("桌面快照必须静态画图标", capture.contains("drawAppGrid(off, homeGeometry(w, h), -1L)"))
+    fun revealSnapshotOnlyDrawsDesktopBackdrop() {
+        assertFalse("桌面快照不得预绘图标", capture.contains("drawAppGrid(off"))
         assertFalse("快照不许走带入场相位的整层", capture.contains("drawSceneHomeIcons(off"))
         assertFalse("快照不许走带错峰的 Dock 整层", capture.contains("drawSceneHomeDock(off"))
-        assertTrue("快照 Dock 必须走默认满可见度", capture.contains("drawDock(off, homeGeometry(w, h))"))
+        assertFalse("桌面快照不得预绘底栏", capture.contains("drawDock(off"))
         assertFalse("快照不许读入场相位", capture.contains("iconEntranceElapsedMs()"))
         assertFalse("快照不许读错峰姿态", capture.contains("homeStaggerPose("))
     }

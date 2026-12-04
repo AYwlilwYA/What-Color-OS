@@ -165,6 +165,30 @@ class TransitionEvaluatorTest {
     }
 
     @Test
+    fun maskNeverDrawnOnLockHomeEdges() {
+        // 锁屏面只改背景（壁纸）：即使配方误开遮罩，LOCK↔HOME 也不许画
+        val evaluator = evaluatorWith(
+            TransitionProfile(
+                mask = MaskLayerConfig(enabled = true, easing = Easing.LINEAR),
+                content = ContentLayerConfig(enabled = true, easing = Easing.LINEAR),
+            ),
+        )
+        val out = TransitionParams()
+        for (edge in listOf(TransitionEdge.LOCK_TO_HOME, TransitionEdge.HOME_TO_LOCK)) {
+            evaluator.evaluate(edge, 0.5f, screen, fullCap, fullCap, out)
+            assertFalse("$edge 不许开遮罩", out.maskEnabled)
+            assertEquals("$edge 遮罩半径必须为 0", 0f, out.maskRadius, 0.001f)
+        }
+        assertTrue(evaluator.maskAllowed(TransitionEdge.AOD_TO_LOCK))
+        assertTrue(evaluator.maskAllowed(TransitionEdge.LOCK_TO_AOD))
+        assertFalse(evaluator.maskAllowed(TransitionEdge.LOCK_TO_HOME))
+        assertFalse(evaluator.maskAllowed(TransitionEdge.HOME_TO_LOCK))
+        // 息屏相关的边不属于「锁屏面」，遮罩仍归息屏效果
+        assertTrue(evaluator.maskAllowed(TransitionEdge.AOD_TO_HOME))
+        assertTrue(evaluator.maskAllowed(TransitionEdge.HOME_TO_AOD))
+    }
+
+    @Test
     fun maskLayerBlockedByCapabilitiesFallsBackToContent() {
         val evaluator = evaluatorWith(
             TransitionProfile(

@@ -254,7 +254,7 @@ class SeamProfilePolicyContractTest {
         val b = body(s, "applyContentLayers")
         assertTrue("必须取世界契约", b.contains("val hasWorld = worldSpec() != null"))
         assertTrue("必须传两个条件", b.contains("choose(layers != null, hasWorld)"))
-        assertTrue("日志用实际来源", b.contains("logContentSource(useLayers, edge)"))
+        assertTrue("日志用实际来源", b.contains("logContentSource(useLayers, edge, params.t)"))
     }
 
     /** 默认配方仍在（未识别边兜底），不被逐边配方取代。 */
@@ -313,6 +313,67 @@ class SeamProfilePolicyContractTest {
         val out = TransitionParams()
         ev.evaluate(TransitionEdge.AOD_TO_LOCK, 1f, screen, caps, caps, out)
         assertTrue("0.999 末帧仍会淡出", out.srcAlpha < 0.5f)
+    }
+
+    /** 全景形态的锁屏→息屏不裁圆：遮罩与推移都关掉，交给整屏直淡。 */
+    @Test
+    fun fullFormDisablesRevealMaskOnLockToAod() {
+        val p = TransitionProfile(mask = MaskLayerConfig(enabled = true), content = ContentLayerConfig())
+        SeamProfilePolicy.apply(TransitionEdge.LOCK_TO_AOD, p, fullForm = true)
+        assertFalse("全景回息屏不得裁圆", p.mask.enabled)
+        assertFalse("直淡不推移", p.content.enabled)
+        assertEquals(SlideDirection.NONE, p.content.direction)
+        assertEquals(0f, p.content.slideFraction, 0f)
+    }
+
+    /** 用户只要求锁屏→息屏直淡；反向揭开保留圆。 */
+    @Test
+    fun fullFormKeepsMaskOnAodToLock() {
+        val p = TransitionProfile(mask = MaskLayerConfig(enabled = true), content = ContentLayerConfig())
+        SeamProfilePolicy.apply(TransitionEdge.AOD_TO_LOCK, p, fullForm = true)
+        assertTrue("反向仍走圆揭开", p.mask.enabled)
+        assertEquals(1f, p.mask.outerFadeStart, 0f)
+    }
+
+    /** 非全景形态不受影响（零回归）。 */
+    @Test
+    fun partialFormKeepsRevealMask() {
+        val p = TransitionProfile(mask = MaskLayerConfig(enabled = true), content = ContentLayerConfig())
+        SeamProfilePolicy.apply(TransitionEdge.LOCK_TO_AOD, p, fullForm = false)
+        assertTrue("局部样式仍裁圆", p.mask.enabled)
+        assertEquals(1f, p.mask.outerFadeStart, 0f)
+    }
+
+    /** 阳性对照：不带全景标记时同一条边仍有遮罩，证明差异来自形态而不是边。 */
+    @Test
+    fun positiveControlSameEdgeWithoutFullFormStillMasks() {
+        val p = TransitionProfile(mask = MaskLayerConfig(enabled = true), content = ContentLayerConfig())
+        SeamProfilePolicy.apply(TransitionEdge.LOCK_TO_AOD, p)
+        assertTrue(p.mask.enabled)
+    }
+
+    /** 求值器输出层：全景直淡必须真的没有遮罩，不能只改配方字段。 */
+    @Test
+    fun fullFormEvaluationHasNoMask() {
+        val ev = TransitionEvaluator()
+        val p = TransitionProfile(mask = MaskLayerConfig(enabled = true), content = ContentLayerConfig())
+        SeamProfilePolicy.apply(TransitionEdge.LOCK_TO_AOD, p, fullForm = true)
+        ev.setProfile(TransitionEdge.LOCK_TO_AOD, p)
+        val out = TransitionParams()
+        ev.evaluate(TransitionEdge.LOCK_TO_AOD, 0.5f, screen, caps, caps, out)
+        assertFalse("全景直淡不得出遮罩", out.maskEnabled)
+        assertEquals(0f, out.maskRadius, 0f)
+    }
+
+    /** hook 必须按样式形态下发到锁屏→息屏边，并在形态真变时打诊断。 */
+    @Test
+    fun hookAppliesFullFormToLockToAod() {
+        val b = body(hook(), "applyMaskCenter")
+        assertTrue("必须读样式形态", b.contains("style?.form == AodForm.FULL"))
+        assertTrue("必须把形态写进配方", b.contains("fullForm = full"))
+        assertTrue("形态真变要留诊断", b.contains("aod-mask-full"))
+        val home = body(hook(), "applyHomeTransition")
+        assertTrue("重建配方时也要带上形态", home.contains("fullForm = maskFullForm == true"))
     }
 
     /** 旧默认 0.35 行为不变（零回归）。 */

@@ -86,10 +86,10 @@ class IconEntranceDurationSourceContractTest {
     fun wrongDenominatorLeavesIconLaggingOnSail() {
         val out = IconEntranceState()
         val id = EffectCatalog.HOME_ICON_FOREGROUND_FLY
-        HomeMotion.iconEntrance(id, 0, 12, 200L, 420f, 28f, 60f, out)
+        HomeMotion.iconEntrance(id, 200L, 420f, 60f, out)
         val wrongAlpha = out.alpha
         val wrongScale = out.scale
-        HomeMotion.iconEntrance(id, 0, 12, 960L, 420f, 28f, 60f, out)
+        HomeMotion.iconEntrance(id, 960L, 420f, 60f, out)
         assertEquals("正确分母下 t=0.25 早已落位", 1f, out.alpha, 1e-4f)
         assertEquals("落位缩放归 1", 1f, out.scale, 1e-4f)
         assertTrue("错分母下仍未落位 alpha=$wrongAlpha", wrongAlpha < 0.9f)
@@ -153,11 +153,11 @@ class IconEntranceDurationSourceContractTest {
         )
     }
 
-    /** 控制器播放用的也是三参重载，两侧同一个函数。 */
+    /** 控制器播放用同一份三参（含 settings）时长入口，锁屏↔桌面走系统真值。 */
     @Test
     fun controllerPlaysWithThreeArgOverload() {
         assertTrue(
-            controller().contains("AodSceneCatalog.durationOf(draftId, edge, effects)"),
+            controller().contains("AodSceneCatalog.previewDurationOf(draftId, edge, effects)"),
         )
     }
 
@@ -176,10 +176,11 @@ class IconEntranceDurationSourceContractTest {
     @Test
     fun edgeFilterUnchanged() {
         val fn = body(preview(), "iconEntranceElapsedMs")
-        assertTrue(fn.contains("TransitionEdge.LOCK_TO_HOME"))
-        assertTrue(fn.contains("TransitionEdge.AOD_TO_HOME"))
+        assertTrue(fn.contains("effEdge.to == SceneState.HOME"))
+        assertTrue(fn.contains("effEdge.from != SceneState.HOME"))
         assertTrue("其它边仍返回 -1", fn.contains("return -1L"))
-        assertTrue("拖动仍走整轨进度", fn.contains("SceneTimeline.localT(scrubP)"))
+        assertTrue("边取自拖动有向取样", fn.contains("if (scrubP >= 0f) scrubEdge else edge"))
+        assertTrue("拖动仍走段内进度", fn.contains("if (scrubP >= 0f) scrubT else t"))
     }
 
     /** 三参重载在不接管时回落两参，默认行为逐位不变。 */

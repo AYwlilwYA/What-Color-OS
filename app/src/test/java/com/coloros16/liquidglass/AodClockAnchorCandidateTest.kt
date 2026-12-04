@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * 息屏时钟锚点候选：id 优先、类名兜底的契约。
@@ -12,6 +13,86 @@ import org.junit.Test
  * 时钟内容可能由插件提供（类名不在本进程类空间），故必须有 id 路径。
  */
 class AodClockAnchorCandidateTest {
+
+    private val roms = listOf(
+        "reference/pdem30/decompiled/systemui/sources",
+        "reference/dc_sysui_160014/sources",
+    )
+
+    private fun root(): File {
+        var dir = File(System.getProperty("user.dir"))
+        while (dir.parentFile != null && !File(dir, "settings.gradle.kts").exists()) {
+            dir = dir.parentFile
+        }
+        return dir
+    }
+
+    @Test
+    fun candidateIdsResolveInBothRomsByName() {
+        val base = root()
+        for (name in AodStageAnchors.AOD_CLOCK_IDS) {
+            for (r in roms) {
+                val rf = File(base, "$r/com/android/systemui/R.java")
+                assertTrue("$r R.java", rf.isFile)
+                val hit = rf.useLines { lines ->
+                    lines.any { it.contains("public static final int $name = 0x") }
+                }
+                assertTrue("$r id.$name", hit)
+            }
+        }
+    }
+
+    @Test
+    fun candidateIdValuesDifferAcrossRomsSoNameLookupIsRequired() {
+        val base = root()
+        for (name in AodStageAnchors.AOD_CLOCK_IDS) {
+            val values = roms.map { r ->
+                val rf = File(base, "$r/com/android/systemui/R.java")
+                rf.useLines { lines ->
+                    lines.first { it.contains("public static final int $name = 0x") }
+                        .substringAfter("= ").trim().removeSuffix(";")
+                }
+            }
+            assertTrue("$name 两代 id 数值应不同，故必须按名解析", values[0] != values[1])
+        }
+    }
+
+    @Test
+    fun anchorPickIsStableAndMissDiagResolvesByName() {
+        val hook = File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt").readText()
+        val fn = hook.substringAfter("private fun findAodClock(").substringBefore("private var lazyMountEdge")
+        assertTrue("尺寸为 0 的候选也要记下来（否则 apply 与 restore 可能拿到不同层级的视图）", fn.contains("zeroSized"))
+        assertTrue(
+            "放宽返回必须排在类名兜底之前（类名兜底可能返回更外层宿主，锚点层级会漂）",
+            fn.indexOf("if (zeroSized != null)") in 0 until fn.indexOf("findByClassSuffix"),
+        )
+        assertTrue(
+            "已布局的共用宿主必须优先于零尺寸候选（零尺寸视图上写不进任何属性）",
+            fn.indexOf("noteClockSource(\"shared:") in 0 until fn.indexOf("if (zeroSized != null)"),
+        )
+        val diag = hook.substringAfter("private fun clockMissDiag(").substringBefore("private class ClockTreeScan")
+        assertTrue("miss 诊断必须按名解析 id", diag.contains("val rid = id(name)"))
+        assertFalse("诊断不许只读缓存（未解析的候选会被漏报成空）", diag.contains("ids[name] ?: 0"))
+    }
+
+    @Test
+    fun fullScreenClockHostGetsAlphaOnly() {
+        val src = File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/ClockAnchorApply.kt").readText()
+        assertTrue(
+            "整屏容器一律走引擎策略件判定（比例只留一份真值）",
+            src.contains("val container = AodClockTargetPolicy.isFullScreen(w, h, screenW, screenH)"),
+        )
+        val body = src.substringAfter("if (container) {").substringBefore("} else if (rest != null)")
+        assertTrue("容器分支不许平移", body.contains("dx = 0f") && body.contains("dy = 0f"))
+        assertTrue("容器分支不许旋转", src.contains("val rot = if (container) 0f else anchor.rotationDeg"))
+        assertTrue("容器分支仍要落透明度", src.contains("apply-container"))
+        assertTrue(
+            "容器分支的缩放/拉伸必须归一",
+            src.contains("val scale = if (container) {") &&
+                src.contains("val sx = if (container) 1f") &&
+                src.contains("val sy = if (container) 1f"),
+        )
+    }
 
     @Test
     fun candidateIdsAreFiveAndAllNonEmpty() {
@@ -121,5 +202,26 @@ class AodClockAnchorCandidateTest {
     @Test
     fun secureSuffixesUnaffected() {
         assertEquals(5, AodStageAnchors.SECURE_SUFFIXES.size)
+    }
+
+    @Test
+    fun restoreFallsBackToTheViewThatWasApplied() {
+        val hook = File(root(), "app/src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt").readText()
+        assertTrue(
+            "息屏时钟候选按当下可见性挑，收尾时共用宿主可能已隐藏 ⇒ 必须记下施加时那个视图",
+            hook.contains("private fun noteAodClockApplied"),
+        )
+        val restore = hook.substringAfter("private fun restoreClocks(").substringBefore("private fun findLockRoot(")
+        assertTrue("还原必须走施加时记账的目标", restore.contains("aodClockTarget(stage)"))
+        assertFalse("还原不许再按当下树重挑（会挑到别的层，变换留在原视图上）", restore.contains("findAodClock(stage)"))
+        val target = hook.substringAfter("private fun aodClockTarget(").substringBefore("private fun findLockClock(")
+        assertTrue("没有记账才回退重新挑", target.contains("findAodClock(stage)"))
+        assertTrue("还原目标不可见时要留一条可裁决诊断", target.contains("stage-clock-bound"))
+        val static = hook.substringAfter("private fun applyStaticClock(").substringBefore("private val driftRuns")
+        assertTrue("静止态施加后要记账", static.contains("noteAodClockApplied("))
+        val frame = hook.substringAfter("private fun applyClockAnchor(").substringBefore("private fun clockHostOf(")
+        assertTrue("转场帧施加后要记账", frame.contains("noteAodClockApplied("))
+        val tail = hook.substringAfter("private fun applyClockTailScale(").substringBefore("/** 息屏防烧屏")
+        assertTrue("补尾缩放施加后要记账", tail.contains("noteAodClockApplied("))
     }
 }

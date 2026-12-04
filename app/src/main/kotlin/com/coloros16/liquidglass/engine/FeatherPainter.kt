@@ -81,6 +81,25 @@ object FeatherPainter {
         return 1f - opaque
     }
 
+    /**
+     * 内侧羽化：第 i 层（0=最内）的半径因子与该层不透明度（中心 1 → 外沿 0）。
+     *
+     * 层按整圆由外向内叠画，每层覆盖所有更小的半径，故累计值按
+     * `P_i = Π_{j=i..n-1}(1-a_j) = 1 - featherAlpha(t_i)` 反解。
+     */
+    fun ringStepInside(i: Int, steps: Int = RING_STEPS): FloatArray {
+        val n = if (steps < 1) 1 else steps
+        if (n == 1) return floatArrayOf(1f, 1f)
+        val k = i.coerceIn(0, n - 1)
+        val t = (k + 1f) / n
+        val alpha = (1f - remainAt(k, n) / remainAt(k + 1, n)).coerceIn(0f, 1f)
+        return floatArrayOf(t, alpha)
+    }
+
+    /** 第 idx 层叠完后，半径外侧的剩余透光量。 */
+    private fun remainAt(idx: Int, steps: Int): Float =
+        if (idx >= steps) 1f else 1f - MaskGeometry.featherAlpha((idx + 1f) / steps, 0f, 1f)
+
     /** 该层的半径插值因子对应的目标累计不透明度。 */
     fun targetAlphaAt(t: Float): Float = 1f - MaskGeometry.featherAlpha(t, 0f, 1f)
 }

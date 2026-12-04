@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.engine.edit
 
+import com.coloros16.liquidglass.engine.ClockPerspective
 import java.util.Locale
 
 /**
@@ -28,6 +29,24 @@ class LockLayoutSettings(val surface: EditSurface = EditSurface.LOCK) {
     var clockStretchY: Float = 1f
         set(value) {
             field = value.coerceIn(MIN_CLOCK_STRETCH, MAX_CLOCK_STRETCH)
+        }
+
+    /** 时钟平面俯仰角（度）：正数上边后仰。 */
+    var clockTiltX: Float = 0f
+        set(value) {
+            field = value.coerceIn(-ClockPerspective.MAX_ANGLE_DEG, ClockPerspective.MAX_ANGLE_DEG)
+        }
+
+    /** 时钟平面偏航角（度）：正数右侧后仰。 */
+    var clockTiltY: Float = 0f
+        set(value) {
+            field = value.coerceIn(-ClockPerspective.MAX_ANGLE_DEG, ClockPerspective.MAX_ANGLE_DEG)
+        }
+
+    /** 透视视距（字号倍数）：越大越平。 */
+    var clockPerspective: Float = ClockPerspective.DEFAULT_DISTANCE
+        set(value) {
+            field = value.coerceIn(ClockPerspective.MIN_DISTANCE, ClockPerspective.MAX_DISTANCE)
         }
     var snapEnabled: Boolean = true
 
@@ -82,6 +101,13 @@ class LockLayoutSettings(val surface: EditSurface = EditSurface.LOCK) {
         return true
     }
 
+    /** 删除新增的大丸槽；系统两个默认槽删了也会被解析期补回，故拒删。 */
+    fun removePill(typeId: String): Boolean {
+        if (typeId == PillType.FLASHLIGHT.id || typeId == PillType.CAMERA.id) return false
+        pillContentMap.remove(typeId)
+        return pillMap.remove(typeId) != null
+    }
+
     /** 拖动时钟；按编辑面轴约束采纳结果，FREE 两轴都写回。 */
     fun moveClock(x: Float, y: Float, threshold: Float = SnapEngine.DEFAULT_THRESHOLD): SnapResult {
         val targetY = if (surface.axis == EditAxis.FREE) y else clockY
@@ -101,6 +127,9 @@ class LockLayoutSettings(val surface: EditSurface = EditSurface.LOCK) {
         out.append("clock.scale=").append(clockScale).append('\n')
         out.append("clock.stretch_x=").append(clockStretchX).append('\n')
         out.append("clock.stretch_y=").append(clockStretchY).append('\n')
+        out.append("clock.tilt_x=").append(clockTiltX).append('\n')
+        out.append("clock.tilt_y=").append(clockTiltY).append('\n')
+        out.append("clock.perspective=").append(clockPerspective).append('\n')
         out.append("clock.font=").append(style.fontFamily).append('\n')
         out.append("clock.weight=").append(style.weight).append('\n')
         out.append("clock.letter_spacing=").append(style.letterSpacing).append('\n')
@@ -181,6 +210,9 @@ class LockLayoutSettings(val surface: EditSurface = EditSurface.LOCK) {
                 "clock.scale" -> value.toFloatOrNull()?.let { settings.clockScale = it }
                 "clock.stretch_x" -> value.toFloatOrNull()?.let { settings.clockStretchX = it }
                 "clock.stretch_y" -> value.toFloatOrNull()?.let { settings.clockStretchY = it }
+                "clock.tilt_x" -> value.toFloatOrNull()?.let { settings.clockTiltX = it }
+                "clock.tilt_y" -> value.toFloatOrNull()?.let { settings.clockTiltY = it }
+                "clock.perspective" -> value.toFloatOrNull()?.let { settings.clockPerspective = it }
                 "clock.font" -> parseToken(value)?.let { settings.clock = settings.clock.copy(fontFamily = it) }
                 "clock.weight" -> value.toIntOrNull()?.let { settings.clock = settings.clock.copy(weight = it) }
                 "clock.letter_spacing" -> value.toFloatOrNull()
@@ -200,7 +232,7 @@ class LockLayoutSettings(val surface: EditSurface = EditSurface.LOCK) {
             val typeId = rest.substring(0, dot)
             val field = rest.substring(dot + 1)
             if (!WidgetCatalog.isKnown(typeId)) return
-            var widget = settings.widgetMap[typeId] ?: WidgetCatalog.create(typeId) ?: return
+            var widget = settings.widgetMap[typeId] ?: WidgetCatalog.create(typeId, surface = settings.surface) ?: return
             when (field) {
                 "on" -> parseFlag(value)?.let { widget = widget.copy(enabled = it) }
                 "x" -> value.toFloatOrNull()?.let { widget = widget.copy(x = it) }

@@ -196,7 +196,7 @@ class AodDiagnosticChannelContractTest {
             .readText()
         val body = src.substringAfter("override fun onScrubStart()").substringBefore("override fun onScrubMove")
         assertTrue("拖动开始必须复位播放边长", body.contains("preview.playbackEdgeMs = 0L"))
-        assertTrue("复位必须在 scrub = true 之后（玩家已进入拖动）", body.indexOf("scrub = true") < body.indexOf("playbackEdgeMs = 0L"))
+        assertTrue("接管现有边保留播放账本", body.substringBefore("else if (!resuming)").contains("heldEdge = activeEdge") && !body.substringBefore("else if (!resuming)").contains("playbackEdgeMs = 0L"))
         // 阳性对照：不清零时，3840 的账本会把 650 的边拉成 5.9 倍慢动作
         val stale = 3840L
         val real = 650L
@@ -246,5 +246,21 @@ class AodDiagnosticChannelContractTest {
             hook.contains("saw=\${bridge.clock.pumpSawMovement()} src=\${bridge.clock.state().source}"))
         assertTrue("不起播也必须留一条（否则零 stage-play 分不清是哪条分支）",
             hook.contains("stage-play-skip") && hook.contains("t=\${bridge.clock.state().t}"))
+    }
+
+    @Test
+    fun photoFrameLogsEightChannelsWithStyleId() {
+        val world = world()
+        val b = body(world, "logPhotoFrame")
+        assertTrue("照片款必须有自己的逐帧日志", b.contains("world-photo"))
+        assertTrue("必须带样式 id（否则多款混在一段日志里分不开）", b.contains("pid="))
+        assertTrue("八条通道必须全打，缺一条就没法逐帧对真值",
+            b.contains("v[0]") && b.contains("v[7]"))
+        assertTrue("边内必须与镜片帧同档 120ms 采样", b.contains("FAST_THROTTLE_MS"))
+        assertTrue("节流键必须单独分账，不能与镜片帧共用污染端点",
+            b.contains("\"photo:\" + edge.name"))
+        val draw = body(world, "drawPhoto")
+        assertTrue("必须在采样后同帧取通道（否则日志 t 与通道错帧）",
+            draw.contains("logPhotoFrame(edge, t, photo.id, photoValues.v)"))
     }
 }

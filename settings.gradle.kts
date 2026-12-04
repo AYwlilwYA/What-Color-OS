@@ -18,3 +18,6 @@ rootProject.name = "ColorOS16-LiquidGlass"
 include(":app")
 include(":demo")
 include(":testnotif")
+
+include(":probe-alive")
+project(":probe-alive").projectDir = file("tools/probe-alive")

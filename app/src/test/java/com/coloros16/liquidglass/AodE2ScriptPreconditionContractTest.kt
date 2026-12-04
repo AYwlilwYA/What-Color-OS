@@ -101,11 +101,16 @@ class AodE2ScriptPreconditionContractTest {
     @Test
     fun everyLogReadingScriptOpensGate() {
         val dir = File("../scripts")
-        val offenders = dir.listFiles { f -> f.name.startsWith("aod_") && f.name.endsWith(".py") }!!
-            .filter { it.name != "aod_enable_logs.py" }
-            .filter { it.readText().contains("logcat") }
-            .filterNot { it.readText().contains("ensure_log_gate") }
+        // 只认「真的去设备侧拉 logcat」的写法；离线分析器（读已抓好的日志文件）开了闸也没用
+        val pulls = Regex("logcat\\s+-|[\"']logcat[\"']")
+        val pullers = dir.listFiles { f -> f.name.startsWith("aod_") && f.name.endsWith(".py") }!!
+            .filter { pulls.containsMatchIn(it.readText()) }
             .map { it.name }
+        // 空样本自证：正则失效时 offenders 恒空，判据会静默变成恒真
+        assertTrue("一个拉 logcat 的脚本都没识别到 ⇒ 正则或目录失效：$pullers", pullers.size >= 5)
+        val offenders = pullers
+            .filter { it != "aod_enable_logs.py" }
+            .filterNot { File(dir, it).readText().contains("ensure_log_gate") }
         assertTrue("这些脚本读日志但没开闸：$offenders", offenders.isEmpty())
         // 闸必须在 main 里、且早于任何导航（goto_preview / am start）
         val audit = File("../scripts/aod_midframe_audit.py").readText()
@@ -457,5 +462,21 @@ class AodE2ScriptPreconditionContractTest {
         val noSpace = realWithLk.replace(" par=AodRootLayout lk=", " par=AodRootLayoutlk=")
         val bad = Regex(frame).find(noSpace)
         assertTrue("无空格时 par 被吞成一体", bad != null && bad.groupValues[5] == "AodRootLayoutlk=0.500")
+    }
+
+    /**
+     * 照片逐帧判分器：零样本必须 INCONCLUSIVE、必须自测、不得默认设备。
+     *
+     * 它判的是「帧序列成立与否」，不重算引擎真值；真值由引擎单测与 alive 源码对表保证。
+     */
+    @Test
+    fun photoFrameVerifierPreconditionsHold() {
+        val src = script("aod_photo_frames_e2.py")
+        assertTrue("必须自带自测，且每个判决分支都有样本", src.contains("--self-test") && src.contains("def self_test"))
+        assertTrue("零样本必须判 INCONCLUSIVE 而不是 PASS", src.contains("零条 world-photo"))
+        assertTrue("必须要求显式日志路径，不得静默跑默认目标", src.contains("if not args:"))
+        assertFalse("不得内置 adb 目标默认值", src.contains("emulator-5554"))
+        assertFalse("不得把过滤管道塞进脚本（过滤由分析侧做）", Regex("findstr|Select-String").containsMatchIn(src))
+        assertTrue("照片透明度跳变阈值必须有", src.contains("ALPHA_STEP"))
     }
 }

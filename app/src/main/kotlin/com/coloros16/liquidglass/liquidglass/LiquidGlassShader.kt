@@ -7,6 +7,7 @@ import android.graphics.RectF
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
+import com.coloros16.liquidglass.config.CornerRadii
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -50,6 +51,8 @@ object LiquidGlassShader {
         uniform vec2  uSourceSize;       // uSource 位图像素尺寸；(0,0)=调用方未喂尺寸 → 越界判定只判负方向
         uniform vec2  uViewport;         // 面板绘制尺寸 px（fragCoord ∈ [0,W]×[0,H]，local 坐标）
         uniform float uCornerRadius;     // SDF 圆角半径 px（几何/折射/高光用，与模糊半径解耦）
+        uniform float uCornerRadiiEnable; // 四角独立圆角开关（1=uCornerRadii 生效；0=单半径 uCornerRadius，逐像素零变化）
+        uniform vec4  uCornerRadii;      // 四角半径 px（x=左上, y=右上, z=右下, w=左下；uCornerRadiiEnable=0 时忽略）
         uniform float uCornerIsConic;    // 本体角 CONIC 开关（1=三次贝塞尔 sdBezierDistance + shader 内 1.5×半径；0=RBox 圆弧）
         uniform float uCornerWeight;     // 本体 CONIC 角权重（系统 CornerParamsKt fMax=(8·w)/(3·w+3) 变换后值；uCornerIsConic=0 时忽略）
         uniform float uCornerConicBlend; // [2026-08-13] 本体角 CONIC↔圆弧平滑过渡权重（0=纯圆弧 sdRoundedRect，1=纯 CONIC sdBezierDistance；
@@ -146,6 +149,22 @@ object LiquidGlassShader {
             return outside + inside;
         }
 
+        // 按象限取四角半径：coord.y<0 = 上（AGSL 屏幕坐标 y 向下）。
+        float cornerRadiusAt(float2 coord, float4 radii) {
+            if (coord.x < 0.0) {
+                return (coord.y < 0.0) ? radii.x : radii.w;
+            }
+            return (coord.y < 0.0) ? radii.y : radii.z;
+        }
+
+        float sdRoundedRect4(float2 coord, float2 halfSize, float4 radii) {
+            float r = cornerRadiusAt(coord, radii);
+            float2 cornerCoord = abs(coord) - (halfSize - float2(r));
+            float outside = length(max(cornerCoord, 0.0)) - r;
+            float inside = min(max(cornerCoord.x, cornerCoord.y), 0.0);
+            return outside + inside;
+        }
+
         // 归一化 SDF 梯度：边缘/角部指向外，内部为方向场。**全定义域连续**（见下）。
         // ★ [2026-10-10 spec/97] 本函数自本版起**只喂高光 hl**（`dot(sdfGrad, lightDir)`）——
         //   折射方向已改走下面的 [gradRefract]。原因：折射带宽 = 0.5×短边（spec/95），带深入到
@@ -175,6 +194,18 @@ object LiquidGlassShader {
             // dot = (x·cosθ − h·sinθ)/L，零点在 x = h·tanθ（1312×248、θ=43° → x≈±116）→
             // 高光在顶边裂成亮-暗-亮两处断点（真机实证）。高 > 宽 的元素则是左右边。
             float depth = sdRoundedRect(coord, halfSize, radius);
+            float t = smoothstep(-max(radius, 1.0) * 0.5, 0.0, depth);
+            return sign(coord) * normalize(mix(dirInner, dirEdge, t));
+        }
+
+        // 四角独立版：方向场半径按象限取，深度用四角 SDF 保证中线连续。
+        float2 gradSdRoundedRect4(float2 coord, float2 halfSize, float4 radii) {
+            float radius = cornerRadiusAt(coord, radii);
+            float2 a = abs(coord);
+            float2 cornerCoord = a - (halfSize - float2(radius));
+            float2 dirEdge = normalize(max(cornerCoord, 0.0) + float2(0.0001));
+            float2 dirInner = normalize(a + float2(0.0001));
+            float depth = sdRoundedRect4(coord, halfSize, radii);
             float t = smoothstep(-max(radius, 1.0) * 0.5, 0.0, depth);
             return sign(coord) * normalize(mix(dirInner, dirEdge, t));
         }
@@ -238,6 +269,11 @@ object LiquidGlassShader {
             }
             float z = max(wy + wx + wa, 1e-4);
             return sign(coord) * (v / z);
+        }
+
+        // 四角独立版：角弧圆心按象限半径取。
+        float2 gradRefract4(float2 coord, float2 halfSize, float4 radii) {
+            return gradRefract(coord, halfSize, cornerRadiusAt(coord, radii));
         }
 
         // ---------- CONIC（三次贝塞尔）圆角 SDF（系统 BlurDrawableShaderCornerStringKt.sdBezierDistance 移植） ----------
@@ -323,6 +359,9 @@ object LiquidGlassShader {
         // （[spec/18] 本体角 CONIC：cc=1.5×radius、圆弧↔CONIC 平滑过渡、半径≥短边一半退化为胶囊）。
         // 抽成函数是为了让伴球用与本体**完全同一套角模型**（主体与伴球在系统里同源于 setCornerParams）。
         float mbShapeSDF(float2 p, float2 hs) {
+            if (uCornerRadiiEnable > 0.5) {
+                return sdRoundedRect4(p, hs, uCornerRadii);
+            }
             float r = uCornerRadius;
             float d = sdRoundedRect(p, hs, r);
             if (uCornerIsConic > 0.5) {
@@ -625,6 +664,12 @@ object LiquidGlassShader {
             }
             float2 centeredCoord = (coord + uParallax - uMaskOffset) - bodyCenter;
             float radius = uCornerRadius;
+            bool perCorner = uCornerRadiiEnable > 0.5;
+            float4 radiiRaw = uCornerRadii;
+            float4 radiiGrad = min(radiiRaw * 1.5, float4(min(halfSize.x, halfSize.y)));
+            float cornerForMb = perCorner
+                ? max(max(radiiRaw.x, radiiRaw.y), max(radiiRaw.z, radiiRaw.w))
+                : radius;
             // [spec/18 圆角过渡区深挖修正] 本体角 CONIC —— 逻辑已抽到 mbShapeSDF（cc=1.5×radius、
             // 圆弧↔CONIC 平滑过渡 uCornerConicBlend、半径≥短边一半退化为圆/胶囊），此处只算方向场半径。
             // 原实证：cc=1.5×radius 必然 > halfSize → 贝塞尔角区判定 any(|p|<=b-cc) 恒 false →
@@ -633,7 +678,7 @@ object LiquidGlassShader {
             // 本体原始 SDF（union 前快照）：掩码段用它分离「本体」与「桥区/伴球」——
             // 桥区豁免 = 融合场 ∧ 本体之外，见掩码段 max(sdRaw, -sdBody)。
             float sdBody = sdRaw;
-            float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
+            float gradRadius = min(cornerForMb * 1.5, min(halfSize.x, halfSize.y));
 
             // [doc/spec/100 方案2] metaball 并集：本体 ↔ ≤3 伴球 pairwise smooth-min 融合。
             // uMetaballEnable == 0（默认）→ 整段不执行 → sdRaw / sdfGrad / nBlend 与改动前逐位一致。
@@ -647,17 +692,21 @@ object LiquidGlassShader {
                 float mbStrength = max(uMetaballParam.y, 0.0001);
                 float mbMode = uMetaballParam.z;
                 float dAcc = sdRaw;
-                float2 gAcc = gradSdRoundedRect(centeredCoord, halfSize, gradRadius);
-                float2 rAcc = gradRefract(centeredCoord, halfSize, gradRadius);
+                float2 gAcc = perCorner
+                    ? gradSdRoundedRect4(centeredCoord, halfSize, radiiGrad)
+                    : gradSdRoundedRect(centeredCoord, halfSize, gradRadius);
+                float2 rAcc = perCorner
+                    ? gradRefract4(centeredCoord, halfSize, radiiGrad)
+                    : gradRefract(centeredCoord, halfSize, gradRadius);
                 MbPair pr;
                 pr = mbFuse(w, uBodyRect.xy, uBodyRect.zw, uBall1.xy, uBall1.zw,
-                            uCornerRadius, mbBs, mbBs, mbStrength, mbMode, gradRadius);
+                            cornerForMb, mbBs, mbBs, mbStrength, mbMode, gradRadius);
                 if (pr.d < dAcc) { dAcc = pr.d; gAcc = pr.g; rAcc = pr.r; }
                 pr = mbFuse(w, uBodyRect.xy, uBodyRect.zw, uBall2.xy, uBall2.zw,
-                            uCornerRadius, mbBs, mbBs, mbStrength, mbMode, gradRadius);
+                            cornerForMb, mbBs, mbBs, mbStrength, mbMode, gradRadius);
                 if (pr.d < dAcc) { dAcc = pr.d; gAcc = pr.g; rAcc = pr.r; }
                 pr = mbFuse(w, uBodyRect.xy, uBodyRect.zw, uBall3.xy, uBall3.zw,
-                            uCornerRadius, mbBs, mbBs, mbStrength, mbMode, gradRadius);
+                            cornerForMb, mbBs, mbBs, mbStrength, mbMode, gradRadius);
                 if (pr.d < dAcc) { dAcc = pr.d; gAcc = pr.g; rAcc = pr.r; }
                 sdRaw = dAcc;
                 mbGrad = gAcc;
@@ -667,7 +716,9 @@ object LiquidGlassShader {
             // @LG-MB-END
             float sd = min(sdRaw, 0.0);   // 外部像素 clamp 到 0（circleMap 定义域 [0,1] 防 NaN）
             // 纯 SDF 梯度（高光专用；高光不混 depth 径向分量）
-            float2 sdfGrad = gradSdRoundedRect(centeredCoord, halfSize, gradRadius);
+            float2 sdfGrad = perCorner
+                ? gradSdRoundedRect4(centeredCoord, halfSize, radiiGrad)
+                : gradSdRoundedRect(centeredCoord, halfSize, gradRadius);
             if (mbOn > 0.5) {
                 // [doc/spec/100] 融合场梯度 = 各分量梯度的 h 凸组合（mbFuse 内已合成），全定义域连续
                 // → 高光 band 沿融合轮廓连续、**不在桥上断裂**；幅值≈0（两侧法线对消的中轴）时保留
@@ -696,7 +747,9 @@ object LiquidGlassShader {
                 // [2026-10-10 spec/97] 方向场改走 gradRefract（返回值幅值 = 方向可信度），
                 // 替代旧的 `sdfGrad + uDepth×球面径向` —— 旧场在宽元素内部退化成「从中心径向」，
                 // 与局部边界法线差 70~80° → 内容被横向拽向中心 → 玻璃内部奇怪扭曲图案。
-                float2 nBlend = gradRefract(centeredCoord, halfSize, gradRadius);
+                float2 nBlend = perCorner
+                    ? gradRefract4(centeredCoord, halfSize, radiiGrad)
+                    : gradRefract(centeredCoord, halfSize, gradRadius);
                 if (mbOn > 0.5) {
                     // [doc/spec/100] 折射方向场同样换成融合场（mbFuse 内按同一 h 凸组合），
                     // 桥区因此进入折射环带分支并获得方向；腰线处两侧法线相消 → 幅值（方向可信度）
@@ -965,6 +1018,8 @@ object LiquidGlassShader {
         val edgeStroke: Float = 0f,
         /** 外描边宽度 px（uEdgeStrokeWidth；自可见边界向内渐隐）。 */
         val edgeStrokeWidth: Float = 1.2f,
+        /** 四角独立圆角 px（TL/TR/BR/BL）；null = 关闭，沿用 [cornerRadius] 单半径（逐像素零变化）。 */
+        val cornerRadii: CornerRadii? = null,
     )
 
     /**
@@ -1139,6 +1194,13 @@ object LiquidGlassShader {
         shader.setFloatUniform("uSourceLowResRect", lowResSourceRect.left, lowResSourceRect.top, lowResSourceRect.width(), lowResSourceRect.height())
         shader.setFloatUniform("uViewport", max(params.viewportWidth, 1f), max(params.viewportHeight, 1f))
         shader.setFloatUniform("uCornerRadius", params.cornerRadius)
+        val radii = params.cornerRadii
+        shader.setFloatUniform("uCornerRadiiEnable", if (radii != null) 1f else 0f)
+        shader.setFloatUniform(
+            "uCornerRadii",
+            radii?.leftTop ?: 0f, radii?.rightTop ?: 0f,
+            radii?.rightBottom ?: 0f, radii?.leftBottom ?: 0f,
+        )
         shader.setFloatUniform("uCornerIsConic", if (params.cornerIsConic) 1f else 0f)
         shader.setFloatUniform("uCornerWeight", params.cornerWeight)
         shader.setFloatUniform("uCornerConicBlend", cornerConicBlend)

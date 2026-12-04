@@ -8,6 +8,15 @@ package com.coloros16.liquidglass.engine
  */
 object WorldDrawPolicy {
 
-    fun allowWorld(active: Boolean, surface: SceneState): Boolean =
+    /**
+     * 本层本帧是否允许出任何像素。
+     *
+     * 世界层、效果层、整屏压暗走同一个判据：锁屏/桌面面挂在窗口根上，
+     * 静止期任何一项照画都会盖住系统内容，只有转场期才允许。
+     */
+    fun allowPaint(active: Boolean, surface: SceneState): Boolean =
         active || surface == SceneState.AOD
+
+    fun allowWorld(active: Boolean, surface: SceneState): Boolean =
+        allowPaint(active, surface)
 }

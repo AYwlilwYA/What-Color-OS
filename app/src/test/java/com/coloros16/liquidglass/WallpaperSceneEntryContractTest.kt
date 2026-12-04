@@ -141,8 +141,15 @@ class WallpaperSceneEntryContractTest {
     fun sceneNoneIsEmptyString() {
         assertEquals("", com.coloros16.liquidglass.wallpaper.WallpaperSettings.SCENE_NONE)
         assertEquals("snowmountain", com.coloros16.liquidglass.wallpaper.WallpaperSettings.SCENE_SNOW_MOUNTAIN)
+        assertEquals("moon", com.coloros16.liquidglass.wallpaper.WallpaperSettings.SCENE_MOON)
         assertTrue(!com.coloros16.liquidglass.wallpaper.WallpaperSettings.validScene(""))
         assertTrue(!com.coloros16.liquidglass.wallpaper.WallpaperSettings.validScene("bogus"))
         assertTrue(com.coloros16.liquidglass.wallpaper.WallpaperSettings.validScene("snowmountain"))
+        assertTrue(com.coloros16.liquidglass.wallpaper.WallpaperSettings.validScene("moon"))
+        assertTrue(com.coloros16.liquidglass.wallpaper.WallpaperSettings.isMoonScene("moon"))
+        assertTrue(!com.coloros16.liquidglass.wallpaper.WallpaperSettings.isMoonScene("snowmountain"))
+        for (id in listOf("earth", "mars", "saturn", "geometry")) {
+            assertTrue("新增场景 $id 必须有效", com.coloros16.liquidglass.wallpaper.WallpaperSettings.validScene(id))
+        }
     }
 }

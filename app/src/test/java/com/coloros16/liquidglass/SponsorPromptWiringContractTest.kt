@@ -36,6 +36,15 @@ class SponsorPromptWiringContractTest {
     }
 
     @Test
+    fun declarationComesFirst() {
+        val src = activity()
+        assertTrue(
+            "声明未确认时必须让位且不消费档位",
+            src.contains("if (!xmlPrefs.getBoolean(XML_KEY_DECLARED, false)) return"),
+        )
+    }
+
+    @Test
     fun declineTriggersStarPrompt() {
         val src = activity()
         assertTrue("拒绝后必须追弹点星提示", src.contains("showStarPrompt()"))

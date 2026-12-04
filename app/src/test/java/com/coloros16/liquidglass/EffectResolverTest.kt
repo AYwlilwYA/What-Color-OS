@@ -4,6 +4,7 @@ import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.effect.EffectBlockReason
 import com.coloros16.liquidglass.engine.effect.EffectCapabilities
 import com.coloros16.liquidglass.engine.effect.EffectCatalog
+import com.coloros16.liquidglass.engine.effect.EffectKind
 import com.coloros16.liquidglass.engine.effect.EffectResolver
 import com.coloros16.liquidglass.engine.effect.EffectSettings
 import org.junit.Assert.assertEquals
@@ -39,11 +40,20 @@ class EffectResolverTest {
     }
 
     @Test
-    fun unimplementedDepth3dIsBlockedFirst() {
+    fun depth3dPassesOnStaticWallpaper() {
         val s = settings()
         s.lockSpecialEffect = EffectCatalog.LOCK_SP_DEPTH_3D
-        val resolved = EffectResolver.resolve(s, panoramaOnly.copy(photoSceneAvailable = true))
-        assertEquals(EffectBlockReason.UNIMPLEMENTED, resolved.lockSpecial.reason)
+        val resolved = EffectResolver.resolve(s, panoramaOnly)
+        assertEquals(EffectBlockReason.NONE, resolved.lockSpecial.reason)
+        assertTrue(resolved.lockSpecial.applied)
+    }
+
+    @Test
+    fun depth3dBlockedOnLiveWallpaper() {
+        val s = settings()
+        s.lockSpecialEffect = EffectCatalog.LOCK_SP_DEPTH_3D
+        val resolved = EffectResolver.resolve(s, panoramaOnly.copy(scene3dActive = true))
+        assertEquals(EffectBlockReason.NEEDS_STATIC_WALLPAPER, resolved.lockSpecial.reason)
     }
 
     @Test
@@ -62,14 +72,13 @@ class EffectResolverTest {
     }
 
     @Test
-    fun lenticularAlsoNeedsGyro() {
+    fun lenticularNeedsGyro() {
         val s = settings()
         s.allowAodDynamic = true
         s.lockSpecialEffect = EffectCatalog.LOCK_SP_LENTICULAR
-        assertEquals(
-            EffectBlockReason.NEEDS_GYRO,
-            EffectResolver.resolve(s, panoramaOnly).lockSpecial.reason,
-        )
+        val noGyro = EffectResolver.resolve(s, panoramaOnly).lockSpecial
+        assertEquals(EffectBlockReason.NEEDS_GYRO, noGyro.reason)
+        assertFalse("无陀螺仪不放行", noGyro.applied)
         assertEquals(
             EffectBlockReason.NONE,
             EffectResolver.resolve(s, panoramaGyro).lockSpecial.reason,
@@ -133,5 +142,36 @@ class EffectResolverTest {
             EffectCatalog.HOME_TRANSITION_CROSSFADE,
             com.coloros16.liquidglass.engine.effect.HomeMotion.transitionForEdge(TransitionEdge.LOCK_TO_HOME, s),
         )
+    }
+
+    @Test
+    fun textureEffectsBlockedByScene3dWallpaper() {
+        val scene3d = noCaps.copy(scene3dActive = true)
+        val s = settings()
+        for (def in EffectCatalog.of(EffectKind.LOCK_WALLPAPER).filter { it.textureBased }) {
+            s.lockWallpaperEffect = def.id
+            val blocked = EffectResolver.resolve(s, scene3d).lockWallpaper
+            assertEquals("id=${def.id} 3D 壁纸下被拦", EffectBlockReason.NEEDS_STATIC_WALLPAPER, blocked.reason)
+            assertEquals("id=${def.id} 回退无效果", EffectCatalog.LOCK_WP_NONE, blocked.effectiveId)
+            assertEquals(
+                "id=${def.id} 静态壁纸下放行",
+                EffectBlockReason.NONE,
+                EffectResolver.resolve(s, noCaps).lockWallpaper.reason,
+            )
+        }
+    }
+
+    @Test
+    fun nonTextureEffectsIgnoreScene3d() {
+        val scene3d = noCaps.copy(scene3dActive = true)
+        val s = settings()
+        for (id in listOf(EffectCatalog.LOCK_WP_NONE, EffectCatalog.LOCK_WP_BLUR)) {
+            s.lockWallpaperEffect = id
+            assertEquals(
+                "id=$id 不受 3D 壁纸影响",
+                EffectBlockReason.NONE,
+                EffectResolver.resolve(s, scene3d).lockWallpaper.reason,
+            )
+        }
     }
 }

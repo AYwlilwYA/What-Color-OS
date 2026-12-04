@@ -163,16 +163,19 @@ class EffectLayerOrderContractTest {
     // ---------------------------------------------------------------- 层调用点接线
 
     @Test
-    fun allThreeBranchesPassTheSameCallback() {
+    fun allFourBranchesPassTheSameCallback() {
         val d = body(layer(), "drawWorld")
         val count = Regex("onBackdrop = \\{ paintEffectInsideWorld\\(canvas, w, h\\) \\}").findAll(d).count()
-        assertEquals("三个分支各一处", 3, count)
+        assertEquals("四个分支各一处", 4, count)
     }
 
     /** 世界层内画过就不再在外面补画，避免一帧画两次。 */
+    /** 绘制路径：onDraw 开内容层，世界层与效果层在 drawContent 里画。 */
+    private fun drawPath(text: String): String = body(text, "onDraw") + body(text, "drawContent")
+
     @Test
     fun noDoubleDrawWhenWorldAlreadyPaintedIt() {
-        val d = body(layer(), "onDraw")
+        val d = drawPath(layer())
         assertTrue("按标志跳过", d.contains("if (!effectDrawnInWorld) drawEffect(canvas, w, h)"))
         assertTrue("每帧复位", d.contains("effectDrawnInWorld = false"))
         val paint = body(layer(), "paintEffectInsideWorld")
@@ -183,7 +186,7 @@ class EffectLayerOrderContractTest {
     /** 阳性对照：修前 onDraw 无条件在世界层之后叠效果。 */
     @Test
     fun positiveControlOldOrderPaintedEffectAfterWholeWorld() {
-        val d = body(layer(), "onDraw")
+        val d = drawPath(layer())
         val worldAt = d.indexOf("drawWorld(canvas, w, h)")
         val effectAt = d.indexOf("drawEffect(canvas, w, h)")
         assertTrue("世界层仍先调", worldAt in 0 until effectAt)
@@ -199,7 +202,7 @@ class EffectLayerOrderContractTest {
         val d = body(layer(), "drawWorld")
         assertTrue("无契约直接返回", d.contains("val spec = worldSpec ?: return false"))
         assertTrue("NONE 分支返 false", d.contains("SkyBranchPolicy.Branch.NONE -> false"))
-        val od = body(layer(), "onDraw")
+        val od = drawPath(layer())
         assertTrue("标志初值 false 才会补画", layer().contains("private var effectDrawnInWorld = false"))
         assertTrue("补画路径仍在", od.contains("if (!effectDrawnInWorld) drawEffect("))
     }

@@ -72,6 +72,9 @@ object SeedlingSceneGate {
         }
     }
 
+    /** 当前场景是否允许岛显示（事件驱动状态快照，同步可读；不做即时重算）。 */
+    fun visibleNow(): Boolean = lastVisible
+
     /** 场景变化重算（下拉面板展开等外部事件也可调）。 */
     fun reevaluate() {
         mainHandler.post {
@@ -98,7 +101,7 @@ object SeedlingSceneGate {
         return SeedlingKindPolicy.shouldShow(
             kind,
             SeedlingTakeoverHook.kindSwitches(),
-            SeedlingDisplayRules(),
+            SeedlingDisplayRules(hideOnShade = false),
             scene,
             masterEnabled = SeedlingTakeoverHook.takeoverEnabled(),
         )

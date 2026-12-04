@@ -25,6 +25,10 @@ data class GlassElementEntry(
     val presetKey: String,
     val overrides: Map<String, Float>,
     val enabled: Boolean,
+    /** 玻璃施加期间把宿主不透明背景暂存后置 null（否则实底盖死玻璃输出），还原时恢复。 */
+    val clearOpaqueBg: Boolean = false,
+    /** 清底的最小 alpha（0..255）：宿主底色 alpha 达到该值才清；半透明蒙层按钮用低于 255 的值。 */
+    val clearBgMinAlpha: Int = 255,
 ) {
     val anchorKey: String get() = "$anchorClassName#${anchorViewId ?: ""}"
 

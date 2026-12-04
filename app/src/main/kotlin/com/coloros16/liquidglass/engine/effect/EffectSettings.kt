@@ -35,6 +35,24 @@ class EffectSettings {
     var aodSceneInfo: Boolean = false
     var aodNewNotification: Boolean = true
 
+    /** 息屏液态效果减弱：只作用于液态特殊效果，强度按 [GlassWeakPolicy.WEAK_SCALE] 打折。 */
+    var aodGlassWeak: Boolean = false
+
+    /** 锁屏液态效果减弱：同上，作用于锁屏面。 */
+    var lockGlassWeak: Boolean = false
+
+    /** 特殊效果作用范围：全图 / 主体 / 背景 / 自定义蒙版。 */
+    var specialArea: String = AREA_FULL
+
+    /** 自定义蒙版文件名（模块私有目录内 PNG，空 = 无）。 */
+    var specialMask: String = ""
+
+    /** 液态折射档（1–4），只对液态特殊效果生效。 */
+    var liquidRefraction: Int = DEFAULT_REFRACTION
+
+    /** 闪卡图案名（空 = 无），只对闪卡 style 3 生效。 */
+    var flashPattern: String = ""
+
     private val paramOverrides: MutableMap<String, Float> = LinkedHashMap()
 
     /** 当前生效的数值参数：用户覆盖优先，否则取表默认。 */
@@ -83,6 +101,12 @@ class EffectSettings {
         out.append("aod_info_notification=").append(flag(aodInfoNotificationIcon)).append('\n')
         out.append("aod_scene_info=").append(flag(aodSceneInfo)).append('\n')
         out.append("aod_new_notification=").append(flag(aodNewNotification)).append('\n')
+        out.append("aod_glass_weak=").append(flag(aodGlassWeak)).append('\n')
+        out.append("lock_glass_weak=").append(flag(lockGlassWeak)).append('\n')
+        out.append("special_area=").append(specialArea).append('\n')
+        out.append("special_mask=").append(specialMask).append('\n')
+        out.append("liquid_refraction=").append(liquidRefraction).append('\n')
+        out.append("flash_pattern=").append(flashPattern).append('\n')
         for ((key, value) in paramOverrides) {
             out.append("p.").append(key).append('=').append(value).append('\n')
         }
@@ -95,6 +119,17 @@ class EffectSettings {
 
         const val VERSION = "v1"
         const val DEFAULT_STYLE_ID = "aod.sail"
+
+        /** 特殊效果作用范围：全图 / 主体 / 背景 / 自定义蒙版。 */
+        const val AREA_FULL = "full"
+        const val AREA_SUBJECT = "subject"
+        const val AREA_BACKGROUND = "background"
+        const val AREA_CUSTOM = "custom"
+
+        /** 液态折射档范围（对应 alive 的 1–4 档）。 */
+        const val MIN_REFRACTION = 1
+        const val MAX_REFRACTION = 4
+        const val DEFAULT_REFRACTION = 2
 
         /** id 上限：照片键存的是 SAF content URI，长路径编码后可达数百字符。 */
         const val MAX_ID_LEN = 512
@@ -151,7 +186,20 @@ class EffectSettings {
                 "aod_info_notification" -> parseFlag(value)?.let { settings.aodInfoNotificationIcon = it }
                 "aod_scene_info" -> parseFlag(value)?.let { settings.aodSceneInfo = it }
                 "aod_new_notification" -> parseFlag(value)?.let { settings.aodNewNotification = it }
+                "aod_glass_weak" -> parseFlag(value)?.let { settings.aodGlassWeak = it }
+                "lock_glass_weak" -> parseFlag(value)?.let { settings.lockGlassWeak = it }
+                "special_area" -> parseArea(value)?.let { settings.specialArea = it }
+                "special_mask" -> parseId(value)?.let { settings.specialMask = it }
+                "liquid_refraction" -> value.toIntOrNull()?.let {
+                    settings.liquidRefraction = it.coerceIn(MIN_REFRACTION, MAX_REFRACTION)
+                }
+                "flash_pattern" -> parseId(value)?.let { settings.flashPattern = it }
             }
+        }
+
+        private fun parseArea(value: String): String? = when (value.lowercase(Locale.ROOT)) {
+            AREA_FULL, AREA_SUBJECT, AREA_BACKGROUND, AREA_CUSTOM -> value.lowercase(Locale.ROOT)
+            else -> null
         }
 
         private fun flag(value: Boolean): String = if (value) "1" else "0"

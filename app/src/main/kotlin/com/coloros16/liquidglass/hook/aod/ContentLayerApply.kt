@@ -53,7 +53,7 @@ object ContentLayerApply {
      */
     fun apply(view: View?, state: SceneState, pose: ContentLayerMapper.Pose) {
         if (view == null) {
-            logThrottled("content-noview", "容器为空 state=$state")
+            logThrottled("content-noview-$state", "容器为空 state=$state")
             return
         }
         if (pose.identity || ContentLayerMapper.isNeutral(pose)) {

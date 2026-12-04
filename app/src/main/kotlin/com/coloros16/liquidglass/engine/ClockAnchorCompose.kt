@@ -35,6 +35,9 @@ object ClockAnchorCompose {
             rotationDeg = b.rotationDeg,
             stretchX = b.stretchX * settings.clockStretchX,
             stretchY = b.stretchY * settings.clockStretchY,
+            tiltX = settings.clockTiltX,
+            tiltY = settings.clockTiltY,
+            perspective = settings.clockPerspective,
         )
     }
 }

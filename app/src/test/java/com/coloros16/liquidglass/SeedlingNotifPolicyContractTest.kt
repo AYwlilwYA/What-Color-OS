@@ -113,6 +113,30 @@ class SeedlingNotifPolicyContractTest {
     }
 
     @Test
+    fun markReadAndCopyActionWords() {
+        assertEquals(ActionSemantic.MARK_READ, SeedlingNotifPolicy.actionSemantic("已读"))
+        assertEquals(ActionSemantic.MARK_READ, SeedlingNotifPolicy.actionSemantic("标为已读"))
+        assertEquals(ActionSemantic.MARK_READ, SeedlingNotifPolicy.actionSemantic("全部已读"))
+        assertEquals(ActionSemantic.MARK_READ, SeedlingNotifPolicy.actionSemantic("Mark as read"))
+        assertEquals("CHECK", SeedlingNotifPolicy.symbolFor(ActionSemantic.MARK_READ))
+
+        assertEquals(ActionSemantic.COPY, SeedlingNotifPolicy.actionSemantic("复制"))
+        assertEquals(ActionSemantic.COPY, SeedlingNotifPolicy.actionSemantic("复制验证码"))
+        assertEquals(ActionSemantic.COPY, SeedlingNotifPolicy.actionSemantic("Copy code"))
+        assertEquals("CHECK", SeedlingNotifPolicy.symbolFor(ActionSemantic.COPY))
+    }
+
+    @Test
+    fun messageBurstPriorityBetweenCodeAndRecording() {
+        val burst = SeedlingNotifPolicy.messageBurstPriority()
+        assertEquals(SeedlingKind.MESSAGE_BURST_PRIORITY, burst)
+        assertEquals(75, burst)
+        assertTrue(burst > SeedlingKind.CODE.defaultPriority)
+        assertTrue(burst > SeedlingKind.MEDIA.defaultPriority)
+        assertTrue(burst < SeedlingKind.RECORDING.defaultPriority)
+    }
+
+    @Test
     fun declineBeforeHangup_positiveControl() {
         // 「拒绝」不能落进 HANGUP（词表顺序敏感）
         assertEquals(ActionSemantic.DECLINE, SeedlingNotifPolicy.actionSemantic("拒绝"))

@@ -277,10 +277,14 @@ object SeedlingMediaSource {
         coverCache[contentId]?.let { return it }
         val bmp = md?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: md?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-        if (bmp != null && !bmp.isRecycled) {
+        if (bmp != null && !bmp.isRecycled && bmp.config != android.graphics.Bitmap.Config.HARDWARE) {
             val scaled = scaleDown(bmp)
-            coverCache[contentId] = scaled
-            return scaled
+            // 系统借出的 metadata 位图会被上游回收（换封面/换曲时），缓存里必须是自有副本
+            val owned = if (scaled !== bmp) scaled else ownCopy(scaled)
+            if (owned != null) {
+                coverCache[contentId] = owned
+                return owned
+            }
         }
         val uriStr = md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
             ?: md?.getString(MediaMetadata.METADATA_KEY_ART_URI)
@@ -319,6 +323,15 @@ object SeedlingMediaSource {
         return android.graphics.Bitmap.createScaledBitmap(
             bmp, (bmp.width * ratio).toInt().coerceAtLeast(1), (bmp.height * ratio).toInt().coerceAtLeast(1), true,
         )
+    }
+
+    /** 借来的位图转自有副本：上游 recycle 后录进 RenderNode/硬件层会 native abort。 */
+    private fun ownCopy(src: android.graphics.Bitmap): android.graphics.Bitmap? = try {
+        if (src.isRecycled || src.config == android.graphics.Bitmap.Config.HARDWARE) null
+        else src.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+    } catch (t: Throwable) {
+        Lg.w(TAG, "seedling-media: cover copy failed ${t.javaClass.simpleName}")
+        null
     }
 
     @Volatile

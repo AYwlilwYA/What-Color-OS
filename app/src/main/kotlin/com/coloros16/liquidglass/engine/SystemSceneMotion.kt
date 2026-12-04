@@ -13,6 +13,9 @@ object SystemSceneMotion {
     const val AOD_TO_HOME_MS = 700L
     const val HOME_TO_AOD_MS = 500L
 
+    /** 系统解锁动画时长：真机锁屏→桌面的进度由该动画驱动，预览无泵按它自播。 */
+    const val SYSTEM_UNLOCK_MS = 424L
+
     /** 锁屏内容退场时长：中高档动画（anim_level <= 2）。 */
     const val LOCK_EXIT_MS = 200f
 
@@ -42,6 +45,13 @@ object SystemSceneMotion {
     const val DIM_AOD = 0.62f
     const val DIM_LOCK = 0.30f
     const val DIM_HOME = 0.10f
+
+    /** 该静止态的整屏压暗。 */
+    fun dimOf(state: SceneState): Float = when (state) {
+        SceneState.AOD -> DIM_AOD
+        SceneState.LOCK -> DIM_LOCK
+        SceneState.HOME -> DIM_HOME
+    }
 
     /** 息屏蒙版与内容退场曲线：cubic-bezier(0.33, 0, 0.67, 1)。 */
     val MASK = CubicBezierEasing(0.33f, 0f, 0.67f, 1f)
@@ -100,23 +110,21 @@ object SystemSceneMotion {
 
     fun sampleStatic(state: SceneState, out: Layers) {
         out.reset()
+        out.dim = dimOf(state)
         when (state) {
             SceneState.AOD -> {
                 out.aodAlpha = 1f
-                out.dim = DIM_AOD
             }
 
             SceneState.LOCK -> {
                 out.aodAlpha = 0f
                 out.lockAlpha = 1f
                 out.wallpaperScale = WALLPAPER_SCALE_LOCK
-                out.dim = DIM_LOCK
             }
 
             SceneState.HOME -> {
                 out.aodAlpha = 0f
                 out.homeAlpha = 1f
-                out.dim = DIM_HOME
             }
         }
     }
@@ -252,6 +260,18 @@ object SystemSceneMotion {
     /** 短时段在整段里的归一化终点，用于退场类动画先走完。 */
     private fun exitProgress(p: Float, exitMs: Float, totalMs: Long, direct: Boolean): Float =
         (p / (exitMs / totalMs.toFloat())).coerceIn(0f, 1f)
+
+    /**
+     * 内容退场进度：按边起点绝对 elapsed 求值，[LOCK_EXIT_MS] 走完。
+     *
+     * 播放器可能把整条边压得比样式时长快数倍（系统泵），按 t 查表会把 200ms
+     * 缩成几十毫秒并跨帧跳变；墙钟 elapsed 与整条边时长无关。
+     */
+    fun lockExitEased(elapsedMs: Long): Float =
+        curve(MASK, (elapsedMs.toFloat() / LOCK_EXIT_MS).coerceIn(0f, 1f), direct = false)
+
+    /** 退场阶段的内容缩放：两端常量由调用方给（锁屏 1.1→0.95 / 桌面 1.0→0.96）。 */
+    fun lockExitScale(from: Float, to: Float, eased: Float): Float = lerp(from, to, eased)
 
     private fun curve(easing: Easing, p: Float, direct: Boolean): Float =
         if (direct) p else easing.map(p)

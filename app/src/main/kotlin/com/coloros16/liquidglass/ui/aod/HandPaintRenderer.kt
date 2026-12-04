@@ -34,8 +34,13 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
     private var drawnCount = 0
     private var active: HandPaintSilk? = null
 
+    private var pending = 0
+
     /** 已画到的有效点数。 */
     fun drawn(): Int = drawnCount
+
+    /** 本次推进后还差多少点才到目标进度（被单帧预算截断时 > 0）。 */
+    fun pending(): Int = pending
 
     /** 累积画布本体。 */
     fun buffer(): Bitmap = buffer
@@ -43,11 +48,15 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
     /**
      * 推进到给定进度：只补画新增点，进度回退或换款则清空重画。
      *
-     * 返回本次补画的点数；无新增返回 0，上层据此跳过重绘。
+     * 单帧描的线段按 [HandPaintGeometry.pointsPerFrame] 折算上限，一次大步前进会分多帧补完；
+     * 返回本次补画的点数，无新增返回 0，上层据此跳过重绘。
      */
     fun advance(style: Int, silk: HandPaintSilk, progress: Float): Int {
         val total = silk.points.size
-        if (total <= 0) return 0
+        if (total <= 0) {
+            pending = 0
+            return 0
+        }
         if (drawnStyle != style || HandPaintGeometry.needsReset(drawnCount, progress, total)) {
             buffer.eraseColor(Color.TRANSPARENT)
             drawnCount = 0
@@ -56,10 +65,16 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
         }
         val target = active ?: silk
         val range = HandPaintGeometry.incrementRange(drawnCount, progress, total)
-        if (range[1] <= range[0]) return 0
-        drawRange(target, range[0], range[1])
-        drawnCount = range[1]
-        return range[1] - range[0]
+        if (range[1] <= range[0]) {
+            pending = 0
+            return 0
+        }
+        val budget = HandPaintGeometry.pointsPerFrame(silk.spirals, silk.rotates, silk.mirror)
+        val end = minOf(range[1], range[0] + budget)
+        drawRange(target, range[0], end)
+        drawnCount = end
+        pending = range[1] - end
+        return end - range[0]
     }
 
     /** 把累积画布贴到给定矩形（两侧共用 `HandPaintGeometry.presentRect` 定矩形）。 */

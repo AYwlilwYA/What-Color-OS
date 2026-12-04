@@ -137,6 +137,24 @@ object EffectTextureCatalog {
         if (blurred) spec.blurredStep > 0 && spec.blurredRadius > 0
         else spec.blurStep > 0 && spec.blurRadius > 0
 
+    /** 模糊滑杆 >0 且该档有模糊参数组时，切到原版 `.Blur` 档（厚度/折射/高光同源）。 */
+    fun usesBlurVariant(spec: EffectTextureSpec, amount: Float): Boolean =
+        amount > 0f && spec.blurredStep > 0 && spec.blurredRadius > 0
+
+    /** 糊底降采样步长：模糊档用原版模糊组，否则用普通组。 */
+    fun blurStep(spec: EffectTextureSpec, amount: Float): Int =
+        if (usesBlurVariant(spec, amount)) spec.blurredStep else spec.blurStep
+
+    /** 糊底半径：模糊档按滑杆比例缩放（0 档保持普通组原值）。 */
+    fun blurRadius(spec: EffectTextureSpec, amount: Float): Int {
+        if (!usesBlurVariant(spec, amount)) return spec.blurRadius
+        return Math.round(spec.blurredRadius * amount.coerceIn(0f, 1f)).coerceAtLeast(1)
+    }
+
+    /** 是否要糊底：按当前档的步长/半径判定。 */
+    fun needsBlurAt(spec: EffectTextureSpec, amount: Float): Boolean =
+        blurStep(spec, amount) > 0 && blurRadius(spec, amount) > 0
+
     /** 按是否叠加模糊取厚度。 */
     fun thickness(spec: EffectTextureSpec, blurred: Boolean): Float =
         if (blurred) spec.blurThickness else spec.thickness

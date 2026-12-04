@@ -114,8 +114,8 @@ class ClockResizeAnchorContractTest {
     fun previewDragUsesSharedConversion() {
         val text = src("ui/aod/AodPreviewEditDelegate.kt")
         val drag = body(text, "dragTo")
-        assertTrue("拖动写回必须走视觉→配置", drag.contains("ClockLayout.visualToConfig(visualCx"))
-        assertTrue("拖动写回必须走视觉→配置", drag.contains("ClockLayout.visualToConfig(visualCy"))
+        assertTrue("拖动写回必须走视觉→配置", drag.contains("ClockLayout.visualToConfig(result.x"))
+        assertTrue("拖动写回必须走视觉→配置", drag.contains("ClockLayout.visualToConfig(result.y"))
         val touch = body(text, "onTouchEvent")
         assertTrue("按下起点必须取实际绘制中心", touch.contains("clockCenterPx(s, phoneRect.width(), phoneRect.height())"))
     }
@@ -128,8 +128,7 @@ class ClockResizeAnchorContractTest {
         assertTrue("超尺寸必须原样返回", fn.contains("if (half * 2f >= 1f)"))
         assertTrue("超尺寸分支必须 return visual", Regex("""if \(half \* 2f >= 1f\) \{[\s\S]*?return visual""").containsMatchIn(fn))
         assertTrue("超尺寸必须留日志", fn.contains("logOversize(half, visual)"))
-        val clamp = body(text, "clampClock")
-        assertTrue("松手钳位必须走同一函数", clamp.contains("clampVisualCenter(center.first / w"))
+        assertTrue("松手保留最后的手柄位置", !text.contains("clampClock(s)"))
         val drag = body(text, "dragTo")
         assertTrue("拖动钳位必须走同一函数", drag.contains("clampVisualCenter(nx"))
     }
@@ -158,9 +157,11 @@ class ClockResizeAnchorContractTest {
         val view = src("ui/aod/AodPreviewView.kt")
         val uses = Regex("""AodDrift\.offsetY\(""").findAll(view).count()
         val guarded = Regex("""editDelegate\.editing[^\n]*\n?[^\n]*AodDrift\.offsetY|if \(editDelegate\.editing\) 0f else AodDrift\.offsetY""").findAll(view).count()
-        assertTrue("三处漂移调用都必须被编辑态门控", uses == 3 && guarded >= 1)
-        assertTrue("场景时钟漂移必须门控", view.contains("scene == SceneState.AOD && !editDelegate.editing"))
-        assertTrue("启航镜片漂移必须门控", view.contains("if (editDelegate.editing) 0f else AodDrift.offsetY"))
+        assertTrue("三处漂移调用都必须被编辑态门控", uses == 3 && guarded >= 2)
+        val clock = body(view, "drawSceneClock")
+        assertTrue("场景时钟漂移按息屏权重渐变", clock.contains("AodDrift.offsetY(SystemClock.uptimeMillis()) * aodWeight"))
+        assertTrue("场景时钟漂移必须门控编辑态", clock.contains("if (editDelegate.editing)"))
+        assertTrue("启航/照片漂移必须门控", view.contains("if (editDelegate.editing) 0f else AodDrift.offsetY"))
     }
 
     /** 阳性对照：漂移幅度足以造成观测到的十几像素顶部漂移。 */
@@ -192,7 +193,7 @@ class ClockResizeAnchorContractTest {
         assertTrue("绘制中心走换算", body(text, "drawClock").contains("clockCenterPx(s, w, h)"))
         assertTrue("离屏测量走换算", body(text, "drawClockOffscreen").contains("clockCenterPx(s, w, h)"))
         assertTrue("手柄反算写回走换算", body(text, "resizeClock").contains("ClockLayout.visualToConfig"))
-        assertTrue("边界钳位按视觉中心", body(text, "clampClock").contains("clampVisualCenter"))
+        assertTrue("可视吸附按视觉中心", body(text, "dragTo").contains("clampVisualCenter"))
         assertTrue("超宽框不钳位", body(text, "clampVisualCenter").contains("return visual"))
         assertTrue("不得再直接拿配置值当像素", !text.contains("s.clockX * w"))
     }

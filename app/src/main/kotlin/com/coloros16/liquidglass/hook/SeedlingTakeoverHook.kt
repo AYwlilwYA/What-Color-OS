@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
 import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.engine.SeedlingDemoCards
 import com.coloros16.liquidglass.engine.SeedlingAnimType
 import com.coloros16.liquidglass.engine.SeedlingTransitionEvent
 import com.coloros16.liquidglass.log.Lg
@@ -41,6 +42,8 @@ object SeedlingTakeoverHook {
         "com.oplus.systemui.statusbar.seeding.CapsulePluginContainer"
     private const val CLASS_CARD_CONTAINER =
         "com.oplus.systemui.plugins.seedling.card.ui.view.CardContainer"
+    private const val CLASS_CAPSULE_VIEW =
+        "com.oplus.systemui.plugins.seedling.capsule.ui.view.CapsuleView"
     private const val METHOD_ON_PLUGIN_CONNECTED = "onPluginConnected"
     private const val METHOD_ADD_CHANGE_LISTENER = "addChangeListener"
     private const val METHOD_REMOVE_CHANGE_LISTENER = "removeChangeListener"
@@ -48,93 +51,10 @@ object SeedlingTakeoverHook {
     /** 测试命令广播 action（设置页按钮与 adb 共用）。 */
     const val ACTION_TEST_ISLAND = "com.coloros16.liquidglass.action.TEST_ISLAND"
 
-    private fun demoActivity(
-        id: String,
-        kind: com.coloros16.liquidglass.engine.SeedlingKind,
-        label: String,
-        symbol: String,
-    ): com.coloros16.liquidglass.engine.SeedlingActivity =
-        com.coloros16.liquidglass.engine.SeedlingActivity(
-            id = "demo:$id",
-            source = "demo",
-            kind = kind,
-            updatedAtElapsedMs = SystemClock.elapsedRealtime(),
-            compact = com.coloros16.liquidglass.engine.SeedlingCompact(
-                leading = com.coloros16.liquidglass.engine.SeedlingElement.Symbol(symbol),
-                label = label,
-                contentId = "demo:$id",
-            ),
-            expanded = com.coloros16.liquidglass.engine.SeedlingExpanded(
-                title = label,
-                subtitle = "测试内容",
-                actions = listOf(
-                    com.coloros16.liquidglass.engine.SeedlingAction("prev", "上一首", "SKIP_PREV"),
-                    com.coloros16.liquidglass.engine.SeedlingAction("play_pause", "播放", "PLAY"),
-                    com.coloros16.liquidglass.engine.SeedlingAction("next", "下一首", "SKIP_NEXT"),
-                ),
-            ),
-        )
-
-    /** 计时演示：150s 真倒计时（countdownEndAtElapsedMs 真值时钟，绘制期逐秒走时）。 */
-    private fun demoTimer(): com.coloros16.liquidglass.engine.SeedlingActivity {
-        val now = SystemClock.elapsedRealtime()
-        return com.coloros16.liquidglass.engine.SeedlingActivity(
-            id = "demo:timer",
-            source = "demo",
-            kind = com.coloros16.liquidglass.engine.SeedlingKind.TIMER,
-            startedAtElapsedMs = now,
-            updatedAtElapsedMs = now,
-            compact = com.coloros16.liquidglass.engine.SeedlingCompact(
-                leading = com.coloros16.liquidglass.engine.SeedlingElement.Symbol("TIMER"),
-                label = "计时 02:30",
-                contentId = "demo:timer",
-            ),
-            expanded = com.coloros16.liquidglass.engine.SeedlingExpanded(
-                template = com.coloros16.liquidglass.engine.SeedlingTemplate.TIMER,
-                title = "计时",
-                subtitle = "测试倒计时",
-                countdownEndAtElapsedMs = now + 150_000L,
-                actions = listOf(
-                    com.coloros16.liquidglass.engine.SeedlingAction("pause", "暂停", "PAUSE"),
-                    com.coloros16.liquidglass.engine.SeedlingAction("stop", "停止", "CLOSE"),
-                ),
-            ),
-        )
-    }
-
-    /** 外卖演示：S3 分段进度（接单/取餐/配送/送达）+ tracker + 里程碑。 */
-    private fun demoDelivery(): com.coloros16.liquidglass.engine.SeedlingActivity =
-        com.coloros16.liquidglass.engine.SeedlingActivity(
-            id = "demo:delivery",
-            source = "demo",
-            kind = com.coloros16.liquidglass.engine.SeedlingKind.LIVE_UPDATE,
-            updatedAtElapsedMs = SystemClock.elapsedRealtime(),
-            compact = com.coloros16.liquidglass.engine.SeedlingCompact(
-                leading = com.coloros16.liquidglass.engine.SeedlingElement.Symbol("NAVIGATION"),
-                label = "外卖配送中 · 12分钟",
-                contentId = "demo:delivery",
-            ),
-            expanded = com.coloros16.liquidglass.engine.SeedlingExpanded(
-                template = com.coloros16.liquidglass.engine.SeedlingTemplate.PROGRESS,
-                title = "外卖配送中",
-                subtitle = "骑手距你 1.2km",
-                progress = com.coloros16.liquidglass.engine.SeedlingProgress(
-                    fraction = 0.62f,
-                    segments = listOf(
-                        com.coloros16.liquidglass.engine.SeedlingProgress.Segment(0.2f, 0xFF4CAF50.toInt()),
-                        com.coloros16.liquidglass.engine.SeedlingProgress.Segment(0.3f, 0xFF2196F3.toInt()),
-                        com.coloros16.liquidglass.engine.SeedlingProgress.Segment(0.4f, 0xFFFF9800.toInt()),
-                        com.coloros16.liquidglass.engine.SeedlingProgress.Segment(0.1f, 0xFFE91E63.toInt()),
-                    ),
-                    points = listOf(0.2f, 0.5f, 0.9f),
-                    trackerSymbol = "NAVIGATION",
-                    startLabel = "已接单",
-                    endLabel = "送达",
-                ),
-            ),
-        )
-
     private val throttleAt = ConcurrentHashMap<String, Long>()
+
+    /** 原生流体云容器类名匹配缓存，避免在 draw 热路径重复扫描字符串。 */
+    private val suppressedClassCache = ConcurrentHashMap<Class<*>, Boolean>()
 
     @Volatile
     private var mounted = false
@@ -278,7 +198,13 @@ object SeedlingTakeoverHook {
     private var cachedWrapCutout = Prefs.DEFAULT_SEEDLING_CARD_WRAP_CUTOUT
 
     @Volatile
+    private var cachedHeadsUpSuppress = Prefs.DEFAULT_SEEDLING_HEADS_UP_SUPPRESS
+
+    @Volatile
     private var cachedKindSwitches = com.coloros16.liquidglass.engine.SeedlingKindSwitches()
+
+    @Volatile
+    private var cachedLayout = com.coloros16.liquidglass.engine.SeedlingLayoutParams()
 
     @Volatile
     private var cachedAppearanceAtMs = 0L
@@ -299,6 +225,28 @@ object SeedlingTakeoverHook {
                 cachedCardMode = p.getString(Prefs.KEY_SEEDLING_CARD_MODE, Prefs.DEFAULT_SEEDLING_CARD_MODE) ?: Prefs.DEFAULT_SEEDLING_CARD_MODE
                 cachedAnchorFollow = p.getBoolean(Prefs.KEY_SEEDLING_ANCHOR_FOLLOW, Prefs.DEFAULT_SEEDLING_ANCHOR_FOLLOW)
                 cachedWrapCutout = p.getBoolean(Prefs.KEY_SEEDLING_CARD_WRAP_CUTOUT, Prefs.DEFAULT_SEEDLING_CARD_WRAP_CUTOUT)
+                cachedHeadsUpSuppress = p.getBoolean(Prefs.KEY_SEEDLING_HEADS_UP_SUPPRESS, Prefs.DEFAULT_SEEDLING_HEADS_UP_SUPPRESS)
+                cachedLayout = com.coloros16.liquidglass.engine.SeedlingLayoutParams(
+                    cardMarginDp = p.getFloat(Prefs.KEY_SEEDLING_CARD_MARGIN_DP, Prefs.DEFAULT_SEEDLING_CARD_MARGIN_DP),
+                    padEndDp = p.getFloat(Prefs.KEY_SEEDLING_PAD_END_DP, Prefs.DEFAULT_SEEDLING_PAD_END_DP),
+                    satelliteGapDp = p.getFloat(Prefs.KEY_SEEDLING_SATELLITE_GAP_DP, Prefs.DEFAULT_SEEDLING_SATELLITE_GAP_DP),
+                    cardRadiusDp = p.getFloat(Prefs.KEY_SEEDLING_CARD_RADIUS_DP, Prefs.DEFAULT_SEEDLING_CARD_RADIUS_DP),
+                    cardHoleGapDp = p.getFloat(Prefs.KEY_SEEDLING_CARD_HOLE_GAP_DP, Prefs.DEFAULT_SEEDLING_CARD_HOLE_GAP_DP),
+                    mediaTextOffsetXDp = p.getFloat(Prefs.KEY_SEEDLING_MEDIA_TEXT_OFFSET_X_DP, Prefs.DEFAULT_SEEDLING_MEDIA_TEXT_OFFSET_X_DP),
+                    mediaTextOffsetYDp = p.getFloat(Prefs.KEY_SEEDLING_MEDIA_TEXT_OFFSET_Y_DP, Prefs.DEFAULT_SEEDLING_MEDIA_TEXT_OFFSET_Y_DP),
+                    compactTextOffsetXDp = p.getFloat(Prefs.KEY_SEEDLING_COMPACT_TEXT_OFFSET_X_DP, Prefs.DEFAULT_SEEDLING_COMPACT_TEXT_OFFSET_X_DP),
+                    compactTextOffsetYDp = p.getFloat(Prefs.KEY_SEEDLING_COMPACT_TEXT_OFFSET_Y_DP, Prefs.DEFAULT_SEEDLING_COMPACT_TEXT_OFFSET_Y_DP),
+                    mediaTitleSp = p.getFloat(Prefs.KEY_SEEDLING_MEDIA_TITLE_SP, Prefs.DEFAULT_SEEDLING_MEDIA_TITLE_SP),
+                    mediaSubtitleSp = p.getFloat(Prefs.KEY_SEEDLING_MEDIA_SUBTITLE_SP, Prefs.DEFAULT_SEEDLING_MEDIA_SUBTITLE_SP),
+                    mediaTitleBaselineDp = p.getFloat(Prefs.KEY_SEEDLING_MEDIA_TITLE_BASELINE_DP, Prefs.DEFAULT_SEEDLING_MEDIA_TITLE_BASELINE_DP),
+                    mediaSubtitleBaselineDp = p.getFloat(Prefs.KEY_SEEDLING_MEDIA_SUBTITLE_BASELINE_DP, Prefs.DEFAULT_SEEDLING_MEDIA_SUBTITLE_BASELINE_DP),
+                    lyricSp = p.getFloat(Prefs.KEY_SEEDLING_LYRIC_SP, Prefs.DEFAULT_SEEDLING_LYRIC_SP),
+                    lyricOffsetDp = p.getFloat(Prefs.KEY_SEEDLING_LYRIC_OFFSET_DP, Prefs.DEFAULT_SEEDLING_LYRIC_OFFSET_DP),
+                    stackLayersMax = p.getFloat(Prefs.KEY_SEEDLING_STACK_LAYERS, Prefs.DEFAULT_SEEDLING_STACK_LAYERS),
+                    stackPeekDp = p.getFloat(Prefs.KEY_SEEDLING_STACK_PEEK_DP, Prefs.DEFAULT_SEEDLING_STACK_PEEK_DP),
+                    stackScale = p.getFloat(Prefs.KEY_SEEDLING_STACK_SCALE, Prefs.DEFAULT_SEEDLING_STACK_SCALE),
+                    stackFade = p.getFloat(Prefs.KEY_SEEDLING_STACK_FADE, Prefs.DEFAULT_SEEDLING_STACK_FADE),
+                )
                 cachedKindSwitches = com.coloros16.liquidglass.engine.SeedlingKindSwitches(
                     media = p.getBoolean(Prefs.KEY_SEEDLING_KIND_MEDIA, Prefs.DEFAULT_SEEDLING_KIND_MEDIA),
                     message = p.getBoolean(Prefs.KEY_SEEDLING_KIND_MESSAGE, Prefs.DEFAULT_SEEDLING_KIND_MESSAGE),
@@ -323,6 +271,11 @@ object SeedlingTakeoverHook {
     fun takeoverSpeed(): Float {
         refreshAppearance()
         return cachedSpeed
+    }
+
+    fun takeoverLayout(): com.coloros16.liquidglass.engine.SeedlingLayoutParams {
+        refreshAppearance()
+        return cachedLayout
     }
 
     fun takeoverAmbientStroke(): Boolean {
@@ -352,6 +305,12 @@ object SeedlingTakeoverHook {
     fun takeoverAnchorFollow(): Boolean {
         refreshAppearance()
         return cachedAnchorFollow
+    }
+
+    /** 岛已呈现的通知是否压掉系统原生 heads-up 横幅，TTL 惰性重读。 */
+    fun headsUpSuppress(): Boolean {
+        refreshAppearance()
+        return cachedHeadsUpSuppress
     }
 
     /** 测试通道切大卡模式：写框架侧 remote prefs（与 refreshAppearance 同源）+ 立即生效缓存 + 重绘岛。 */
@@ -391,9 +350,12 @@ object SeedlingTakeoverHook {
             api.hook(method)
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
+                    val plugin = chain.getArg(0)
+                    val systemUi = BlurDrawHook.resolveSystemUiContext() ?: Lg.processContext()
+                    val pluginLoader = plugin?.javaClass?.classLoader
+                    if (systemUi != null && pluginLoader != null) mountNativeData(api, pluginLoader, systemUi)
                     val result = chain.proceed()
                     try {
-                        val plugin = chain.getArg(0)
                         if (plugin != null) registerChangeListener(plugin)
                     } catch (t: Throwable) {
                         Lg.e(TAG, "seedling-takeover: register listener failed", t)
@@ -408,6 +370,16 @@ object SeedlingTakeoverHook {
         mountOriginalIslandSuppression(api, classLoader)
         mountTestCommandReceiver()
         mountMediaSource()
+        SeedlingHeadsUpHook.install(api, classLoader)
+    }
+
+    private fun mountNativeData(api: XposedInterface, loader: ClassLoader, context: Context) {
+        val app = context.applicationContext ?: context
+        SeedlingDataHook.onActivity = { activity, source ->
+            SeedlingIslandWindow.onActivity(activity, app, source)
+        }
+        SeedlingDataHook.onRemove = SeedlingIslandWindow::removeActivityById
+        SeedlingDataHook.install(api, loader)
     }
 
     /** 媒体内容源接入：MediaSession 直读 → 活动喂独立窗口（事件驱动）。 */
@@ -443,10 +415,7 @@ object SeedlingTakeoverHook {
         SeedlingSceneGate.install(ctx)
         apiRef?.let { api ->
             hostClassLoader?.let { cl ->
-                SeedlingDataHook.onActivity = { a, src ->
-                    SeedlingIslandWindow.onActivity(a, ctx, src)
-                }
-                SeedlingDataHook.install(api, cl)
+                registeredPlugin?.javaClass?.classLoader?.let { mountNativeData(api, it, ctx) }
                 SeedlingNotifSource.onActivity = { a, src ->
                     SeedlingIslandWindow.onActivity(a, ctx, src)
                 }
@@ -476,10 +445,10 @@ object SeedlingTakeoverHook {
                         when (cmd) {
                             "show" -> SeedlingIslandWindow.ensureShown(ctx)
                             "expand" -> SeedlingIslandWindow.onTransitionEvent(
-                                SeedlingTransitionEvent(SeedlingAnimType.EXPAND_OUT, longArrayOf(300L, 500L), 430, false),
+                                SeedlingTransitionEvent(SeedlingAnimType.EXPAND_OUT, longArrayOf(), 430, false),
                             )
                             "collapse" -> SeedlingIslandWindow.onTransitionEvent(
-                                SeedlingTransitionEvent(SeedlingAnimType.SHRINK_IN, longArrayOf(300L, 500L), 430, false),
+                                SeedlingTransitionEvent(SeedlingAnimType.SHRINK_IN, longArrayOf(), 430, false),
                             )
                             "hide" -> SeedlingIslandWindow.remove()
                             "s6-off" -> SeedlingIslandWindow.s6Disabled = true
@@ -488,17 +457,16 @@ object SeedlingTakeoverHook {
                             "collapse-rules-on" -> collapseRulesDisabled = false
                             "mode-op" -> setCardMode(ctx, "op")
                             "mode-apple" -> setCardMode(ctx, "apple")
-                            "demo-media" -> SeedlingIslandWindow.onActivity(demoActivity("media", com.coloros16.liquidglass.engine.SeedlingKind.MEDIA, "测试歌曲 - 歌手", "PLAY"), ctx)
-                            "demo-timer" -> SeedlingIslandWindow.onActivity(demoTimer(), ctx)
-                            "demo-msg" -> SeedlingIslandWindow.onActivity(demoActivity("msg", com.coloros16.liquidglass.engine.SeedlingKind.MESSAGE, "新消息：在吗", "MESSAGE"), ctx)
-                            "demo-delivery" -> SeedlingIslandWindow.onActivity(demoDelivery(), ctx)
-                            "demo-recording" -> SeedlingIslandWindow.onActivity(demoActivity("recording", com.coloros16.liquidglass.engine.SeedlingKind.RECORDING, "录音中 00:12", "MIC"), ctx)
-                            "demo-charging" -> SeedlingIslandWindow.onActivity(com.coloros16.liquidglass.engine.SeedlingStatusPolicy.chargingActivity(68, 2, SystemClock.elapsedRealtime()), ctx, "status")
-                            "demo-headset" -> SeedlingIslandWindow.onActivity(com.coloros16.liquidglass.engine.SeedlingStatusPolicy.headsetActivity(true, SystemClock.elapsedRealtime()), ctx, "status")
+                            "sample-all" -> SeedlingIslandWindow.showDemoCards(SeedlingDemoCards.samples, ctx)
                             "recall" -> SeedlingIslandWindow.recallHidden()
                             "demo-clear" -> SeedlingIslandWindow.onActivity(null, ctx)
                             "demo-real-media" -> startTestMediaSession(ctx)
                             "demo-real-media-off" -> stopTestMediaSession()
+                            else -> when {
+                                cmd.startsWith("sample-") -> SeedlingIslandWindow.showDemoCards(listOf(cmd.removePrefix("sample-")), ctx)
+                                cmd.startsWith("demo-") -> SeedlingDemoCards.create(cmd.removePrefix("demo-"), SystemClock.elapsedRealtime())
+                                    ?.let { SeedlingIslandWindow.onActivity(it, ctx) }
+                            }
                         }
                     } catch (t: Throwable) {
                         Lg.e(TAG, "seedling-takeover: test cmd failed", t)
@@ -592,14 +560,25 @@ object SeedlingTakeoverHook {
         }
     }
 
-    /**
-     * 原系统岛抑制：
-     * hook 基类 ViewGroup.dispatchDraw，this=CapsulePluginContainer 且接管开 → 跳过原渲染
-     * （不 proceed，原岛不画）；接管关 → 正常 proceed（系统原样）。状态机不动，关接管即恢复。
-     * 大卡 CardContainer 同链抑制（展开态原卡也压掉，完全由我们独立窗口渲染）。
-     */
+    /** 判断视图类是否属于需要压制的原生流体云容器。 */
+    private fun isOriginalIslandClass(cls: Class<*>): Boolean {
+        suppressedClassCache[cls]?.let { return it }
+        val name = cls.name
+        val matched = name == CLASS_CAPSULE_PLUGIN_CONTAINER ||
+            name == CLASS_CARD_CONTAINER ||
+            name == CLASS_CAPSULE_VIEW ||
+            name.contains("SeedlingCapsule") ||
+            name.contains("FluidCloud")
+        if (suppressedClassCache.size < 1024) {
+            suppressedClassCache[cls] = matched
+        }
+        return matched
+    }
+
+    /** 接管开启时拦截原生流体云容器绘制，关闭时原样放行。 */
     private fun mountOriginalIslandSuppression(api: XposedInterface, classLoader: ClassLoader) {
         if (suppressionMounted) return
+        var hookedCount = 0
         try {
             val vgCls = Class.forName("android.view.ViewGroup", false, classLoader)
             val method = vgCls.getDeclaredMethod("dispatchDraw", android.graphics.Canvas::class.java)
@@ -608,32 +587,53 @@ object SeedlingTakeoverHook {
                 .intercept { chain ->
                     try {
                         if (takeoverEnabled()) {
-                            val thisView = try {
-                                chain.getThisObject() as? View
-                            } catch (t: Throwable) {
-                                null
-                            }
-                            if (thisView != null) {
-                                val name = thisView.javaClass.name
-                                if (name == CLASS_CAPSULE_PLUGIN_CONTAINER || name == CLASS_CARD_CONTAINER) {
-                                    logThrottled(
-                                        "seedling-suppress",
-                                        "seedling-takeover: suppress original island ${thisView.javaClass.simpleName}",
-                                    )
-                                    // 接管开：跳过原渲染（不 proceed），原岛不画
-                                    return@intercept null
-                                }
+                            val thisView = chain.getThisObject() as? View
+                            if (thisView != null && isOriginalIslandClass(thisView.javaClass)) {
+                                logThrottled(
+                                    "lg-seedling-suppress",
+                                    "seedling-takeover: suppress original island dispatchDraw ${thisView.javaClass.simpleName}",
+                                )
+                                return@intercept null
                             }
                         }
                     } catch (t: Throwable) {
-                        Lg.e(TAG, "seedling-takeover: suppression error", t)
+                        Lg.e(TAG, "seedling-takeover: dispatchDraw suppression error", t)
                     }
                     chain.proceed()
                 }
-            suppressionMounted = true
-            Lg.i(TAG, "seedling-takeover: original island suppression mounted (ViewGroup#dispatchDraw)")
+            hookedCount++
         } catch (t: Throwable) {
-            Lg.e(TAG, "seedling-takeover: suppression mount FAILED", t)
+            Lg.e(TAG, "seedling-takeover: dispatchDraw suppression mount FAILED", t)
+        }
+        try {
+            val viewCls = Class.forName("android.view.View", false, classLoader)
+            val drawMethod = viewCls.getDeclaredMethod("draw", android.graphics.Canvas::class.java)
+            api.hook(drawMethod)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    try {
+                        if (takeoverEnabled()) {
+                            val thisView = chain.getThisObject() as? View
+                            if (thisView != null && isOriginalIslandClass(thisView.javaClass)) {
+                                logThrottled(
+                                    "lg-seedling-suppress",
+                                    "seedling-takeover: suppress original island draw ${thisView.javaClass.simpleName}",
+                                )
+                                return@intercept null
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Lg.e(TAG, "seedling-takeover: draw suppression error", t)
+                    }
+                    chain.proceed()
+                }
+            hookedCount++
+        } catch (t: Throwable) {
+            Lg.e(TAG, "seedling-takeover: draw suppression mount FAILED", t)
+        }
+        if (hookedCount > 0) {
+            suppressionMounted = true
+            Lg.i(TAG, "seedling-takeover: original island suppression mounted (hooks=$hookedCount)")
         }
     }
 
@@ -732,12 +732,13 @@ object SeedlingTakeoverHook {
                 "seedling-takeover: $phase type=$typeName id=$animId durations=${durations.contentToString()} placeholder=$placeholderWidth",
             )
         }
-        // 接管开 → 独立窗口自绘（事件驱动）：过渡事件喂动画；纯 placeholder（静止岛出现）也确保窗口在屏
+        // 接管开时同步独立窗口，仅 start/pre 阶段派发过渡动画
+        val dispatchTransition = phase == "start" || phase == "pre"
         if (takeoverEnabled() && (placeholderWidth > 0 || !isPurePlaceholder)) {
             val ctx = BlurDrawHook.resolveSystemUiContext()
             if (ctx != null) {
                 SeedlingIslandWindow.ensureShown(ctx)
-                if (!isPurePlaceholder) {
+                if (!isPurePlaceholder && dispatchTransition) {
                     lastEvent?.let { SeedlingIslandWindow.onTransitionEvent(it) }
                 }
             }
@@ -747,6 +748,7 @@ object SeedlingTakeoverHook {
     /** 热重载/卸载清理。 */
     fun shutdownForHotReload() {
         unregisterChangeListener()
+        SeedlingHeadsUpHook.shutdown()
         SeedlingMediaSource.shutdown()
         SeedlingRecordingSource.shutdown()
         SeedlingStatusSource.shutdown()
@@ -756,6 +758,7 @@ object SeedlingTakeoverHook {
         SeedlingLyricsBridge.shutdown()
         mediaSourceMounted = false
         SeedlingIslandWindow.remove()
+        suppressedClassCache.clear()
         lastEvent = null
         lastPlaceholderWidthPx = 0
     }

@@ -26,6 +26,8 @@ object SeedlingNotifSource {
 
     private const val TAG = "LiquidGlass"
     private const val CLASS_NOTIFICATION_LISTENER = "com.android.systemui.statusbar.NotificationListener"
+    private const val MESSAGE_INITIAL_PRIORITY = 75
+    private const val MESSAGE_DEMOTED_PRIORITY = 40
     private const val MESSAGE_DEMOTE_MS = 6000L
 
     @Volatile
@@ -40,6 +42,9 @@ object SeedlingNotifSource {
 
     /** 已上岛通知 key → 活动 id（removed 时撤）。 */
     private val postedKeys = LinkedHashMap<String, String>()
+
+    /** 已被岛上接受的通知 key（kind 开关允许）；heads-up 抑制判定的「已呈现」真值。 */
+    private val fedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** 通知动作回传表：活动 id → (按钮 id → PendingIntent)。 */
     private val actionIntents = LinkedHashMap<String, LinkedHashMap<String, PendingIntent>>()
@@ -56,13 +61,14 @@ object SeedlingNotifSource {
                 when (m.name) {
                     "onNotificationPosted" -> {
                         api.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept { chain ->
-                            val result = chain.proceed()
+                            // 先提取后放行：系统在同一次分发里就会做 heads-up 决策，
+                            // 决策时必须已经知道「这条通知岛上呈现了没有」
                             try {
                                 (chain.getArg(0) as? StatusBarNotification)?.let { onPosted(it) }
                             } catch (t: Throwable) {
                                 Lg.e(TAG, "seedling-notif: posted extract failed", t)
                             }
-                            result
+                            chain.proceed()
                         }
                         hooked++
                     }
@@ -133,12 +139,14 @@ object SeedlingNotifSource {
             if (a.remoteInputs != null && a.remoteInputs.isNotEmpty()) return@forEachIndexed
             val sem = SeedlingNotifPolicy.actionSemantic(a.title?.toString())
             val id = "notif_action_$i"
-            actions += SeedlingAction(id, a.title?.toString() ?: "操作", SeedlingNotifPolicy.symbolFor(sem))
+            val primary = sem in primaryActions
+            actions += SeedlingAction(id, a.title?.toString() ?: "操作", SeedlingNotifPolicy.symbolFor(sem), primary)
             intents[id] = pi
         }
         val now = SystemClock.elapsedRealtime()
         // 计时通知走时：chronometer 基准（墙钟 when）→ elapsed 基准；倒计时 endAt / 正计时 base
-        val showChronometer = extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) ?: false
+        val paused = actions.any { SeedlingNotifPolicy.actionSemantic(it.label) == SeedlingNotifPolicy.ActionSemantic.RESUME }
+        val showChronometer = !paused && extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) == true
         val chronometerCountDown = extras?.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false) ?: false
         val nowWall = System.currentTimeMillis()
         val countdownEnd = if (kind == SeedlingKind.TIMER && showChronometer && chronometerCountDown) {
@@ -159,12 +167,15 @@ object SeedlingNotifSource {
             id = activityId,
             source = pkg,
             kind = kind,
-            priority = if (kind == SeedlingKind.TIMER) {
-                com.coloros16.liquidglass.engine.SeedlingNotifPolicy.timerPriority(timerRinging)
-            } else kind.defaultPriority,
-            startedAtElapsedMs = if (countUpBase > 0L) countUpBase else now,
+            priority = when (kind) {
+                SeedlingKind.TIMER -> com.coloros16.liquidglass.engine.SeedlingNotifPolicy.timerPriority(timerRinging)
+                SeedlingKind.MESSAGE -> MESSAGE_INITIAL_PRIORITY
+                else -> kind.defaultPriority
+            },
+            startedAtElapsedMs = if (kind == SeedlingKind.TIMER) countUpBase else now,
             updatedAtElapsedMs = now,
             demoteAfterMs = if (kind == SeedlingKind.MESSAGE) MESSAGE_DEMOTE_MS else null,
+            demotedPriority = MESSAGE_DEMOTED_PRIORITY,
             compact = SeedlingCompact(
                 leading = SeedlingElement.Symbol(symbolOf(kind)),
                 label = label,
@@ -176,19 +187,30 @@ object SeedlingNotifSource {
                 subtitle = if (code != null) code else if (kind == SeedlingKind.MESSAGE && latest != null) latest.text else text,
                 body = bigText,
                 countdownEndAtElapsedMs = countdownEnd,
+                timerSnapshot = if (kind == SeedlingKind.TIMER) {
+                    com.coloros16.liquidglass.engine.SeedlingTimerText.snapshot(text, title, bigText)
+                } else "",
                 progressFraction = notifProgress,
                 actions = actions,
             ),
         )
         postedKeys[key] = activityId
-        if (intents.isNotEmpty()) actionIntents[activityId] = intents
+        if (intents.isEmpty()) actionIntents.remove(activityId) else actionIntents[activityId] = intents
         n.contentIntent?.let { contentIntents[activityId] = it }
+        if (SeedlingTakeoverHook.kindSwitches().allows(kind)) fedKeys.add(key)
         Lg.i(TAG, "seedling-notif: posted key=$key pkg=$pkg kind=$kind label=$label actions=${actions.size}")
         onActivity?.invoke(activity, "notif")
     }
 
+    /** 系统 heads-up 决策命中：该通知是否已由岛上接受（kind 开关允许）。 */
+    fun onHeadsUp(key: String): Boolean = key.isNotEmpty() && fedKeys.contains(key)
+
+    /** 通知 key → 岛活动 id（heads-up 判定「是否占据主岛」用）。 */
+    fun activityIdOf(key: String): String? = postedKeys[key]
+
     private fun onRemoved(sbn: StatusBarNotification) {
         val key = sbn.key ?: return
+        fedKeys.remove(key)
         val activityId = postedKeys.remove(key) ?: return
         actionIntents.remove(activityId)
         contentIntents.remove(activityId)
@@ -204,7 +226,7 @@ object SeedlingNotifSource {
             return
         }
         try {
-            pi.send()
+            sendUserIntent(pi)
             Lg.i(TAG, "seedling-notif: action sent activity=$activityId action=$actionId")
         } catch (t: Throwable) {
             Lg.e(TAG, "seedling-notif: action send failed", t)
@@ -217,7 +239,7 @@ object SeedlingNotifSource {
     fun openContentIntent(activityId: String): Boolean {
         val pi = contentIntents[activityId] ?: return false
         return try {
-            pi.send()
+            sendUserIntent(pi)
             Lg.i(TAG, "seedling-notif: content intent sent activity=$activityId")
             true
         } catch (t: Throwable) {
@@ -225,6 +247,22 @@ object SeedlingNotifSource {
             false
         }
     }
+
+    private fun sendUserIntent(pi: PendingIntent) {
+        if (android.os.Build.VERSION.SDK_INT >= 34 && pi.isActivity) {
+            val options = android.app.ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+            pi.send(options.toBundle())
+        } else {
+            pi.send()
+        }
+    }
+
+    private val primaryActions = setOf(
+        SeedlingNotifPolicy.ActionSemantic.ANSWER,
+        SeedlingNotifPolicy.ActionSemantic.PAUSE,
+        SeedlingNotifPolicy.ActionSemantic.RESUME,
+    )
 
     private fun extractMessages(n: Notification): List<SeedlingNotifPolicy.MsgCandidate> {
         return try {
@@ -264,6 +302,7 @@ object SeedlingNotifSource {
 
     fun shutdown() {
         postedKeys.clear()
+        fedKeys.clear()
         actionIntents.clear()
         contentIntents.clear()
         mounted = false

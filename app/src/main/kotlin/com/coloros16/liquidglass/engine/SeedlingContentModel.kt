@@ -71,6 +71,7 @@ data class SeedlingExpanded(
     val playbackSpeed: Float = 1f,
     val playing: Boolean = false,
     val countdownEndAtElapsedMs: Long = 0L,
+    val timerSnapshot: String = "",
     val lyricsLine: String = "",
     val lyricsTranslation: String = "",
     val actions: List<SeedlingAction> = emptyList(),
@@ -113,6 +114,7 @@ data class SeedlingLayout(
 class SeedlingScheduler {
     private val activities = LinkedHashMap<String, SeedlingActivity>()
     var expandedId: String? = null
+    var compactSelectedId: String? = null
     private val hiddenIds = LinkedHashSet<String>()
 
     /** 当前前台应用包名（进来源隐藏消费；null=未知不隐藏）。 */
@@ -136,6 +138,7 @@ class SeedlingScheduler {
         if (ringing) return false
         hiddenIds.add(id)
         if (expandedId == id) expandedId = null
+        if (compactSelectedId == id) compactSelectedId = null
         return true
     }
 
@@ -153,12 +156,14 @@ class SeedlingScheduler {
         activities.remove(id)
         hiddenIds.remove(id)
         if (expandedId == id) expandedId = null
+        if (compactSelectedId == id) compactSelectedId = null
     }
 
     fun clear() {
         activities.clear()
         hiddenIds.clear()
         expandedId = null
+        compactSelectedId = null
     }
 
     fun get(id: String): SeedlingActivity? = activities[id]
@@ -183,18 +188,21 @@ class SeedlingScheduler {
     fun layout(
         nowElapsedMs: Long,
         staleMs: Long = 0L,
+        includeRegardlessOfKind: (SeedlingActivity) -> Boolean = { false },
         kindAllowed: (SeedlingKind) -> Boolean = { true },
     ): SeedlingLayout {
         val fg = foregroundPackage
         val candidates = activities.values.filter {
-            it.id !in hiddenIds && kindAllowed(it.kind) &&
+            it.id !in hiddenIds && (kindAllowed(it.kind) || includeRegardlessOfKind(it)) &&
                 !(fg != null && it.hideWhenSourceForeground && it.source == fg)
         }.sortedWith(
             compareByDescending<SeedlingActivity> { score(it, nowElapsedMs, staleMs) }
                 .thenByDescending { it.updatedAtElapsedMs },
         )
-        val main = candidates.firstOrNull()
-        val rest = candidates.drop(1)
+        val selectedIndex = if (expandedId == null) candidates.indexOfFirst { it.id == compactSelectedId } else -1
+        val ordered = if (selectedIndex > 0) candidates.drop(selectedIndex) + candidates.take(selectedIndex) else candidates
+        val main = ordered.firstOrNull()
+        val rest = ordered.drop(1)
         return SeedlingLayout(
             main = main,
             left = rest.getOrNull(0),

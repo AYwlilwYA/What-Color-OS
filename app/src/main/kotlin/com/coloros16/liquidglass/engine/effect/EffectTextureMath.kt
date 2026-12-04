@@ -170,6 +170,128 @@ object EffectTextureMath {
         return grid
     }
 
+    /**
+     * 原版玻璃合成：法线贴图 RGB 当法线（B 为 z）、A 当高度，
+     * 真折射采样壁纸后按「高光 + 折射色 × (1−玻璃alpha) + 玻璃色 × alpha」混合。
+     *
+     * [wallpaper] 壁纸 AARRGGBB；[grid] 已采样的法线 texel；结果就地写回 [grid]。
+     * 折射全反射（k<0）时按原版置黑且视为透明，只留高光与玻璃色。
+     */
+    fun composeGrid(
+        wallpaper: IntArray,
+        wallpaperWidth: Int,
+        wallpaperHeight: Int,
+        grid: IntArray,
+        spec: EffectTextureSpec,
+        widthPx: Int,
+        heightPx: Int,
+        blurred: Boolean,
+    ): IntArray {
+        if (widthPx <= 0 || heightPx <= 0 || grid.size < widthPx * heightPx) return grid
+        if (wallpaperWidth <= 0 || wallpaperHeight <= 0) return grid
+        val thickness = EffectTextureCatalog.thickness(spec, blurred)
+        val refractivity = EffectTextureCatalog.refractivity(spec, blurred)
+        val specular = EffectTextureCatalog.specular(spec, blurred)
+        val light = parseColor(spec.lightColor)
+        val glass = parseColor(spec.glassColor)
+        val glassA = (glass ushr 24 and 0xFF) / 255f
+        val glassR = glass shr 16 and 0xFF
+        val glassG = glass shr 8 and 0xFF
+        val glassB = glass and 0xFF
+        val rad = Math.toRadians(spec.lightAngleDeg.toDouble())
+        val lx = sin(rad).toFloat()
+        val lz = -cos(rad).toFloat()
+        val bvx = -lx / sqrt(2f + 2f * -lz)
+        val bvz = -(-1f + lz) / sqrt(2f + 2f * -lz)
+        val lightStr = spec.lightStrength
+        var i = 0
+        for (y in 0 until heightPx) {
+            val v = (y + 0.5f) / heightPx
+            for (x in 0 until widthPx) {
+                val u = (x + 0.5f) / widthPx
+                val texel = grid[i]
+                var nx = (texel shr 16 and 0xFF) / 127.5f - 1f
+                var ny = (texel shr 8 and 0xFF) / 127.5f - 1f
+                var nz = (texel and 0xFF) / 127.5f - 1f
+                if (abs((texel shr 16 and 0xFF) - 127.5f) < 0.51f) nx = 0f
+                if (abs((texel shr 8 and 0xFF) - 127.5f) < 0.51f) ny = 0f
+                val nlen = sqrt(nx * nx + ny * ny + nz * nz)
+                if (nlen > 1e-6f) {
+                    nx /= nlen
+                    ny /= nlen
+                    nz /= nlen
+                } else {
+                    nx = 0f
+                    ny = 0f
+                    nz = 1f
+                }
+
+                val cosI = -nz
+                val k = 1f - refractivity * refractivity * (1f - cosI * cosI)
+                var refrA = 0f
+                var refrR = 0
+                var refrG = 0
+                var refrB = 0
+                if (k >= 0f) {
+                    val eta = refractivity
+                    val sq = sqrt(k)
+                    var rx = eta * 0f - (eta * cosI + sq) * nx
+                    var ry = eta * 0f - (eta * cosI + sq) * ny
+                    var rz = eta * -1f - (eta * cosI + sq) * nz
+                    val rlen = sqrt(rx * rx + ry * ry + rz * rz)
+                    if (rlen > 1e-6f) {
+                        rx /= rlen
+                        ry /= rlen
+                        rz /= rlen
+                        val height = (texel and 0xFF) / 255f
+                        val total = height + thickness
+                        val du = -rx * total
+                        val dv = -ry * total
+                        val su = (u + du).coerceIn(0f, 1f)
+                        val sv = (v + dv).coerceIn(0f, 1f)
+                        val sx = (su * wallpaperWidth).toInt().coerceIn(0, wallpaperWidth - 1)
+                        val sy = (sv * wallpaperHeight).toInt().coerceIn(0, wallpaperHeight - 1)
+                        val wp = wallpaper[sy * wallpaperWidth + sx]
+                        refrA = ((wp ushr 24) and 0xFF) / 255f
+                        refrR = wp shr 16 and 0xFF
+                        refrG = wp shr 8 and 0xFF
+                        refrB = wp and 0xFF
+                    }
+                }
+
+                val dotLN = lx * nx + lz * nz
+                val rfx = lx - 2f * dotLN * nx
+                val rfz = lz - 2f * dotLN * nz
+                val sw = (bvx * rfx + bvz * rfz).coerceAtLeast(0f)
+                val rate = if (specular <= 0f || sw <= 0f) 0f else Math.pow(sw.toDouble(), specular.toDouble()).toFloat()
+                val hiScale = rate * lightStr
+                val hiR = ((light shr 16 and 0xFF) * hiScale).toInt().coerceIn(0, 255)
+                val hiG = ((light shr 8 and 0xFF) * hiScale).toInt().coerceIn(0, 255)
+                val hiB = ((light and 0xFF) * hiScale).toInt().coerceIn(0, 255)
+
+                val alpha = refrA + glassA - refrA * glassA
+                val r: Int
+                val g: Int
+                val b: Int
+                if (alpha <= 0f) {
+                    r = hiR
+                    g = hiG
+                    b = hiB
+                } else {
+                    val rr = (refrR * refrA * (1f - glassA) + glassR * glassA) / alpha
+                    val rg = (refrG * refrA * (1f - glassA) + glassG * glassA) / alpha
+                    val rb = (refrB * refrA * (1f - glassA) + glassB * glassA) / alpha
+                    r = (hiR + rr).toInt().coerceIn(0, 255)
+                    g = (hiG + rg).toInt().coerceIn(0, 255)
+                    b = (hiB + rb).toInt().coerceIn(0, 255)
+                }
+                grid[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                i++
+            }
+        }
+        return grid
+    }
+
     /** 浮雕明暗：法线对光向的投影当亮度，高度当不透明度，输出灰度 AARRGGBB（就地改写）。 */
     fun reliefGrid(
         pixels: IntArray,

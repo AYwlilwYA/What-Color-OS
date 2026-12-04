@@ -119,4 +119,24 @@ object HandPaintGeometry {
     /** 该进度是否需要清空重画（反向播放或换样式）。 */
     fun needsReset(drawnBefore: Int, progress: Float, total: Int): Boolean =
         HandPaintMotion.drawnCount(progress, total) < drawnBefore
+
+    /**
+     * 单帧最多描多少点：按对称副本折算，使每帧实际描的线段数不超过预算。
+     *
+     * 一幅上万点的轨迹一次补完会把绘制线程占住数百毫秒（解锁转场整帧卡死），
+     * 折算后每帧只描一段，剩下的由续帧接着补。
+     */
+    fun pointsPerFrame(
+        spirals: Int,
+        rotates: Int,
+        mirror: Boolean,
+        segmentsPerFrame: Int = SEGMENTS_PER_FRAME,
+    ): Int {
+        val copies = (if (spirals > 0) spirals else 1) *
+            (if (rotates > 0) rotates else 1) * (if (mirror) 2 else 1)
+        return (segmentsPerFrame / copies).coerceAtLeast(1)
+    }
+
+    /** 单帧描线段预算：按实测每段耗时定的上限，约十来毫秒。 */
+    const val SEGMENTS_PER_FRAME = 3000
 }

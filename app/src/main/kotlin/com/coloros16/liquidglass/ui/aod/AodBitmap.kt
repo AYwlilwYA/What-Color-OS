@@ -1,6 +1,7 @@
 package com.coloros16.liquidglass.ui.aod
 
 import android.graphics.Bitmap
+import com.coloros16.liquidglass.engine.effect.EffectBlurMath
 import kotlin.math.max
 
 /** 预览共用的位图工具：统一取景裁切与可分离盒式模糊。 */
@@ -42,9 +43,43 @@ internal object AodBitmap {
         return soft
     }
 
+    /**
+     * 原版玻璃背景模糊：按 config 的 step/radius 做真高斯（σ=radius/3），
+     * [scale] 为当前目标分辨率相对系统源图的缩放。
+     *
+     * 先在缩略图上卷积再放大，避免 σ 较大时在整幅图上做长核卷积。
+     * σ 太小（<0.75px）直接返回入参，由调用方的身份判断决定是否回收。
+     */
+    fun blurGaussian(source: Bitmap, step: Int, radius: Int, scale: Float): Bitmap {
+        val sigma = EffectBlurMath.sigmaPx(step, radius, scale)
+        if (sigma < 0.75f) return source
+        val factor = max(1, (sigma / 2f).toInt())
+        val smallW = max(4, source.width / factor)
+        val smallH = max(4, source.height / factor)
+        val small = if (smallW < source.width || smallH < source.height) {
+            Bitmap.createScaledBitmap(source, smallW, smallH, true)
+        } else {
+            source
+        }
+        val w = small.width
+        val h = small.height
+        val pixels = IntArray(w * h)
+        small.getPixels(pixels, 0, w, 0, 0, w, h)
+        val blurred = EffectBlurMath.blurGrid(pixels, w, h, sigma / factor)
+        val smallOut = Bitmap.createBitmap(blurred, w, h, Bitmap.Config.ARGB_8888)
+        if (small !== source) small.recycle()
+        val out = if (w == source.width && h == source.height) {
+            smallOut
+        } else {
+            val scaled = Bitmap.createScaledBitmap(smallOut, source.width, source.height, true)
+            smallOut.recycle()
+            scaled
+        }
+        return out
+    }
+
     /** 单趟半径 r 的可分离盒式模糊。 */
-    fun boxBlur(pixels: IntArray, width: Int, height: Int, radius: Int) {
-        if (radius <= 0) return
+    fun boxBlur(pixels: IntArray, width: Int, height: Int, radius: Int) {        if (radius <= 0) return
         val temp = IntArray(pixels.size)
         val span = radius * 2 + 1
         for (y in 0 until height) {

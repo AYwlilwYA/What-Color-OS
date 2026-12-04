@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.ui.aod
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
@@ -11,6 +12,9 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import com.coloros16.liquidglass.R
+import com.coloros16.liquidglass.engine.AodInfoRow
+import com.coloros16.liquidglass.engine.ClockPerspective
 import com.coloros16.liquidglass.engine.SceneSkyMath
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.from
@@ -62,6 +66,9 @@ class AodPreviewEditDelegate(private val host: View) {
 
     var state: SceneState = SceneState.AOD
     var interactive: Boolean = false
+
+    /** 玻璃字取样底图：预览视图按当前底图给，null = 不启用玻璃；只在息屏面生效。 */
+    var glassBackdrop: Bitmap? = null
 
     /** 已选中元素即处于编辑态：此时防烧屏漂移必须停，否则手柄锚点跟着漂。 */
     val editing: Boolean get() = interactive && selection != null
@@ -138,6 +145,11 @@ class AodPreviewEditDelegate(private val host: View) {
     }
     private val selectPaint = EditChromePainter.selectPaint(density, 0xFF9FC2FF.toInt())
     private val guidePaint = EditChromePainter.guidePaint(density, 0xFF9FC2FF.toInt())
+    private val notifPaint = EditChromePainter.guidePaint(density, 0x80FFB86B.toInt())
+    private val notifTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 10f * density
+        color = 0xCCFFB86B.toInt()
+    }
     private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = 0xFFF2F6FB.toInt()
@@ -157,7 +169,14 @@ class AodPreviewEditDelegate(private val host: View) {
         get() = if (state == SceneState.AOD) EditSurface.AOD else EditSurface.LOCK
 
     private val settings: LockLayoutSettings?
-        get() = if (state == SceneState.AOD) aodSettings else lockSettings
+        get() = settingsOf(state)
+
+    /** 指定静止态的编辑布局；转场期两层各取自己的，不看当前态。 */
+    private fun settingsOf(s: SceneState): LockLayoutSettings? = when (s) {
+        SceneState.AOD -> aodSettings
+        SceneState.LOCK -> lockSettings
+        SceneState.HOME -> null
+    }
 
     private val editable: Boolean
         get() = interactive && phoneRect.width() > 2f &&
@@ -237,8 +256,6 @@ class AodPreviewEditDelegate(private val host: View) {
                 guideY = -1f
                 target = null
                 targetId = null
-                // 存量配置可能带着超框拉伸进来，手柄那时已经不在可点范围，先收一次再判命中
-                ensureStretchFits(s)
                 if (selection == Kind.CLOCK) logHandleHit(x, y)
                 if (selection == Kind.CLOCK && nearHandle(x, y, clockBounds)) {
                     resizing = true
@@ -303,7 +320,7 @@ class AodPreviewEditDelegate(private val host: View) {
                     handler.removeCallbacks(holdWidget)
                 }
                 if (resizing) {
-                    resizeClock(s, dx, dy)
+                    if (moved) resizeClock(s, dx, dy)
                     host.invalidate()
                     return true
                 }
@@ -317,17 +334,17 @@ class AodPreviewEditDelegate(private val host: View) {
                 if (!tracking) return false
                 handler.removeCallbacks(holdClock)
                 handler.removeCallbacks(holdWidget)
-                val edited = resizing || (armed && moved)
-                if (resizing) {
+                val wasResizing = resizing
+                val edited = moved && (resizing || armed)
+                if (resizing && moved && event.actionMasked == MotionEvent.ACTION_UP) {
                     resizeClock(s, x - downX, y - downY)
-                    clampClock(s)
                 }
                 resizing = false
                 armed = false
                 tracking = false
                 guideX = -1f
                 guideY = -1f
-                val tapped = !moved && !holdFired && event.actionMasked == MotionEvent.ACTION_UP
+                val tapped = !wasResizing && !moved && !holdFired && event.actionMasked == MotionEvent.ACTION_UP
                 when {
                     edited -> listener?.onLayoutEdited()
                     tapped && target == Kind.CLOCK -> listener?.onClockTapped()
@@ -349,14 +366,30 @@ class AodPreviewEditDelegate(private val host: View) {
         return false
     }
 
-    /** 在手机框局部坐标系内画可编辑元素与选中态；由预览绘制层调用（框位置由外部注入）。 */
-    fun draw(canvas: Canvas, w: Float, h: Float) {
-        widgetRects.clear()
-        pillRects.clear()
+    /**
+     * 画某个静止态的可编辑内容（小组件与大丸）。
+     *
+     * 由该态图层在自己的变换与可见度内调用：内容跟着层一起位移淡出，
+     * 交接落位时不会与目标态错位。命中框只记当前态那一份。
+     */
+    fun drawContent(canvas: Canvas, w: Float, h: Float, surfaceState: SceneState) {
+        if (surfaceState != SceneState.AOD && surfaceState != SceneState.LOCK) return
+        val s = settingsOf(surfaceState) ?: return
+        val current = surfaceState == state
+        if (current) {
+            widgetRects.clear()
+            pillRects.clear()
+        }
+        drawWidgets(canvas, s, w, h, record = current)
+        if (surfaceState == SceneState.LOCK) drawPills(canvas, s, w, h, record = current)
+    }
+
+    /** 编辑层：选中框、手柄与参考线；内容已由各态图层自己画。 */
+    fun drawEditing(canvas: Canvas, w: Float, h: Float) {
         val s = settings ?: return
         if (state != SceneState.AOD && state != SceneState.LOCK) return
-        drawWidgets(canvas, s, w, h)
-        if (state == SceneState.LOCK) drawPills(canvas, s, w, h)
+        // 选框/手柄与时钟同源：clockBounds 只在拉伸里更新，冷启或拖动后会落后一步
+        measureClockBounds(s, w, h)
         if (selection != null) drawSelection(canvas, s, w, h)
         drawGuides(canvas, w, h)
     }
@@ -369,11 +402,17 @@ class AodPreviewEditDelegate(private val host: View) {
         time: String,
         date: String,
         sceneColor: Int = 0,
+        surfaceState: SceneState = state,
+        infoBatteryPercent: Int? = null,
+        infoBatteryEnabled: Boolean = false,
     ): Boolean {
-        val s = settings ?: return false
-        if (state != SceneState.AOD && state != SceneState.LOCK) return false
+        if (surfaceState != SceneState.AOD && surfaceState != SceneState.LOCK) return false
+        val s = settingsOf(surfaceState) ?: return false
         lastTimeText = time
-        drawClock(canvas, s, w, h, time, date, sceneColor)
+        drawClock(
+            canvas, s, w, h, time, date, sceneColor, surfaceState,
+            infoBatteryPercent, infoBatteryEnabled,
+        )
         return true
     }
 
@@ -428,13 +467,19 @@ class AodPreviewEditDelegate(private val host: View) {
         if (state == SceneState.AOD) EditSurface.AOD else EditSurface.LOCK
 
     /** 时钟当前实际绘制中心（手机框局部 px）：场景锚点 + 逐轴布局偏移。 */
-    private fun clockCenterPx(s: LockLayoutSettings, w: Float, h: Float): Pair<Float, Float> {
-        val anchor = anchorOf?.invoke(state)
+    private fun clockCenterPx(
+        s: LockLayoutSettings,
+        w: Float,
+        h: Float,
+        surfaceState: SceneState = state,
+    ): Pair<Float, Float> {
+        val surf = surfaceOf(surfaceState)
+        val anchor = anchorOf?.invoke(surfaceState)
         val overlay = com.coloros16.liquidglass.engine.edit.EditAnchorOverlay
         val ax = anchor?.first ?: overlay.defaultX()
-        val ay = anchor?.second ?: overlay.defaultYOf(surface)
+        val ay = anchor?.second ?: overlay.defaultYOf(surf)
         return ClockLayout.configToVisual(s.clockX, ax, overlay.defaultX()) * w to
-            ClockLayout.configToVisual(s.clockY, ay, overlay.defaultYOf(surface)) * h
+            ClockLayout.configToVisual(s.clockY, ay, overlay.defaultYOf(surf)) * h
     }
 
     private fun drawClock(
@@ -445,13 +490,19 @@ class AodPreviewEditDelegate(private val host: View) {
         time: String,
         date: String,
         sceneColor: Int = 0,
+        surfaceState: SceneState = state,
+        infoBatteryPercent: Int? = null,
+        infoBatteryEnabled: Boolean = false,
     ) {
-        val center = clockCenterPx(s, w, h)
+        val center = clockCenterPx(s, w, h, surfaceState)
         drawClockAt(
             canvas, w, h,
             center.first, center.second,
             s.clockScale, colorOf(s, sceneColor), typefaceOf(s), s.clock.letterSpacing, s.clock.info,
             time, date, 1f, 0f, s.clockStretchX, s.clockStretchY,
+            infoBatteryPercent, infoBatteryEnabled,
+            ClockPerspective.Tilt(s.clockTiltX, s.clockTiltY, s.clockPerspective),
+            s.clock.glassTint,
         )
     }
 
@@ -471,6 +522,8 @@ class AodPreviewEditDelegate(private val host: View) {
         poseScale: Float = 1f,
         sceneColor: Int = 0,
         direct: Boolean = false,
+        infoBatteryPercent: Int? = null,
+        infoBatteryEnabled: Boolean = false,
     ): Boolean {
         lastTimeText = time
         val fromState = edge?.from ?: state
@@ -483,6 +536,11 @@ class AodPreviewEditDelegate(private val host: View) {
         val scale = poseScale * lerp(fromSettings.clockScale, toSettings.clockScale, e)
         val stretchX = lerp(fromSettings.clockStretchX, toSettings.clockStretchX, e)
         val stretchY = lerp(fromSettings.clockStretchY, toSettings.clockStretchY, e)
+        val tilt = ClockPerspective.Tilt(
+            rotateXDeg = lerp(fromSettings.clockTiltX, toSettings.clockTiltX, e),
+            rotateYDeg = lerp(fromSettings.clockTiltY, toSettings.clockTiltY, e),
+            distance = lerp(fromSettings.clockPerspective, toSettings.clockPerspective, e),
+        )
         val color = lerpColor(colorOf(fromSettings, sceneColor), colorOf(toSettings, sceneColor), e)
         val dom = if (e < 0.5f) fromSettings else toSettings
         val layer = if (alpha < 0.999f) {
@@ -498,6 +556,7 @@ class AodPreviewEditDelegate(private val host: View) {
         drawClockAt(
             canvas, w, h, cx, cy, scale, color, typefaceOf(dom), dom.clock.letterSpacing,
             dom.clock.info, time, date, alpha, rotationDeg, stretchX, stretchY,
+            infoBatteryPercent, infoBatteryEnabled, tilt, dom.clock.glassTint,
         )
         if (rotated >= 0) canvas.restoreToCount(rotated)
         if (layer >= 0) canvas.restoreToCount(layer)
@@ -540,32 +599,52 @@ class AodPreviewEditDelegate(private val host: View) {
         rotationDeg: Float,
         stretchX: Float = 1f,
         stretchY: Float = 1f,
+        infoBatteryPercent: Int? = null,
+        infoBatteryEnabled: Boolean = false,
+        tilt: ClockPerspective.Tilt? = null,
+        glassTint: Boolean = false,
     ) {
+        val infoOverride = if (infoBatteryEnabled) {
+            AodInfoRow.text(infoBatteryPercent, ClockGlyphPainter.infoText(info))
+        } else {
+            null
+        }
+        val fontPx = ClockLayout.fontPx(w, h, scale)
+        val backdrop = glassBackdrop?.takeIf { !it.isRecycled }
+        val glass = if (state == SceneState.AOD && backdrop != null) {
+            val tint = ClockGlassShader.tintOf(color, glassTint)
+            ClockGlassShader.glassOf(backdrop, w, h, tint, fontPx)
+        } else {
+            null
+        }
         ClockGlyphPainter.draw(
-            canvas, cx, cy, ClockLayout.fontPx(w, h, scale),
+            canvas, cx, cy, fontPx,
             time, date, color, EditChromePainter.DATE_COLOR,
             typeface, dateTypeface(), letterSpacing, info,
             clockPaint, subPaint, clockBounds, EditChromePainter.CLOCK_PAD_DP * density,
-            stretchX, stretchY,
+            stretchX, stretchY, infoOverride, tilt = tilt, glass = glass,
         )
     }
 
-    private fun drawWidgets(canvas: Canvas, s: LockLayoutSettings, w: Float, h: Float) {
+    private fun drawWidgets(canvas: Canvas, s: LockLayoutSettings, w: Float, h: Float, record: Boolean = true) {
         for (widget in s.widgets()) {
             if (!widget.enabled) continue
             val rect = widgetRect(widget, w, h)
-            widgetRects.add(widget.typeId to RectF(rect))
-            WidgetPlatePainter.draw(canvas, rect, widgetName(widget.typeId), density, platePaint, strokePaint, widgetTextPaint)
+            if (record) widgetRects.add(widget.typeId to RectF(rect))
+            WidgetPlatePainter.draw(
+                canvas, rect, widgetName(widget.typeId), density, platePaint, strokePaint, widgetTextPaint,
+                WidgetFacePreview.faceOf(host.context, widget.typeId),
+            )
         }
     }
 
-    private fun drawPills(canvas: Canvas, s: LockLayoutSettings, w: Float, h: Float) {
+    private fun drawPills(canvas: Canvas, s: LockLayoutSettings, w: Float, h: Float, record: Boolean = true) {
         // 大丸每个槽的 typeId 与矩形必须能取证：只数图元分不清「八种都画对」与「全画成同一个」
         val traced = StringBuilder()
         for (pill in s.pills()) {
             if (!pill.enabled) continue
             val rect = pillRect(pill, w, h)
-            pillRects.add(pill.typeId to RectF(rect))
+            if (record) pillRects.add(pill.typeId to RectF(rect))
             traced.append(pill.typeId).append('@')
                 .append(rect.centerX().toInt()).append(',').append(rect.centerY().toInt()).append(' ')
             canvas.drawCircle(rect.centerX(), rect.centerY(), rect.width() / 2f, platePaint)
@@ -584,13 +663,69 @@ class AodPreviewEditDelegate(private val host: View) {
         }
         EditChromePainter.drawSelection(canvas, rect, selection == Kind.PILL, density, selectPaint)
         if (selection == Kind.CLOCK) {
-            EditChromePainter.drawClockHandles(canvas, rect, density, handlePaint, handleStroke)
+            EditChromePainter.drawClockHandles(canvas, rect, density, handlePaint, handleStroke, w, h)
         }
     }
 
     private fun drawGuides(canvas: Canvas, w: Float, h: Float) {
         if (guideX >= 0f) canvas.drawLine(guideX * w, 0f, guideX * w, h, guidePaint)
         if (guideY >= 0f) canvas.drawLine(0f, guideY * h, w, guideY * h, guidePaint)
+        if (state == SceneState.LOCK) drawNotifSafeLine(canvas, w, h)
+    }
+
+    /**
+     * 锁屏通知安全线（近似）：系统安全线由 hook 侧读通知容器位置后夹紧时钟，
+     * 预览拿不到系统值，按默认时钟底边 + 系统底部边距近似，并标注「近似」。
+     */
+    private fun drawNotifSafeLine(canvas: Canvas, w: Float, h: Float) {
+        val fraction = notifSafeLineFraction(h)
+        if (fraction <= 0f || fraction >= 1f) return
+        val y = fraction * h
+        canvas.drawLine(0f, y, w, y, notifPaint)
+        val label = host.context.getString(R.string.settings_aod_notif_safe_line)
+        canvas.drawText(
+            label,
+            w - notifTextPaint.measureText(label) - 8f * density,
+            y - 4f * density,
+            notifTextPaint,
+        )
+    }
+
+    /** 通知安全线占屏高比例：系统时钟默认位底边 + 系统锁屏底部边距。 */
+    private fun notifSafeLineFraction(h: Float): Float {
+        if (h <= 0f || clockBounds.height() <= 0f) return -1f
+        val defaultY = com.coloros16.liquidglass.engine.edit.EditAnchorOverlay.defaultYOf(surface)
+        val bottom = defaultY * h + clockBounds.height() / 2f
+        return ((bottom + keyguardBottomMarginPx()) / h).coerceIn(0f, 1f)
+    }
+
+    /** 系统锁屏底部边距；取不到时按 0 处理（安全线贴着默认时钟底边）。 */
+    private fun keyguardBottomMarginPx(): Float {
+        val id = host.resources.getIdentifier(
+            "keyguard_status_view_bottom_margin", "dimen", "android",
+        )
+        return if (id != 0) host.resources.getDimension(id) else 0f
+    }
+
+    /** 锁屏时钟中心允许的最大归一化 Y：框底边不得越过通知安全线。 */
+    private fun notifSafeCenterLimit(h: Float): Float {
+        if (state != SceneState.LOCK || h <= 0f || clockBounds.height() <= 0f) return 1f
+        val line = notifSafeLineFraction(h)
+        if (line <= 0f) return 1f
+        return (line - clockBounds.height() / 2f / h).coerceIn(0f, 1f)
+    }
+
+    private var lastNotifClampAt = 0L
+
+    private fun logNotifClamp(cy: Float, h: Float) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastNotifClampAt < 800L) return
+        lastNotifClampAt = now
+        Lg.i(
+            TAG,
+            "clock-notif-clamp cy=${"%.3f".format(cy)} bottom=${"%.3f".format(cy + clockBounds.height() / 2f / h)}" +
+                " line=${"%.3f".format(notifSafeLineFraction(h))} approx=true",
+        )
     }
 
     private fun findRect(list: List<Pair<String, RectF>>, id: String?): RectF? =
@@ -651,16 +786,25 @@ class AodPreviewEditDelegate(private val host: View) {
                 val ax = anchor?.first ?: overlay.defaultX()
                 val ay = anchor?.second ?: overlay.defaultYOf(surface)
                 val visualCx = clampVisualCenter(nx, clockBounds.width() / 2f, w)
-                val visualCy = if (axis == EditAxis.HORIZONTAL_ONLY) {
+                val rawCy = if (axis == EditAxis.HORIZONTAL_ONLY) {
                     clockBounds.centerY() / h
                 } else {
                     clampVisualCenter(ny, clockBounds.height() / 2f, h)
                 }
-                val result = s.moveClock(
-                    ClockLayout.visualToConfig(visualCx, ax, overlay.defaultX()),
-                    ClockLayout.visualToConfig(visualCy, ay, overlay.defaultYOf(surface)),
-                    if (s.snapEnabled) SnapEngine.DEFAULT_THRESHOLD else 0f,
+                val visualCy = rawCy.coerceAtMost(notifSafeCenterLimit(h))
+                if (visualCy < rawCy) logNotifClamp(visualCy, h)
+                val result = ClockLayout.snapVisualCenter(
+                    visualCx, visualCy, surface, s.snapEnabled,
+                    fitsX = { clampVisualCenter(it, clockBounds.width() / 2f, w) == it },
+                    fitsY = { clampVisualCenter(it, clockBounds.height() / 2f, h) == it },
                 )
+                s.clockX = ClockLayout.visualToConfig(result.x, ax, overlay.defaultX())
+                if (axis == EditAxis.FREE) {
+                    s.clockY = ClockLayout.visualToConfig(result.y, ay, overlay.defaultYOf(surface))
+                }
+                val logCx = ClockLayout.configToVisual(s.clockX, ax, overlay.defaultX()) * w
+                val logCy = ClockLayout.configToVisual(s.clockY, ay, overlay.defaultYOf(surface)) * h
+                logPlace(logCx - clockBounds.width() / 2f, logCy - clockBounds.height() / 2f, logCx, logCy, s)
                 guideX = result.guideXPosition
                 guideY = result.guideYPosition
             }
@@ -707,9 +851,12 @@ class AodPreviewEditDelegate(private val host: View) {
         measureClockBounds(s, w, h)
         // 钩心出屏才是真自锁：手柄是唯一收窄入口，超手机框但钩心仍在屏内时不动，
         // 否则用户放大时钟后随便点一下就被压窄（框超框不一定是拉伸造成的）。
+        val hookPad = EditChromePainter.HOOK_CENTER_PAD_DP * density
         val fit = ClockLayout.fitStretch(
             s.clockStretchX, s.clockStretchY, clockBounds.width(), clockBounds.height(),
-            2f * EditChromePainter.CLOCK_PAD_DP * density, hookReachW(w), h,
+            2f * EditChromePainter.CLOCK_PAD_DP * density,
+            maxOf(resizeAnchorHalfW * 2f, hookReachW(w) - resizeAnchorLeft),
+            maxOf(resizeAnchorHalfH * 2f, h - hookPad - resizeAnchorTop),
         )
         if (fit[0] != s.clockStretchX || fit[1] != s.clockStretchY) {
             s.clockStretchX = fit[0]
@@ -757,23 +904,6 @@ class AodPreviewEditDelegate(private val host: View) {
      * 场景锚点不在 (0.5, 默认Y) 时，配置中心与绘制中心相差一个锚点偏移；
      * 用配置值量框会让手柄与选框画在时钟之外。
      */
-    /** 钩心出屏时按比例收拉伸并落盘：手柄是唯一收窄入口，出屏即不可达。 */
-    private fun ensureStretchFits(s: LockLayoutSettings) {
-        val w = phoneRect.width()
-        val h = phoneRect.height()
-        if (w <= 0f || h <= 0f || clockBounds.width() <= 0f) return
-        val fit = ClockLayout.fitStretch(
-            s.clockStretchX, s.clockStretchY, clockBounds.width(), clockBounds.height(),
-            2f * EditChromePainter.CLOCK_PAD_DP * density, hookReachW(w), h,
-        )
-        if (fit[0] == s.clockStretchX && fit[1] == s.clockStretchY) return
-        s.clockStretchX = fit[0]
-        s.clockStretchY = fit[1]
-        measureClockBounds(s, w, h)
-        listener?.onLayoutEdited()
-        Lg.i(TAG, "clock-stretch fit-on-touch sx=${"%.3f".format(fit[0])} sy=${"%.3f".format(fit[1])}")
-    }
-
     /**
      * 框宽的可达上限：钩心（框右 + 3.2dp）不越过屏幕右沿时，框能有多宽。
      *
@@ -793,12 +923,17 @@ class AodPreviewEditDelegate(private val host: View) {
         clockPaint.typeface = typefaceOf(s)
         clockPaint.letterSpacing = s.clock.letterSpacing
         clockPaint.textScaleX = s.clockStretchX
-        val halfW = clockPaint.measureText(lastTimeText) / 2f + EditChromePainter.CLOCK_PAD_DP * density
+        val textW = clockPaint.measureText(lastTimeText)
+        val halfW = textW / 2f + EditChromePainter.CLOCK_PAD_DP * density
         val halfH = size * ClockGlyphPainter.BOUNDS_HALF_HEIGHT_RATIO * s.clockStretchY
         val center = clockCenterPx(s, w, h)
         val cx = center.first
         val cy = center.second
-        clockBounds.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+        val box = ClockPerspective.bounds(
+            cx, cy, halfW, halfH, textW, size * 2f,
+            ClockPerspective.Tilt(s.clockTiltX, s.clockTiltY, s.clockPerspective),
+        )
+        clockBounds.set(box[0], box[1], box[2], box[3])
     }
 
     private fun fitMaxScale(s: LockLayoutSettings): Float {
@@ -806,24 +941,6 @@ class AodPreviewEditDelegate(private val host: View) {
         val drawn = clockBounds.width() - 2f * EditChromePainter.CLOCK_PAD_DP * density
         if (w <= 0f || s.clockScale <= 0f || drawn <= 0f) return LockLayoutSettings.MAX_CLOCK_SCALE
         return ClockLayout.fitScale(drawn, s.clockScale, w * (1f - 2f * clockEdgeMargin))
-    }
-
-    /** 边界钳位按实际绘制中心做，再换算回配置值；直接钳配置值会让左上锚点漂。 */
-    private fun clampClock(s: LockLayoutSettings) {
-        val w = phoneRect.width()
-        val h = phoneRect.height()
-        if (w <= 0f || h <= 0f) return
-        val overlay = com.coloros16.liquidglass.engine.edit.EditAnchorOverlay
-        val anchor = anchorOf?.invoke(state)
-        val ax = anchor?.first ?: overlay.defaultX()
-        val ay = anchor?.second ?: overlay.defaultYOf(surface)
-        val center = clockCenterPx(s, w, h)
-        val vx = clampVisualCenter(center.first / w, clockBounds.width() / 2f, w)
-        s.clockX = ClockLayout.visualToConfig(vx, ax, overlay.defaultX())
-        if (surface.axis == EditAxis.FREE) {
-            val vy = clampVisualCenter(center.second / h, clockBounds.height() / 2f, h)
-            s.clockY = ClockLayout.visualToConfig(vy, ay, overlay.defaultYOf(surface))
-        }
     }
 
     /**
@@ -880,7 +997,7 @@ class AodPreviewEditDelegate(private val host: View) {
     }
 
     private fun nearHandle(x: Float, y: Float, rect: RectF): Boolean =
-        EditChromePainter.nearHook(x, y, rect, density)
+        EditChromePainter.nearHook(x, y, rect, density, phoneRect.width(), phoneRect.height())
 
     private fun widgetRect(widget: LockWidget, w: Float, h: Float): RectF {
         if (!EditLayoutSolver.widgetRect(widget, w, h, EditLayoutSolver.WIDGET_GRID_TOP, solverGrid, solverRect)) {

@@ -14,35 +14,61 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.BatteryManager
 import android.os.SystemClock
 import android.util.AttributeSet
+import android.util.Log
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import com.coloros16.liquidglass.R
+import com.coloros16.liquidglass.config.EffectConfigStore
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.AodClockEntry
+import com.coloros16.liquidglass.engine.AodClockVisibility
 import com.coloros16.liquidglass.engine.AodDrift
+import com.coloros16.liquidglass.engine.AodMotionWindow
 import com.coloros16.liquidglass.engine.AodSpinGate
 import com.coloros16.liquidglass.engine.BackdropFit
+import com.coloros16.liquidglass.engine.BrightnessGrid
 import com.coloros16.liquidglass.engine.ClockAnchor
+import com.coloros16.liquidglass.engine.ContentAnchor
 import com.coloros16.liquidglass.engine.ClockAnchorMapper
 import com.coloros16.liquidglass.engine.ClockStateMachine
 import com.coloros16.liquidglass.engine.ContentLayerConfig
 import com.coloros16.liquidglass.engine.Easing
 import com.coloros16.liquidglass.engine.EffectOverlayPolicy
+import com.coloros16.liquidglass.engine.effect.DepthParallaxMotion
+import com.coloros16.liquidglass.engine.effect.GlassWeakPolicy
+import com.coloros16.liquidglass.engine.effect.LiquidEffectMath
+import com.coloros16.liquidglass.engine.effect.RasterMediaSlots
+import com.coloros16.liquidglass.engine.effect.RasterRotationMotion
+import com.coloros16.liquidglass.engine.effect.SpringLattice
+import com.coloros16.liquidglass.engine.effect.TapRipple
+import com.coloros16.liquidglass.engine.effect.SubjectMask
 import com.coloros16.liquidglass.engine.ElementPose
 import com.coloros16.liquidglass.engine.FeatherPainter
+import com.coloros16.liquidglass.engine.FullAodMotion
 import com.coloros16.liquidglass.engine.MaskGeometry
 import com.coloros16.liquidglass.engine.MaskLayerConfig
+import com.coloros16.liquidglass.engine.LunarDate
 import com.coloros16.liquidglass.engine.MaskShape
+import com.coloros16.liquidglass.engine.MoonSceneCamera
+import com.coloros16.liquidglass.engine.MoonSceneLanding
+import com.coloros16.liquidglass.engine.MoonScenePhrase
 import com.coloros16.liquidglass.engine.PhotoStyle
 import com.coloros16.liquidglass.engine.PhotoStyleMotion
+import com.coloros16.liquidglass.engine.PortraitSource
 import com.coloros16.liquidglass.engine.CloudSpec
 import com.coloros16.liquidglass.engine.DotSpec
 import com.coloros16.liquidglass.engine.GradientStop
 import com.coloros16.liquidglass.engine.LinearSpec
 import com.coloros16.liquidglass.engine.RadialSpec
+import com.coloros16.liquidglass.engine.RevealDimPolicy
 import com.coloros16.liquidglass.engine.RidgePath
 import com.coloros16.liquidglass.engine.SceneLayerConfig
 import com.coloros16.liquidglass.engine.SceneSkyMath
@@ -67,19 +93,22 @@ import com.coloros16.liquidglass.engine.TransitionProfile
 import com.coloros16.liquidglass.engine.WorldMaskPolicy
 import com.coloros16.liquidglass.engine.from
 import com.coloros16.liquidglass.engine.HomeTransitionOverride
+import com.coloros16.liquidglass.engine.edit.ClockLayout
+import com.coloros16.liquidglass.engine.edit.ClockText
 import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.effect.EffectParams
 import com.coloros16.liquidglass.engine.effect.EffectSettings
 import com.coloros16.liquidglass.engine.effect.EffectTextureCatalog
 import com.coloros16.liquidglass.engine.effect.HomeMotion
 import com.coloros16.liquidglass.engine.effect.IconEntranceState
-import com.coloros16.liquidglass.engine.effect.IconPhaseFit
 import com.coloros16.liquidglass.engine.home.HomeGeometry
 import com.coloros16.liquidglass.engine.home.HomeLayout
 import com.coloros16.liquidglass.engine.to
 import com.coloros16.liquidglass.log.Lg
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.util.Random
+import kotlin.math.abs
 import kotlin.math.min
 
 /** 三态预览：息屏 / 锁屏 / 桌面，按引擎给的边与 t 求值，渲染同一份世界。 */
@@ -100,27 +129,32 @@ class AodPreviewView @JvmOverloads constructor(
             if (field == value) return
             field = value
             effectLayerKey = ""
+            subjectLayerKey = ""
             syncLensSource()
             warmEffectLayer()
             invalidate()
         }
 
-    /** 壁纸效果 id：有原版贴图的走法线折射，模糊/景深走各自管线；选中即预处理。 */
+    /** 壁纸效果 id：有原版贴图的走法线折射，模糊走糊底管线；选中即预处理。 */
     var lockWallpaperEffect: String = EffectCatalog.LOCK_WP_NONE
         set(value) {
             if (field == value) return
             field = value
             effectLayerKey = ""
+            subjectLayerKey = ""
             warmEffectLayer()
             invalidate()
         }
 
-    /** 特殊壁纸效果 id：景深走移轴带模糊；选中即预处理。 */
+    /** 特殊壁纸效果 id：景深走主体叠加层（要压在时钟之上，需掩码来源）；选中即预处理。 */
     var lockSpecialEffect: String = EffectCatalog.LOCK_SP_NONE
         set(value) {
             if (field == value) return
             field = value
             effectLayerKey = ""
+            subjectLayerKey = ""
+            syncRasterSensor()
+            syncDepthSensor()
             warmEffectLayer()
             invalidate()
         }
@@ -143,8 +177,55 @@ class AodPreviewView @JvmOverloads constructor(
             if (field == value) return
             field = value
             effectLayerKey = ""
+            subjectLayerKey = ""
             warmEffectLayer()
             invalidate()
+        }
+
+    /** 壁纸贴图糊底强度 0–1：0 = 普通档，>0 切原版 `.Blur` 参数组并按比例放大半径。 */
+    var lockWallpaperBlur: Float = 0f
+        set(value) {
+            if (field == value) return
+            field = value.coerceIn(0f, 1f)
+            effectLayerKey = ""
+            warmEffectLayer()
+            invalidate()
+        }
+
+    /** 特殊效果强度 0–1：光栅、闪卡、液态等独立于壁纸强度。 */
+    var lockSpecialIntensity: Float = 0.6f
+        set(value) {
+            if (field == value) return
+            field = value
+            effectLayerKey = ""
+            subjectLayerKey = ""
+            warmEffectLayer()
+            invalidate()
+        }
+
+    /** 息屏液态效果减弱：液态特殊效果强度按 [GlassWeakPolicy.WEAK_SCALE] 打折。 */
+    var aodGlassWeak: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            effectLayerKey = ""
+            invalidate()
+        }
+
+    /** 锁屏液态效果减弱：同上，作用于锁屏面。 */
+    var lockGlassWeak: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            effectLayerKey = ""
+            invalidate()
+        }
+
+    /** 陀螺仪灵敏度倍率：1 = 原版，只作用于光栅角度映射。 */
+    var lockSpecialGyroGain: Float = 1f
+        set(value) {
+            field = value.coerceIn(0f, 2f)
+            rasterMapper.gain = field
         }
 
     /** 相框模式：双照片相框（留光），相框照片叠在壁纸上。 */
@@ -169,6 +250,7 @@ class AodPreviewView @JvmOverloads constructor(
             if (field === value) return
             field = value
             effectLayerKey = ""
+            subjectLayerKey = ""
             syncLensSource()
             warmEffectLayer()
             invalidate()
@@ -182,6 +264,15 @@ class AodPreviewView @JvmOverloads constructor(
 
     /** 息屏动态总闸：关=旋转/混色/倾斜全部冻结。 */
     var allowAodDynamic: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            syncMotionTick()
+            invalidate()
+        }
+
+    /** 一直播放：跳过入场 3 秒旋转窗口，只影响旋转，不越过总闸。 */
+    var aodAlwaysPlay: Boolean = false
         set(value) {
             if (field == value) return
             field = value
@@ -208,7 +299,6 @@ class AodPreviewView @JvmOverloads constructor(
             invalidate()
         }
     var homeIconDurationMs: Float = 420f
-    var homeIconStaggerMs: Float = 28f
     var homeIconTravelPercent: Float = 60f
         set(value) {
             if (field == value) return
@@ -226,9 +316,165 @@ class AodPreviewView @JvmOverloads constructor(
             invalidate()
         }
 
+    /** 息屏附加信息行显示电量；关掉只保留编辑配置的附加信息。 */
+    var aodInfoBattery: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
+    /** 隐藏息屏时钟：只压时钟，内容与效果照常绘制；编辑态保留时钟以便拖拽。 */
+    var aodClockHidden: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     private var effectLayer: Bitmap? = null
     private var effectLayerKey: String = ""
+    private var liquidMaskCache: SubjectMask? = null
+    private var liquidMaskKey: String = ""
     private var effectLoading = false
+    private var subjectLayer: Bitmap? = null
+    private var subjectLayerKey: String = ""
+    private var subjectWarnKey: String = ""
+    private var subjectLoading = false
+    private var subjectFailKey: String = ""
+    private var subjectFailAt = 0L
+
+    private val depthParallax = DepthParallaxMotion()
+    private var depthSensorOn = false
+    private var depthInvalidateAtMs = 0L
+    private var depthLogAtMs = 0L
+    private var depthDragging = false
+    private var depthLastX = 0f
+    private var depthLastY = 0f
+    private var depthTickScheduled = false
+    private var depthLastTickNanos = 0L
+
+    private val sensorManager: SensorManager? =
+        context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private val rasterIntegrator = RasterRotationMotion.Integrator()
+    private val rasterMapper = RasterRotationMotion.AngleMapper()
+    private var rasterProgress = RasterRotationMotion.shaderProgress(0f)
+    private var rasterSensorOn = false
+    private var rasterInvalidateAtMs = 0L
+    private var rasterLogAtMs = 0L
+    private var rasterWindowVisible = false
+    private var rasterMoving = false
+    private val rasterMediaLock = Any()
+    private var rasterMediaVersion = Int.MIN_VALUE
+    private var rasterMediaA: Bitmap? = null
+    private var rasterMediaB: Bitmap? = null
+
+    private var springLattice: SpringLattice? = null
+    private var springTapRipple: TapRipple? = null
+    private var springNormalField: FloatArray? = null
+    private var springNormalKey: String? = null
+    private var springWidth = 0
+    private var springHeight = 0
+    private var springFrame = 0
+    private var springScheduled = false
+    private var springLastNanos = 0L
+    private var springLogAtMs = 0L
+    private var liquidWarpLayer: Bitmap? = null
+    private var liquidWarpKey = ""
+    private var liquidWarpBusy = false
+
+    /** 触摸后逐帧推进弹簧格子；位移衰减到阈值即停，不做常驻轮询。 */
+    private val springTick = Choreographer.FrameCallback { now ->
+        springScheduled = false
+        val lattice = springLattice ?: return@FrameCallback
+        val dt = if (springLastNanos == 0L) {
+            1f / 60f
+        } else {
+            ((now - springLastNanos) / 1_000_000_000.0).toFloat()
+        }
+        springLastNanos = now
+        lattice.step(dt.coerceIn(0f, 1f / 30f))
+        val ripple = springTapRipple
+        ripple?.step(dt.coerceIn(0f, 1f / 30f))
+        springFrame++
+        invalidate()
+        if (lattice.maxAbsDisplacement() > SPRING_EPS ||
+            (ripple?.maxStrength() ?: 0f) > SPRING_TAP_EPS
+        ) {
+            scheduleSpring()
+        } else {
+            springLastNanos = 0L
+            ripple?.reset()
+            springFrame++
+            Log.d(TAG, "spring-settle frames=$springFrame")
+            invalidate()
+        }
+    }
+
+    /** 停手 260ms 后补一帧全画质：旋转中走低画质，静止画面保持清晰。 */
+    private val rasterSettle = Runnable {
+        if (!rasterMoving) return@Runnable
+        rasterMoving = false
+        invalidate()
+    }
+
+    private val rasterGyroListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!rasterIntegrator.onGyro(event.values, event.timestamp)) return
+            val p = RasterRotationMotion.shaderProgress(
+                rasterMapper.progress(rasterIntegrator.pitchDegrees()),
+            )
+            val now = SystemClock.uptimeMillis()
+            if (now - rasterInvalidateAtMs < 33L) return
+            if (p == rasterProgress) return
+            rasterProgress = p
+            rasterInvalidateAtMs = now
+            rasterMoving = true
+            removeCallbacks(rasterSettle)
+            postDelayed(rasterSettle, RASTER_SETTLE_MS)
+            invalidate()
+            if (now - rasterLogAtMs >= 1_000L) {
+                rasterLogAtMs = now
+                Log.d(TAG, "raster-sensor mix=${p.mix} alpha=${p.alpha} dir=${p.direction}")
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+
+    private val depthGyroListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!depthParallax.onGyro(event.values, event.timestamp)) return
+            val now = SystemClock.uptimeMillis()
+            if (now - depthInvalidateAtMs < 33L) return
+            depthInvalidateAtMs = now
+            invalidate()
+            if (now - depthLogAtMs >= 1_000L) {
+                depthLogAtMs = now
+                val pose = depthParallax.pose()
+                Log.d(TAG, "depth-sensor dx=${pose.dx} dy=${pose.dy} s=${pose.scale}")
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+
+    /** 拖动抬手后把视差拉回中心：弹簧动多久就续多少帧，落位即停。 */
+    private val depthTick = Choreographer.FrameCallback { now ->
+        depthTickScheduled = false
+        val dt = if (depthLastTickNanos == 0L) {
+            1f / 60f
+        } else {
+            ((now - depthLastTickNanos) / 1_000_000_000.0).toFloat()
+        }
+        depthLastTickNanos = now
+        if (depthParallax.step(dt)) {
+            invalidate()
+            scheduleDepthTick()
+        } else {
+            depthLastTickNanos = 0L
+        }
+    }
 
     private var scene: SceneState = SceneState.AOD
     private var edge: TransitionEdge? = null
@@ -236,10 +482,12 @@ class AodPreviewView @JvmOverloads constructor(
     private var sceneSpec: AodSceneSpec? = null
     private var styleId: String = Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
     private var scrubP = -1f
+    private var scrubT = 0f
     private var scrubEdge: TransitionEdge? = null
     private val clockMachine = ClockStateMachine(easing = Easing.STANDARD)
     private val sceneSample = SceneSample()
     private val layers = SystemSceneMotion.Layers()
+    private val fullAodOut = FloatArray(2)
 
     private val density = resources.displayMetrics.density
     private val scaled = resources.displayMetrics.scaledDensity
@@ -254,6 +502,7 @@ class AodPreviewView @JvmOverloads constructor(
     private val dst = RectF()
     private val src = Rect()
     private var wallpaper: Bitmap? = null
+    private var homeWallpaper: Bitmap? = null
     private var sceneSky: Bitmap? = null
     private var sceneSkyLoading = false
     private var uiScale = 1f
@@ -263,6 +512,7 @@ class AodPreviewView @JvmOverloads constructor(
     private val lensPose = SailLensMotion.Pose()
     private val sailFade = SailLensMotion.Fade()
     private var lensAngleDeg = 0f
+    private var lensTransitionAngle = 0f
     private var lensLastNanos = 0L
     private var lensScheduled = false
     private var lensSpinning = false
@@ -270,6 +520,13 @@ class AodPreviewView @JvmOverloads constructor(
     private var contentGate = 1f
     private val photoRenderer = PhotoSceneRenderer(context)
     private val photoMotion = PhotoStyleMotion.Values()
+    private val moonRenderer by lazy { AodMoonRenderer(context) }
+    private val moonRot = FloatArray(9)
+    private val moonLight = FloatArray(3)
+    private val moonCenter = FloatArray(3)
+    private var moonLightDay: LocalDate? = null
+    private var moonLogKey: String? = null
+    private var moonLogAt = 0L
     private var photoStyle: PhotoStyle? = null
     private var photoSequence: PhotoFrameSequence? = null
     private var handPaintRenderer: HandPaintRenderer? = null
@@ -278,6 +535,8 @@ class AodPreviewView @JvmOverloads constructor(
     private var handPaintRequested = -1
     private var handPaintLoading = false
     private val handPaintPlay = com.coloros16.liquidglass.engine.HandPaintTimeline.Play()
+    private var handPaintDoneStyle = -1
+    private var handPaintDoneOrigin = Long.MIN_VALUE
     private var lastHandPaintLogAt = 0L
     private var handPaintLayerLogAt = 0L
     private var handPaintLayerLogKey = ""
@@ -304,7 +563,8 @@ class AodPreviewView @JvmOverloads constructor(
             lensLastNanos = frameTimeNanos
             if (last != 0L) {
                 val speed = if (lensSpinActive()) {
-                    (aodRotateSpeed / SailLensMotion.SPIN_DEG_PER_SEC).coerceIn(0f, 2f)
+                    (aodRotateSpeed / SailLensMotion.SPIN_DEG_PER_SEC).coerceIn(0f, 2f) *
+                        spinWindowSpeed(SystemClock.uptimeMillis())
                 } else {
                     0f
                 }
@@ -322,15 +582,18 @@ class AodPreviewView @JvmOverloads constructor(
     }
 
     /**
-     * 镜片壁纸是否该自转：息屏静止态，以及从息屏出发的展开边全程。
+     * 镜片壁纸自转帧泵是否推进：只在息屏静止态。
      *
-     * 展开期继续自转才看得到「边转边放大归位」；进息屏的收缩边保持冻结。
+     * 边内角度由 lensTransitionAngle 快照乘 alignment 驱动（展开归位、进息屏回到当前相位），
+     * 帧泵若在边内推进，边末静止态首帧会跳相位。
      */
     private fun lensSpinActive(): Boolean {
-        val activeEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
-        return AodSpinGate.active(
-            allowAodDynamic, style.id == AodStyleCatalog.ID_SAIL, scene, activeEdge,
-        )
+        val activeEdge = if (scrubP >= 0f) scrubEdge else edge
+        if (activeEdge != null) return false
+        if (!AodSpinGate.active(allowAodDynamic, style.id == AodStyleCatalog.ID_SAIL, scene, activeEdge)) {
+            return false
+        }
+        return spinWindowSpeed(SystemClock.uptimeMillis()) > 0f
     }
 
     /** 息屏动态帧泵按需武装：总闸开且（启航转/混色或照片摆）才逐帧，静止零回调。 */
@@ -338,10 +601,33 @@ class AodPreviewView @JvmOverloads constructor(
         if (motionAnimating() || lensSpinActive()) scheduleLensTick() else if (!lensSpinning) stopLensTick()
     }
 
-    private val clockThin = Typeface.create("sans-serif-thin", Typeface.NORMAL)
-    private val vendorClock: Typeface? by lazy {
-        runCatching { Typeface.createFromAsset(context.assets, "aod/clock_thin.ttf") }.getOrNull()
+    private var aodEnterAtMs = 0L
+
+    /** 记录进入息屏的时刻：入场边起算，离场边清零，静止息屏补记。 */
+    private fun noteAodWindow(state: SceneState, edge: TransitionEdge?) {
+        val now = SystemClock.uptimeMillis()
+        if (edge != null) {
+            when {
+                edge.to == SceneState.AOD ->
+                    if (aodEnterAtMs == 0L || !AodMotionWindow.running(now - aodEnterAtMs)) {
+                        aodEnterAtMs = now
+                    }
+                edge.from == SceneState.AOD -> aodEnterAtMs = 0L
+            }
+            return
+        }
+        if (state == SceneState.AOD && aodEnterAtMs == 0L) aodEnterAtMs = now
     }
+
+    /** 旋转窗口速度倍率：一直播放恒满速，其余按进入息屏后的时间线性递减。 */
+    private fun spinWindowSpeed(nowMs: Long): Float {
+        if (aodAlwaysPlay) return 1f
+        if (aodEnterAtMs == 0L) return 1f
+        return AodMotionWindow.speed(nowMs - aodEnterAtMs)
+    }
+
+    private val clockThin = Typeface.create("sans-serif-thin", Typeface.NORMAL)
+    private val deviceClock: Typeface by lazy { ClockTypefaces.deviceThin(context) }
     private val clockLight = Typeface.create("sans-serif-light", Typeface.NORMAL)
     private val sans = Typeface.create("sans-serif", Typeface.NORMAL)
     private val sansMedium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -367,7 +653,7 @@ class AodPreviewView @JvmOverloads constructor(
         mask = MaskLayerConfig(enabled = false, easing = Easing.STANDARD),
         content = ContentLayerConfig(enabled = true, easing = Easing.STANDARD),
     )
-    /** 非 SCENE 样式的接缝配方：揭开两条边圆外不淡出，其余四条边整屏纵向推移。 */
+    /** 非 SCENE 样式的接缝配方：揭开两条边圆外不淡出（全景回息屏整屏直淡），其余四条边整屏纵向推移。 */
     private val seamProfiles: Map<TransitionEdge, TransitionProfile> = SEAM_EDGES.associateWith { e ->
         TransitionProfile(
             scene = SceneLayerConfig(enabled = false),
@@ -565,25 +851,50 @@ class AodPreviewView @JvmOverloads constructor(
         Lg.i(TAG, "seam style=$styleId mode=${if (scene) "scene-crossfade" else "reveal(noOuterFade)+slide(0.22)"}")
     }
 
-    /** 设置系统壁纸底图（接管壁纸时的背景）。 */
-    fun setWallpaper(bitmap: Bitmap?) {
-        wallpaper = bitmap
+    /** 设置系统壁纸底图（接管壁纸时的背景）；单张入口按两侧同一张处理。 */
+    fun setWallpaper(bitmap: Bitmap?) = setWallpapers(bitmap, bitmap)
+
+    /** 锁屏侧与桌面侧各一张系统壁纸：息屏/锁屏用锁屏壁纸，桌面用桌面壁纸。 */
+    fun setWallpapers(lock: Bitmap?, home: Bitmap?) {
+        wallpaper = lock ?: home
+        homeWallpaper = home ?: lock
         effectLayerKey = ""
+        subjectLayerKey = ""
         syncLensSource()
         warmEffectLayer()
         invalidate()
     }
 
+    /** 该态的底图：桌面取桌面壁纸，息屏/锁屏取锁屏壁纸，缺一侧回退另一侧。 */
+    private fun wallpaperOf(state: SceneState): Bitmap? = when (state) {
+        SceneState.HOME -> homeWallpaper ?: wallpaper
+        else -> wallpaper ?: homeWallpaper
+    }
+
+    private fun effEdgeNow(): TransitionEdge? = if (scrubP >= 0f) scrubEdge else edge
+
+    /** 世界层/效果层/亮度信号取哪张：桌面静止取桌面壁纸，边内取起点态壁纸。 */
+    private fun backdropWallpaper(): Bitmap? {
+        val e = effEdgeNow()
+        return if (e == null && scene == SceneState.HOME) {
+            wallpaperOf(SceneState.HOME)
+        } else if (e != null) {
+            wallpaperOf(e.from)
+        } else {
+            wallpaperOf(SceneState.LOCK)
+        }
+    }
+
     /** 底图优先级走共用策略件，与 hook 侧同口径；三者皆无时兜底用原壁纸。 */
     private fun backdropSource(hasSceneSky: Boolean = true): Bitmap? {
-        val real = if (useSystemWallpaper) wallpaper else null
+        val wallpaperHere = if (useSystemWallpaper) backdropWallpaper() else null
         return when (
             com.coloros16.liquidglass.engine.BackdropSourcePolicy.backdropKind(
-                stylePhoto != null, useSystemWallpaper, wallpaper != null, hasSceneSky && sceneSky != null,
+                stylePhoto != null, useSystemWallpaper, wallpaperHere != null, hasSceneSky && sceneSky != null,
             )
         ) {
             com.coloros16.liquidglass.engine.BackdropSourcePolicy.Kind.STYLE_PHOTO -> stylePhoto
-            com.coloros16.liquidglass.engine.BackdropSourcePolicy.Kind.SYSTEM_WALLPAPER -> real
+            com.coloros16.liquidglass.engine.BackdropSourcePolicy.Kind.SYSTEM_WALLPAPER -> wallpaperHere
             com.coloros16.liquidglass.engine.BackdropSourcePolicy.Kind.SCENE_SKY -> sceneSky
             com.coloros16.liquidglass.engine.BackdropSourcePolicy.Kind.NONE -> null
         }
@@ -594,18 +905,84 @@ class AodPreviewView @JvmOverloads constructor(
         bmp == null -> "none"
         bmp === stylePhoto -> "photo"
         bmp === sceneSky -> "sky"
-        bmp === wallpaper -> "wall"
+        bmp === wallpaper || bmp === homeWallpaper -> "wall"
         else -> "other"
     }
 
+    /**
+     * 边内底图换源：源态壁纸已铺好，目标态壁纸按目标层的可见度叠上去。
+     *
+     * 只处理系统壁纸这一路；照片/场景天空底图不由系统壁纸接管，保持原样。
+     */
+    private fun drawTargetWallpaper(canvas: Canvas, w: Float, h: Float, zoom: Float, dx: Float, dy: Float, base: Bitmap?) {
+        if (base !== wallpaper && base !== homeWallpaper) return
+        val e = effEdgeNow() ?: return
+        val target = wallpaperOf(e.to) ?: return
+        if (target === base) return
+        val a = destinationAlpha(e)
+        if (a <= 0.002f) return
+        drawBitmapCover(canvas, target, w, h, zoom, dx, dy, a)
+    }
+
+    /** 目标态内容层的可见度：底图交叉淡出跟同一层走，避免落位时底图跳一下。 */
+    private fun destinationAlpha(e: TransitionEdge): Float = when (e.to) {
+        SceneState.AOD -> layers.aodAlpha
+        SceneState.LOCK -> layers.lockAlpha
+        SceneState.HOME -> layers.homeAlpha
+    }
+
     private var backdropLogKey: String? = null
+
+    private var brightBackdropKey = 0
+    private var brightBackdropValue = false
+    private var brightLogKey = ""
+
+    /** 底图平均亮度决定标签与 Dock 的明暗配色；取不到像素时保持暗壁纸配色。 */
+    private fun isBrightBackdrop(): Boolean {
+        val bmp = backdropSource() ?: return false
+        val key = System.identityHashCode(bmp) * 31 + backdropTag(bmp).hashCode()
+        if (key == brightBackdropKey) return brightBackdropValue
+        val avg = averageLuminance(bmp) ?: return false
+        brightBackdropKey = key
+        brightBackdropValue = HomeLayout.isBrightWallpaper(avg)
+        val logKey = "${backdropTag(bmp)}|$avg|$brightBackdropValue"
+        if (logKey != brightLogKey) {
+            brightLogKey = logKey
+            Lg.i(TAG, "home-bright tag=${backdropTag(bmp)} avg=$avg bright=$brightBackdropValue")
+        }
+        return brightBackdropValue
+    }
+
+    /** 隔点采样求整图平均亮度；硬件位图无法逐像素读取时返回 null。 */
+    private fun averageLuminance(bmp: Bitmap): Int? {
+        if (bmp.isRecycled || bmp.config == Bitmap.Config.HARDWARE) return null
+        var sum = 0L
+        var n = 0
+        var y = 0
+        while (y < bmp.height) {
+            var x = 0
+            while (x < bmp.width) {
+                sum += BrightnessGrid.luminance(bmp.getPixel(x, y))
+                n++
+                x += BRIGHT_SAMPLE_STEP
+            }
+            y += BRIGHT_SAMPLE_STEP
+        }
+        return if (n == 0) null else (sum / n).toInt()
+    }
     private var backdropLogAt = 0L
 
     /** 底图裁决诊断：按结论判重，换款/换态/换底图各打一条。 */
     private fun logBackdrop(where: String, bmp: Bitmap?) {
         val tag = backdropTag(bmp)
+        val side = when {
+            bmp == null || tag != "wall" -> "-"
+            bmp === wallpaper && bmp === homeWallpaper -> "both"
+            bmp === wallpaper -> "lock"
+            else -> "home"
+        }
         val size = if (bmp == null) "-" else "${bmp.width}x${bmp.height}"
-        val key = "$where|$styleId|$scene|$tag|$size|$useSystemWallpaper"
+        val key = "$where|$styleId|$scene|$tag|$size|$useSystemWallpaper|$side"
         val now = SystemClock.uptimeMillis()
         if (key == backdropLogKey && now - backdropLogAt < 800L) return
         backdropLogKey = key
@@ -613,7 +990,7 @@ class AodPreviewView @JvmOverloads constructor(
         Lg.i(
             TAG,
             "preview-backdrop at=$where style=$styleId state=$scene from=$tag " +
-                "src=$size sys=$useSystemWallpaper",
+                "src=$size sys=$useSystemWallpaper side=$side",
         )
     }
 
@@ -630,24 +1007,85 @@ class AodPreviewView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (editDelegate.onTouchEvent(event)) return true
+        if (handleSpringTouch(event)) return true
+        if (handleDepthTouch(event)) return true
         return super.onTouchEvent(event)
     }
+
+    /** 景深预览：单指拖动直接推视差，抬手回中；边内与其它场景不接管。 */
+    private fun handleDepthTouch(event: MotionEvent): Boolean {
+        if (lockSpecialEffect != EffectCatalog.LOCK_SP_DEPTH_3D) return false
+        if (scene != SceneState.LOCK || edge != null) return false
+        val pw = phoneRect.width()
+        val ph = phoneRect.height()
+        if (pw < 4f || ph < 4f) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                depthDragging = true
+                depthLastX = event.x
+                depthLastY = event.y
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!depthDragging) return false
+                val dx = (event.x - depthLastX) / (pw * 0.35f)
+                val dy = (event.y - depthLastY) / (ph * 0.35f)
+                depthLastX = event.x
+                depthLastY = event.y
+                depthParallax.dragBy(dx, dy)
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!depthDragging) return false
+                depthDragging = false
+                depthParallax.endDrag()
+                scheduleDepthTick()
+                invalidate()
+                return true
+            }
+        }
+        return false
+    }
+
+    /** 息屏玻璃开关：与 hook 同读一个键，预览侧按 500ms 惰性复查。 */
+    private fun aodGlassOn(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (glassPrefAt != 0L && now - glassPrefAt < 500L) return glassPrefOn
+        glassPrefAt = now
+        glassPrefOn = runCatching {
+            Prefs.read(context).getBoolean(Prefs.KEY_ALIVE_AOD_GLASS, Prefs.DEFAULT_ALIVE_AOD_GLASS)
+        }.getOrDefault(glassPrefOn)
+        return glassPrefOn
+    }
+
+    private var glassPrefAt = 0L
+    private var glassPrefOn = false
 
     /** 刷新当前态 / 边 + 进度。 */
     fun render(scene: SceneState, edge: TransitionEdge?, t: Float) {
         // 拖动期 this.edge 恒 null，落位取边要认拖动走过的那一段
+        val fromScrub = this.edge == null && scrubEdge != null
         val prevEdge = this.edge ?: scrubEdge
+        val prevT = if (fromScrub) scrubT else this.t
         this.scene = scene
         this.edge = edge
         this.t = t.coerceIn(0f, 1f)
+        noteAodWindow(scene, edge)
         this.scrubP = -1f
         scrubEdge = null
         editDelegate.state = scene
+        // 三态预览的自绘钟都取同一份玻璃底图，与真机 hook 口径一致
+        editDelegate.glassBackdrop =
+            if (aodGlassOn()) backdropSource() else null
         if (edge != null && edge != prevEdge) {
+            lensTransitionAngle = lensAngleDeg
             lensAngleDeg = when (edge) {
                 TransitionEdge.LOCK_TO_HOME, TransitionEdge.HOME_TO_LOCK -> lensPose.angleDeg
                 else -> lensAngleDeg
             }
+        } else if (edge == null && scene != SceneState.AOD) {
+            lensAngleDeg = 0f
         }
         if (edge != null) {
             editDelegate.cancelTouch()
@@ -658,9 +1096,9 @@ class AodPreviewView @JvmOverloads constructor(
                 startEnterZoom(edge)
             }
         } else if (prevEdge != null) {
-            startZoomSettle(prevEdge, scene)
+            startZoomSettle(prevEdge, prevT, scene)
         }
-        if (edge == null && prevEdge != null &&
+        if (edge == null && prevEdge != null && !fromScrub &&
             AodClockEntry.entering(prevEdge) && scene == SceneState.AOD
         ) {
             val edgeMs = edgeMsFor(prevEdge)
@@ -681,10 +1119,31 @@ class AodPreviewView @JvmOverloads constructor(
         invalidate()
     }
 
+    /** 拖动起始：先把起点记下，后续按手指移动方向选有向边。 */
+    fun beginScrub(p: Float) {
+        lensTransitionAngle = lensAngleDeg
+        scrubP = p.coerceIn(0f, 1f)
+        scrubT = SceneTimeline.localT(scrubP)
+        scrubEdge = null
+    }
+
     /** 整轨拖动：p=0 息屏 / 0.5 锁屏 / 1 桌面，画面与手指 1:1，不走缓动。 */
     fun renderScrub(p: Float) {
-        scrubP = p.coerceIn(0f, 1f)
-        scrubEdge = SceneTimeline.edgeAt(scrubP)
+        val q = p.coerceIn(0f, 1f)
+        val prev = scrubP
+        val retained = scrubEdge?.takeIf { edge ->
+            val from = SceneTimeline.anchor(edge.from)
+            val to = SceneTimeline.anchor(edge.to)
+            val low = minOf(from, to)
+            val high = maxOf(from, to)
+            prev > low && prev < high && q in low..high
+        }
+        val nextEdge = retained ?: SceneTimeline.scrubEdgeAt(q, prev >= 0f && q < prev)
+        val from = SceneTimeline.anchor(nextEdge.from)
+        val to = SceneTimeline.anchor(nextEdge.to)
+        scrubP = q
+        scrubT = ((q - from) / (to - from)).coerceIn(0f, 1f)
+        scrubEdge = nextEdge
         clockTailEdge = null
         zoomSettleFrom = 0f
         if (sceneSpec != null) clockMachine.onTimeline(scrubP)
@@ -738,9 +1197,19 @@ class AodPreviewView @JvmOverloads constructor(
         val spec = sceneSpec
         if (spec != null) {
             drawSceneWorld(canvas, pw, ph, spec)
+            val aodContent = layers.aodAlpha * if (spec.lens) {
+                SailLensMotion.aodWidgetVisibility(effEdgeNow(), if (scrubP >= 0f) scrubT else t, 1f)
+            } else {
+                1f
+            }
+            if (aodContent > 0.002f) {
+                val aodLayer = canvas.saveLayerAlpha(0f, 0f, pw, ph, (aodContent * 255f).toInt())
+                editDelegate.drawContent(canvas, pw, ph, SceneState.AOD)
+                canvas.restoreToCount(aodLayer)
+            }
         } else {
-            val rawEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
-            val rawT = if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t
+            val rawEdge = if (scrubP >= 0f) scrubEdge else edge
+            val rawT = if (scrubP >= 0f) scrubT else t
             val e = rawEdge
             if (e == null) {
                 drawWallpaperOnce(canvas, pw, ph, sceneDim(scene))
@@ -749,23 +1218,43 @@ class AodPreviewView @JvmOverloads constructor(
             } else {
                 evaluator.evaluate(e, rawT, screen, capabilities, capabilities, params, null, scrubP >= 0f)
                 SeamProfilePolicy.opaqueSlide(evaluator.profileOf(e).content, params)
+                if (SeamProfilePolicy.fullFadeEdge(style.form == AodForm.FULL, e)) {
+                    params.maskEnabled = false
+                    params.srcAlpha = 1f
+                    params.dstAlpha = 1f
+                }
                 SystemSceneMotion.sample(
                     e, rawT, layers, direct = scrubP >= 0f,
                     edgeMs = edgeMsFor(e),
                 )
+                applyFullAodAlpha()
+                logPreviewFrame(params.maskEnabled)
                 val veilOwnsDim = WorldMaskPolicy.veilDrawable(
                     worldDrawn = false,
                     maskEnabled = params.maskEnabled,
                     radiusDrawable = MaskGeometry.drawable(params.maskRadius),
                     maskByFrame = params.maskByFrame,
                 )
-                drawWallpaperOnce(canvas, pw, ph, if (veilOwnsDim) 0f else layers.dim)
+                val revealSplit = veilOwnsDim && RevealDimPolicy.applies(e)
+                val srcDim = SystemSceneMotion.dimOf(e.from)
+                val dstDim = SystemSceneMotion.dimOf(e.to)
+                val baseDim = if (revealSplit) RevealDimPolicy.base(srcDim, dstDim) else 0f
+                drawWallpaperOnce(
+                    canvas, pw, ph,
+                    when {
+                        revealSplit -> baseDim
+                        veilOwnsDim -> 0f
+                        else -> layers.dim
+                    },
+                )
+                val aodBaseOnScreen = SeamProfilePolicy.baseHandoverEdge(e)
 
                 if (params.srcAlpha > 0.002f) {
                     val layer = canvas.saveLayerAlpha(0f, 0f, pw, ph, (params.srcAlpha * 255f).toInt())
-                    canvas.translate(params.srcDx, params.srcDy)
-                    canvas.scale(params.srcScale, params.srcScale, pw / 2f, ph / 2f)
-                    drawState(canvas, e.from, pw, ph, 1f)
+                    drawStateTransformed(
+                        canvas, e.from, pw, ph, stateAlpha(e.from, e, true),
+                        params.srcDx, params.srcDy, params.srcScale, aodBaseOnScreen,
+                    )
                     canvas.restoreToCount(layer)
                 }
 
@@ -787,25 +1276,53 @@ class AodPreviewView @JvmOverloads constructor(
                     }
                     val target = canvas.save()
                     canvas.clipPath(circle)
-                    canvas.translate(params.dstDx, params.dstDy)
-                    canvas.scale(params.dstScale, params.dstScale, pw / 2f, ph / 2f)
-                    drawState(canvas, e.to, pw, ph, 1f)
+                    drawStateTransformed(
+                        canvas, e.to, pw, ph, stateAlpha(e.to, e, false),
+                        params.dstDx, params.dstDy, params.dstScale, aodBaseOnScreen,
+                    )
                     canvas.restoreToCount(target)
-                    drawMaskFeather(canvas, pw, ph, params)
+                    drawMaskFeather(
+                        canvas, pw, ph, params,
+                        alpha = if (revealSplit) RevealDimPolicy.extra(srcDim, dstDim) else layers.dim,
+                        inside = revealSplit && RevealDimPolicy.extraInside(srcDim, dstDim),
+                        base = if (revealSplit) baseDim else layers.dim,
+                    )
                 } else if (rawT >= 0.9999f) {
-                    drawState(canvas, e.to, pw, ph, 1f)
+                    drawStateTransformed(
+                        canvas, e.to, pw, ph, stateAlpha(e.to, e, false),
+                        0f, 0f, 1f, aodBaseOnScreen,
+                    )
                 } else if (params.dstAlpha > 0.002f) {
                     val layer = canvas.saveLayerAlpha(0f, 0f, pw, ph, (params.dstAlpha * 255f).toInt())
-                    canvas.translate(params.dstDx, params.dstDy)
-                    canvas.scale(params.dstScale, params.dstScale, pw / 2f, ph / 2f)
-                    drawState(canvas, e.to, pw, ph, 1f)
+                    drawStateTransformed(
+                        canvas, e.to, pw, ph, stateAlpha(e.to, e, false),
+                        params.dstDx, params.dstDy, params.dstScale, aodBaseOnScreen,
+                    )
                     canvas.restoreToCount(layer)
                 }
                 if (sceneSpec != null) drawSceneClock(canvas, pw, ph)
             }
         }
+        if (sceneSpec == null && edge == null && scrubP < 0f && scene == SceneState.LOCK) {
+            val special = lockSpecialEffect
+            val depth = special == EffectCatalog.LOCK_SP_DEPTH_3D
+            if (special == EffectCatalog.LOCK_SP_BOKEH || depth) {
+                requestSubjectLayer(pw, ph)?.let { layer ->
+                    if (depth) {
+                        BackdropFit.coverRect(pw, ph, layer.width, layer.height, wallpaperZoom())?.let { box ->
+                            iconPaint.alpha = 255
+                            DepthParallaxRenderer.draw(
+                                canvas, layer, box, depthParallax.pose(), pw, ph, iconPaint,
+                            )
+                        }
+                    } else {
+                        drawBitmapCover(canvas, layer, pw, ph, wallpaperZoom(), 0f, 0f)
+                    }
+                }
+            }
+        }
         editDelegate.phoneRect.set(phoneRect)
-        editDelegate.draw(canvas, pw, ph)
+        editDelegate.drawEditing(canvas, pw, ph)
         canvas.restoreToCount(clip)
 
         framePaint.strokeWidth = density
@@ -822,8 +1339,16 @@ class AodPreviewView @JvmOverloads constructor(
         val aodVisible = scene == SceneState.AOD ||
             (edge != null && (edge!!.from == SceneState.AOD || edge!!.to == SceneState.AOD))
         if (!aodVisible) return false
-        return (style.id == AodStyleCatalog.ID_SAIL && (aodRotateSpeed > 0f || aodColorMix > 0f)) ||
-            (sceneSpec?.photo != null && aodPhotoTilt > 0f)
+        val photo = sceneSpec?.photo
+        return AodSpinGate.stillAnimating(
+            allowAodDynamic,
+            style.id == AodStyleCatalog.ID_SAIL,
+            aodRotateSpeed,
+            aodColorMix,
+            aodPhotoTilt,
+            tiltEnabled = photo != null && PhotoStyleMotion.tiltEnabled(photo.id),
+            spinWindowRunning = spinWindowSpeed(SystemClock.uptimeMillis()) > 0f,
+        )
     }
 
     private fun scheduleLensTick() {
@@ -859,29 +1384,50 @@ class AodPreviewView @JvmOverloads constructor(
         SceneState.HOME -> SystemSceneMotion.DIM_HOME
     }
 
-    /** 遮罩边缘羽化：分派与 hook 同源，圆走径向渐变、圆角矩形走路径环带。 */
-    private fun drawMaskFeather(canvas: Canvas, w: Float, h: Float, p: TransitionParams) {
+    /**
+     * 遮罩边缘羽化：分派与 hook 同源，圆走径向渐变、圆角矩形走路径环带。
+     *
+     * [alpha] 是羽化带上的额外压暗，[inside] 决定它落在形状内还是形状外。
+     * 揭开边按策略分内外（区内取目标态、区外取源态），其余边一律落区外。
+     */
+    private fun drawMaskFeather(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        p: TransitionParams,
+        alpha: Float,
+        inside: Boolean,
+        base: Float,
+    ) {
         val outer = MaskGeometry.featherOuterPx(p.maskRadius, p.maskFeather)
         if (outer <= 0f) return
-        val veil = Color.argb((layers.dim.coerceIn(0f, 1f) * 255f).toInt(), 0, 0, 0)
+        val veil = Color.argb((alpha.coerceIn(0f, 1f) * 255f).toInt(), 0, 0, 0)
         fill.style = Paint.Style.FILL
         when (FeatherPainter.mode(p.maskShape, p.maskRadius, p.maskFeather)) {
             FeatherPainter.Mode.RADIAL -> {
                 val stop = FeatherPainter.radialStop(p.maskRadius, p.maskFeather)
                 fill.shader = RadialGradient(
                     p.maskCenterX, p.maskCenterY, outer,
-                    intArrayOf(0x00000000, 0x00000000, veil),
+                    if (inside) {
+                        intArrayOf(veil, veil, 0x00000000)
+                    } else {
+                        intArrayOf(0x00000000, 0x00000000, veil)
+                    },
                     floatArrayOf(0f, stop, 1f), Shader.TileMode.CLAMP,
                 )
                 canvas.drawRect(0f, 0f, w, h, fill)
                 fill.shader = null
-                logFeather("radial", p, outer, veil)
+                logFeather(if (inside) "radial-in" else "radial", p, outer, veil, base, alpha)
                 return
             }
 
             FeatherPainter.Mode.PATH_RING -> {
-                drawFeatherRing(canvas, w, h, p, veil)
-                logFeather("ring", p, outer, veil)
+                if (inside) {
+                    drawFeatherRingInside(canvas, w, h, p, veil)
+                } else {
+                    drawFeatherRing(canvas, w, h, p, veil)
+                }
+                logFeather(if (inside) "ring-in" else "ring", p, outer, veil, base, alpha)
                 return
             }
 
@@ -890,9 +1436,9 @@ class AodPreviewView @JvmOverloads constructor(
         addMaskShape(maskVeilPath, p.maskShape, p.maskCenterX, p.maskCenterY, outer, w, h)
         fill.shader = null
         fill.color = veil
-        maskVeilPath.op(fullRectPath(w, h), maskVeilPath, Path.Op.DIFFERENCE)
+        if (!inside) maskVeilPath.op(fullRectPath(w, h), maskVeilPath, Path.Op.DIFFERENCE)
         canvas.drawPath(maskVeilPath, fill)
-        logFeather("hard", p, outer, veil)
+        logFeather(if (inside) "hard-in" else "hard", p, outer, veil, base, alpha)
     }
 
     /** 非圆形羽化：由外向内逐层画轮廓差集，每层不透明度按 src-over 反解值。 */
@@ -909,6 +1455,24 @@ class AodPreviewView @JvmOverloads constructor(
             if (a <= 0) continue
             addMaskShape(maskVeilPath, p.maskShape, p.maskCenterX, p.maskCenterY, r, w, h)
             maskVeilPath.op(fullRectPath(w, h), maskVeilPath, Path.Op.DIFFERENCE)
+            fill.color = Color.argb(a, 0, 0, 0)
+            canvas.drawPath(maskVeilPath, fill)
+        }
+    }
+
+    /** 非圆形内侧羽化：由外向内逐层画整块轮廓，中心满值、外沿归零。 */
+    private fun drawFeatherRingInside(canvas: Canvas, w: Float, h: Float, p: TransitionParams, veil: Int) {
+        val inner = MaskGeometry.featherInnerPx(p.maskRadius, p.maskFeather)
+        val outer = MaskGeometry.featherOuterPx(p.maskRadius, p.maskFeather)
+        val steps = FeatherPainter.RING_STEPS
+        val baseAlpha = Color.alpha(veil)
+        fill.shader = null
+        for (i in steps - 1 downTo 0) {
+            val step = FeatherPainter.ringStepInside(i, steps)
+            val r = inner + (outer - inner) * step[0]
+            val a = (baseAlpha * step[1]).toInt().coerceIn(0, 255)
+            if (a <= 0) continue
+            addMaskShape(maskVeilPath, p.maskShape, p.maskCenterX, p.maskCenterY, r, w, h)
             fill.color = Color.argb(a, 0, 0, 0)
             canvas.drawPath(maskVeilPath, fill)
         }
@@ -946,8 +1510,15 @@ class AodPreviewView @JvmOverloads constructor(
     private var featherLogKey: String? = null
     private var featherLogAt = 0L
 
-    /** 羽化诊断：画法/形状/外径/压暗值同条，能核对两侧是否同口径。 */
-    private fun logFeather(mode: String, p: TransitionParams, outer: Float, veil: Int) {
+    /** 羽化诊断：画法/形状/外径/基线与额外压暗同条，能核对两侧是否同口径。 */
+    private fun logFeather(
+        mode: String,
+        p: TransitionParams,
+        outer: Float,
+        veil: Int,
+        base: Float,
+        extra: Float,
+    ) {
         val now = SystemClock.uptimeMillis()
         val key = "$mode|${p.maskShape}|${(outer / 20f).toInt()}|${Color.alpha(veil)}"
         if (key == featherLogKey && now - featherLogAt < 800L) return
@@ -957,48 +1528,102 @@ class AodPreviewView @JvmOverloads constructor(
             TAG,
             "mask-feather mode=$mode shape=${p.maskShape} r=${"%.1f".format(p.maskRadius)} " +
                 "f=${"%.1f".format(p.maskFeather)} outer=${"%.1f".format(outer)} " +
-                "dim=${"%.3f".format(layers.dim)} a=${Color.alpha(veil)}",
+                "dim=${"%.3f".format(base)} extra=${"%.3f".format(extra)} a=${Color.alpha(veil)}",
         )
     }
 
-    private fun drawState(canvas: Canvas, state: SceneState, w: Float, h: Float, alpha: Float) {
+    private fun drawState(
+        canvas: Canvas,
+        state: SceneState,
+        w: Float,
+        h: Float,
+        alpha: Float,
+        aodBaseOnScreen: Boolean = false,
+    ) {
         when (state) {
-            SceneState.AOD -> drawAod(canvas, w, h, alpha)
+            SceneState.AOD -> drawAod(canvas, w, h, alpha, aodBaseOnScreen)
             SceneState.LOCK -> drawLock(canvas, w, h, alpha)
             SceneState.HOME -> drawHome(canvas, w, h, alpha)
         }
     }
 
+    /**
+     * 画一层转场状态：底色交接边把息屏底色留在屏幕坐标，前景内容照常位移缩放。
+     *
+     * 底色是整屏背景，跟着内容一起移出屏的话要等整层撤掉才消失，
+     * 壁纸在落位前只能露出一条边。
+     */
+    private fun drawStateTransformed(
+        canvas: Canvas,
+        state: SceneState,
+        w: Float,
+        h: Float,
+        alpha: Float,
+        dx: Float,
+        dy: Float,
+        scale: Float,
+        aodBaseOnScreen: Boolean,
+    ) {
+        val baseOnScreen = aodBaseOnScreen && state == SceneState.AOD && style.paintsOpaqueBase
+        if (baseOnScreen) drawAodBase(canvas, w, h, alpha)
+        if (state != SceneState.HOME) {
+            canvas.translate(dx, dy)
+            canvas.scale(scale, scale, w / 2f, h / 2f)
+        }
+        drawState(canvas, state, w, h, alpha, baseOnScreen)
+    }
+
+    /** 息屏整屏底色：不跟前景位移，按传入可见度淡入淡出。 */
+    private fun drawAodBase(canvas: Canvas, w: Float, h: Float, alpha: Float) {
+        val a = (alpha.coerceIn(0f, 1f) * 255f).toInt()
+        if (a <= 0) return
+        fill.style = Paint.Style.FILL
+        fill.shader = null
+        fill.color = Color.argb(a, 0, 0, 0)
+        canvas.drawRect(0f, 0f, w, h, fill)
+    }
+
+    /**
+     * 转场中某态的自身可见度。
+     *
+     * 息屏层只在「全景形态」或「揭开边离场」时淡出；全景回息屏时锁屏层同步反向淡出，
+     * 其余一律不透明（规则在引擎件里）。
+     */
+    private fun stateAlpha(state: SceneState, edge: TransitionEdge, leaving: Boolean): Float {
+        val full = style.form == AodForm.FULL
+        if (state == SceneState.LOCK) {
+            if (edge.from == SceneState.HOME || edge.to == SceneState.HOME) return 1f - layers.homeAlpha
+            return SeamProfilePolicy.lockSelfAlpha(full, edge, leaving, layers.aodAlpha)
+        }
+        if (state == SceneState.HOME) {
+            return 1f
+        }
+        if (state != SceneState.AOD) return 1f
+        return SeamProfilePolicy.aodSelfAlpha(full, edge, leaving, layers.aodAlpha)
+    }
+
     // ---------------------------------------------------------------- 息屏态
 
-    private fun drawAod(canvas: Canvas, w: Float, h: Float, alpha: Float) {
+    private fun drawAod(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        alpha: Float,
+        aodBaseOnScreen: Boolean = false,
+    ) {
         val layer = if (alpha < 0.999f) {
             canvas.saveLayerAlpha(0f, 0f, w, h, (alpha * 255f).toInt())
         } else {
             -1
         }
         val full = style.form == AodForm.FULL
-        fill.style = Paint.Style.FILL
-        fill.shader = if (full) {
-            LinearGradient(
-                0f, 0f, w * 0.4f, h,
-                intArrayOf(0xFF0C1018.toInt(), 0xFF050709.toInt(), 0xFF000000.toInt()),
-                floatArrayOf(0f, 0.62f, 1f), Shader.TileMode.CLAMP,
-            )
-        } else {
-            null
-        }
-        fill.color = Color.BLACK
-        canvas.drawRect(0f, 0f, w, h, fill)
-        fill.shader = null
-
-        if (full) {
-            radial(canvas, w * 0.78f, h * 0.20f, w * 0.85f, alphaColor(style.accent, 0.10f), 0x00000000)
-            radial(canvas, w * 0.20f, h * 0.88f, w * 0.95f, alphaColor(style.accent, 0.06f), 0x00000000)
-            drawBokeh(canvas, w, h, 0.55f)
-        }
-
-        if (!full) {
+        if (style.paintsOpaqueBase) {
+            if (!aodBaseOnScreen) {
+                fill.style = Paint.Style.FILL
+                fill.shader = null
+                fill.color = Color.BLACK
+                canvas.drawRect(0f, 0f, w, h, fill)
+            }
             drawAodFrame(canvas, w, h)
         }
 
@@ -1023,9 +1648,16 @@ class AodPreviewView @JvmOverloads constructor(
             AodStyleCatalog.ID_PORTRAIT -> 0xFFD8CCEA.toInt()
             else -> if (full) 0xFFD3DCE8.toInt() else 0xFFB7BDC4.toInt()
         }
-        if (!editDelegate.drawClockOverride(canvas, w, h, timeText, dateText)) {
+        val factor = aodClockFactor(1f)
+        if (factor > 0.002f &&
+            !editDelegate.drawClockOverride(
+                canvas, w, h, timeText, dateText, surfaceState = SceneState.AOD,
+                infoBatteryPercent = batteryPercent(), infoBatteryEnabled = aodInfoBattery,
+            )
+        ) {
             drawClockBlock(canvas, w / 2f, centerY, base, timeColor, 0.58f)
         }
+        editDelegate.drawContent(canvas, w, h, SceneState.AOD)
 
         if (layer >= 0) canvas.restoreToCount(layer)
     }
@@ -1063,7 +1695,7 @@ class AodPreviewView @JvmOverloads constructor(
             -1
         }
 
-        if (!editDelegate.drawClockOverride(canvas, w, h, timeText, dateText)) {
+        if (!editDelegate.drawClockOverride(canvas, w, h, timeText, dateText, surfaceState = SceneState.LOCK)) {
             drawClockBlock(canvas, w / 2f, h * 0.205f, h * 0.152f, 0xFFF3F6F9.toInt(), 0.66f)
         }
         drawLockOverlay(canvas, w, h, 1f)
@@ -1080,12 +1712,15 @@ class AodPreviewView @JvmOverloads constructor(
             -1
         }
 
-        drawHomeWeather(canvas, w, h)
-
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        val chromeAlpha = if (effEdge == null) 1f else layers.homeAlpha
         val geo = homeGeometry(w, h)
-        drawAppGrid(canvas, geo, -1L)
+        val chrome = canvas.saveLayerAlpha(0f, 0f, w, h, (chromeAlpha * 255).toInt())
+        drawHomeWeather(canvas, w, h)
         drawHomeDots(canvas, geo)
         drawDock(canvas, geo)
+        canvas.restoreToCount(chrome)
+        drawAppGrid(canvas, geo, iconEntranceElapsedMs())
 
         if (layer >= 0) canvas.restoreToCount(layer)
     }
@@ -1100,6 +1735,7 @@ class AodPreviewView @JvmOverloads constructor(
         }
         sampleLayers()
         logPreviewFrame()
+        logSceneWorld(spec)
         aodLayerAlpha = layers.aodAlpha
         contentGate = 1f
         windowClipped = false
@@ -1108,12 +1744,20 @@ class AodPreviewView @JvmOverloads constructor(
             drawSailScene(canvas, w, h, u, spec)
             return
         }
+        if (spec.moon) {
+            drawMoonScene(canvas, w, h)
+            return
+        }
         if (spec.photo != null) {
             drawPhotoScene(canvas, w, h, u, spec)
             return
         }
         if (spec.handPaintStyle > 0) {
             drawHandPaintScene(canvas, w, h, u, spec)
+            return
+        }
+        if (spec.portrait) {
+            drawPortraitScene(canvas, w, h)
             return
         }
         sceneSample.sample(spec.contract, u)
@@ -1129,6 +1773,7 @@ class AodPreviewView @JvmOverloads constructor(
                 (0.5f - sceneSample.cameraX) * w * 0.05f * parallax,
                 (0.5f - sceneSample.cameraY) * h * 0.03f * parallax,
             )
+            drawTargetWallpaper(canvas, w, h, wallpaperZoom(), 0f, 0f, sky)
         } else {
             drawSceneSky(canvas, w, h, u)
             drawMilkyWay(canvas, w, h)
@@ -1139,14 +1784,14 @@ class AodPreviewView @JvmOverloads constructor(
         if (sky === sceneSky) {
             val world = canvas.save()
             canvas.scale(wallpaperZoom(), wallpaperZoom(), w / 2f, h / 2f)
-            drawClouds(canvas, w, h, 0.85f, 0)
+            drawClouds(canvas, w, h, SceneSkyMath.CLOUD_BACK_LAYER_STRENGTH, 0)
             drawMountains(canvas, w, h, u)
             if (layers.aodAlpha > 0.002f) {
                 val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (layers.aodAlpha * 255f).toInt())
                 sceneSample.elements.getOrNull(0)?.let { drawSceneMoon(canvas, w, h, it) }
                 canvas.restoreToCount(layer)
             }
-            drawClouds(canvas, w, h, 0.45f, 1)
+            drawClouds(canvas, w, h, SceneSkyMath.CLOUD_FRONT_LAYER_STRENGTH, 1)
             canvas.restoreToCount(world)
         }
 
@@ -1183,10 +1828,10 @@ class AodPreviewView @JvmOverloads constructor(
      * 轨迹未就绪时画底不画花，就绪回调触发重绘。
      */
     private fun drawHandPaintScene(canvas: Canvas, w: Float, h: Float, u: Float, spec: AodSceneSpec) {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
         val backdrop = backdropSource()
         logBackdrop("handpaint", backdrop)
-        drawEffectBackdrop(canvas, w, h, backdrop, effEdge, if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t)
+        drawEffectBackdrop(canvas, w, h, backdrop, effEdge, if (scrubP >= 0f) scrubT else t)
         fill.style = Paint.Style.FILL
         fill.shader = null
         fill.color = alphaColor(0xFF02040A.toInt(), layers.dim)
@@ -1197,6 +1842,7 @@ class AodPreviewView @JvmOverloads constructor(
         val style = spec.handPaintStyle
         val silks = handPaintSilks
         val silk = silks?.firstOrNull()
+        var handPaintPending = 0
         if (silk == null) {
             logHandPaint("pending style=$style loading=$handPaintLoading")
         } else {
@@ -1215,8 +1861,23 @@ class AodPreviewView @JvmOverloads constructor(
                     1f
                 }
                 val added = r.advance(style, silk, progress)
+                handPaintPending = r.pending()
                 if (added > 0) {
-                    logHandPaint("style=$style added=$added drawn=${r.drawn()}/${silk.points.size} p=${"%.3f".format(progress)}")
+                    logHandPaint(
+                        "style=$style added=$added drawn=${r.drawn()}/${silk.points.size} " +
+                            "pend=$handPaintPending p=${"%.3f".format(progress)}",
+                    )
+                }
+                if (handPaintPending == 0 && r.drawn() >= silk.points.size &&
+                    (style != handPaintDoneStyle || handPaintPlay.originMs != handPaintDoneOrigin)
+                ) {
+                    handPaintDoneStyle = style
+                    handPaintDoneOrigin = handPaintPlay.originMs
+                    Lg.i(
+                        TAG,
+                        "handpaint done style=$style drawn=${r.drawn()}/${silk.points.size} " +
+                            "p=${"%.3f".format(progress)} playing=$playing",
+                    )
                 }
                 r.present(canvas, rect[0], rect[1], rect[2], layers.aodAlpha.coerceIn(0f, 1f))
             }
@@ -1234,7 +1895,7 @@ class AodPreviewView @JvmOverloads constructor(
         val homeAlpha = layers.homeAlpha * contentGate
         if (homeAlpha > 0.002f) {
             val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (homeAlpha * 255f).toInt())
-            val scale = if (lockHome) 1f else layers.homeScale
+            val scale = if (lockHome || iconEntranceElapsedMs() >= 0L) 1f else layers.homeScale
             canvas.scale(scale, scale, w / 2f, h * 0.52f)
             drawSceneHomeIcons(canvas, w, h, 1f)
             drawSceneHomeDock(canvas, w, h, 1f)
@@ -1245,7 +1906,12 @@ class AodPreviewView @JvmOverloads constructor(
         val chrome = maxOf(lockAlpha, homeAlpha)
         if (chrome > 0.002f) drawGestureBar(canvas, w, h, chrome)
         logHandPaintLayers(lockAlpha, homeAlpha, silk != null)
-        if (playing && silk != null && HandPaintTimeline.needsFrame(handPaintPlay, now)) postInvalidateOnAnimation()
+        // 单帧补画有点数预算，未补完必须续帧，否则预览会停在半幅
+        if (silk != null && (handPaintPending > 0 ||
+                (playing && HandPaintTimeline.needsFrame(handPaintPlay, now)))
+        ) {
+            postInvalidateOnAnimation()
+        }
     }
 
     /** 手绘层可见度诊断：锁屏/桌面内容层是否真的画了，轨迹在不在。 */
@@ -1310,31 +1976,32 @@ class AodPreviewView @JvmOverloads constructor(
     }
 
     /**
-     * 世界层圆心：样式锚点 + 息屏时钟编辑偏移。
+     * 世界层圆心：取样式锚点。
      *
-     * 预览的编辑偏移只在绘制时相加、不写回状态机锚点，故这里取偏移而非状态机锚点。
+     * 内容与时钟是两个独立编辑对象，圆心不叠加时钟的编辑偏移，
+     * 否则挪动时钟会把镜片/照片一起带走，交接时内容跟着位移。
      */
-    private fun worldCenter(follows: Boolean, styleX: Float, styleY: Float): Pair<Float, Float> {
-        val off = editDelegate.clockOffset(null, 0f, direct = true)
-        return WorldCenterPolicy.center(follows, styleX, styleY, styleX + off.first, styleY + off.second)
-    }
+    private fun worldCenter(isLens: Boolean, anchor: ContentAnchor?): Pair<Float, Float> =
+        if (isLens) WorldCenterPolicy.lensCenter(anchor) else WorldCenterPolicy.photoCenter(anchor)
 
     /** 启航：圆形镜片展示旋转壁纸，展开时铺满整屏并交接到锁屏内容。 */
     private fun drawSailScene(canvas: Canvas, w: Float, h: Float, u: Float, spec: AodSceneSpec) {
-        val aodAnchor = spec.clockAnchors[SceneState.AOD]
-        val lensCenter = worldCenter(true, aodAnchor?.centerX ?: 0.5f, aodAnchor?.centerY ?: 0.6f)
+        val lensCenter = worldCenter(true, spec.contentAnchor)
         val aodX = lensCenter.first
         val sailDrift = if (editDelegate.editing) 0f else AodDrift.offsetY(SystemClock.uptimeMillis())
         val aodY = lensCenter.second + sailDrift
         val expanded = SailLensMotion.expandedScale(h / w)
-        when {
-            scrubP >= 0f -> SailLensMotion.sampleTimeline(scrubP, aodX, aodY, expanded, lensPose, spinDeg = lensAngleDeg)
-            edge != null -> SailLensMotion.sample(edge!!, t, aodX, aodY, expanded, lensPose, spinDeg = lensAngleDeg)
-            else -> SailLensMotion.sampleStatic(scene, aodX, aodY, expanded, lensPose)
+        // 拖动按手指方向取有向边：位置式取样会让反向拖动倒放成另一条边
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        val effT = if (scrubP >= 0f) scrubT else t
+        if (effEdge != null) {
+            SailLensMotion.sample(
+                effEdge, effT, aodX, aodY, expanded, lensPose,
+                direct = scrubP >= 0f, spinDeg = lensTransitionAngle,
+            )
+        } else {
+            SailLensMotion.sampleStatic(scene, aodX, aodY, expanded, lensPose)
         }
-
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
-        val effT = if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t
 
         val backdrop = backdropSource()
         logBackdrop("lens", backdrop)
@@ -1346,7 +2013,9 @@ class AodPreviewView @JvmOverloads constructor(
         canvas.drawRect(0f, 0f, w, h, fill)
 
         SailLensMotion.fade(effEdge, effT, sailFade)
-        aodLayerAlpha = if (effEdge == null) layers.aodAlpha else sailFade.aodAlpha
+        aodLayerAlpha = SailLensMotion.wallpaperVisibility(
+            effEdge, effT, if (effEdge == null) layers.aodAlpha else sailFade.aodAlpha,
+        )
         contentGate = 1f
         windowClipped = true
         if (aodLayerAlpha > 0.002f) {
@@ -1355,12 +2024,20 @@ class AodPreviewView @JvmOverloads constructor(
                 SystemClock.uptimeMillis(), allowAodDynamic, aodColorMix, aodRotateSpeed, aodPhotoTilt, aodMotion,
             )
             val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (aodLayerAlpha * 255f).toInt())
+            val alignment = SailLensMotion.wallpaperAlignment(effEdge, effT)
+            SailLensMotion.alignWallpaperPose(lensPose, effEdge, alignment)
+            lensPose.distortion = SailLensMotion.transitionDistortion(effEdge, lensPose.scale, lensPose.distortion)
+            lensPose.blur = SailLensMotion.lensBlur(effEdge, effT, lensPose.blur)
             drawLensCurtain(canvas, w, h)
-            lensPose.angleDeg = lensAngleDeg
+            lensPose.angleDeg = if (effEdge == null) lensAngleDeg
+                else SailLensMotion.wallpaperAngle(effEdge, effT, lensTransitionAngle)
+            val lensZoom = SailLensMotion.wallpaperSampleZoom(lensPose.scale, wallpaperZoom(), alignment)
             lensRenderer.draw(
-                canvas, w, h, lensPose, SailLensMotion.lensZoom(lensPose.scale),
-                colorMix = if (scene == SceneState.AOD) aodMotion.colorMix else 0f,
+                canvas, w, h, lensPose, lensZoom,
+                colorMix = aodMotion.colorMix * (1f - alignment),
             )
+            fill.color = alphaColor(0xFF02040A.toInt(), layers.dim * SailLensMotion.lensDimFactor(effEdge, effT))
+            canvas.drawRect(0f, 0f, w, h, fill)
             canvas.restoreToCount(layer)
         }
 
@@ -1381,7 +2058,7 @@ class AodPreviewView @JvmOverloads constructor(
         if (homeAlpha > 0.002f) {
             val layer = canvas.save()
             val clip = clipContentWindow(canvas, w, h, contentWindow)
-            val scale = if (lockHome) 1f else layers.homeScale
+            val scale = if (lockHome || iconEntranceElapsedMs() >= 0L) 1f else layers.homeScale
             canvas.scale(scale, scale, w / 2f, h * 0.52f)
             drawSceneHomeIcons(canvas, w, h, 1f)
             drawSceneHomeDock(canvas, w, h, 1f)
@@ -1393,6 +2070,83 @@ class AodPreviewView @JvmOverloads constructor(
         val chrome = maxOf(lockAlpha, homeAlpha)
         if (chrome > 0.002f) drawGestureBar(canvas, w, h, chrome)
         logContentWindow("lens", lockAlpha, homeAlpha)
+    }
+
+    /**
+     * 跟随壁纸（月球）：黑底 + 与壁纸服务同源的月面球体。
+     *
+     * 机位、半径、视场、自转与光照全部取引擎真值，与 hook 世界层逐项一致。
+     */
+    private fun drawMoonScene(canvas: Canvas, w: Float, h: Float) {
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        val effT = if (scrubP >= 0f) scrubT else t
+        val backdrop = backdropSource()
+        logBackdrop("moon", backdrop)
+        drawEffectBackdrop(canvas, w, h, backdrop, effEdge, effT)
+
+        if (aodLayerAlpha > 0.002f) {
+            val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (aodLayerAlpha * 255f).toInt())
+            fill.style = Paint.Style.FILL
+            fill.shader = null
+            fill.color = Color.BLACK
+            canvas.drawRect(0f, 0f, w, h, fill)
+            val renderer = moonRenderer
+            val texture = renderer.hasTexture()
+            if (texture) {
+                val today = LocalDate.now()
+                if (today != moonLightDay) {
+                    moonLightDay = today
+                    MoonScenePhrase.phaseLightDirection(LunarDate.dayOf(today), moonLight)
+                }
+                MoonSceneLanding.moonRotation(MoonSceneCamera.START_MOON_EULER, moonRot)
+                moonCenter[0] = 0f
+                moonCenter[1] = MoonSceneCamera.MOON_AOD_Y[MoonSceneCamera.AOD_REST_PHASE]
+                moonCenter[2] = MoonSceneCamera.MOON_Z
+                renderer.draw(
+                    canvas, w, h, moonCenter, MoonSceneCamera.MOON_RADIUS,
+                    MoonSceneCamera.FOV_AOD, moonRot, moonLight, MOON_AMBIENT, 1f,
+                )
+            }
+            canvas.restoreToCount(layer)
+            logMoon(texture)
+        }
+
+        fill.style = Paint.Style.FILL
+        fill.shader = null
+        fill.color = alphaColor(0xFF02040A.toInt(), layers.dim)
+        canvas.drawRect(0f, 0f, w, h, fill)
+
+        if (layers.lockAlpha > 0.002f) {
+            val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (layers.lockAlpha * 255f).toInt())
+            canvas.scale(layers.lockScale, layers.lockScale, w / 2f, h * 0.40f)
+            drawLockOverlay(canvas, w, h, 1f)
+            canvas.restoreToCount(layer)
+        }
+        if (layers.homeAlpha > 0.002f) {
+            val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (layers.homeAlpha * 255f).toInt())
+            canvas.scale(layers.homeScale, layers.homeScale, w / 2f, h * 0.52f)
+            drawSceneHomeIcons(canvas, w, h, 1f)
+            drawSceneHomeDock(canvas, w, h, 1f)
+            canvas.restoreToCount(layer)
+        }
+
+        drawSceneClock(canvas, w, h)
+        val chrome = maxOf(layers.lockAlpha, layers.homeAlpha)
+        if (chrome > 0.002f) drawGestureBar(canvas, w, h, chrome)
+        drawVignette(canvas, w, h)
+    }
+
+    private fun logMoon(texture: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        val key = "$texture|${(aodLayerAlpha * 20f).toInt()}"
+        if (key == moonLogKey && now - moonLogAt < 1000L) return
+        moonLogKey = key
+        moonLogAt = now
+        Lg.i(
+            TAG,
+            "moon-preview tex=$texture alpha=${"%.3f".format(aodLayerAlpha)} " +
+                "fov=${MoonSceneCamera.FOV_AOD} scene=$scene",
+        )
     }
 
     /** 镜片黑幕只画圆外：圆内由镜片自身覆盖，全屏 fill 是每帧一次的无谓绘制。 */
@@ -1489,28 +2243,29 @@ class AodPreviewView @JvmOverloads constructor(
      */
     private fun drawPhotoScene(canvas: Canvas, w: Float, h: Float, u: Float, spec: AodSceneSpec) {
         val photo = spec.photo ?: return
-        val anchor = spec.clockAnchors[SceneState.AOD]
-        val drift = if (edge == null && scrubP < 0f && scene == SceneState.AOD && !editDelegate.editing) {
-            AodDrift.offsetY(SystemClock.uptimeMillis())
-        } else {
-            0f
-        }
-        val photoCenter = worldCenter(
-            WorldCenterPolicy.photoFollowsClock(photo.id),
-            anchor?.centerX ?: 0.5f, anchor?.centerY ?: 0.435f,
-        )
+        // 与启航同口径：漂移常驻在世界锚点里，静止与边端点才落在同一位置
+        val drift = if (editDelegate.editing) 0f else AodDrift.offsetY(SystemClock.uptimeMillis())
+        val photoCenter = worldCenter(false, spec.contentAnchor)
         val anchorX = photoCenter.first - 0.5f
         val anchorY = 0.5f - (photoCenter.second + drift)
 
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
-        val effT = if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        val effT = if (scrubP >= 0f) scrubT else t
         val aspect = h / w
         val paired = PhotoStyleMotion.pairedActive(photo.id, framePair, framePhoto != null)
         if (effEdge == null) {
             PhotoStyleMotion.sampleStatic(photo, scene, aspect, anchorX, anchorY, photoMotion, paired)
+            // 预览在进度到 1 的那一帧直接落静止，边内路径收不到 t=1.0 ⇒ 落位首帧补一条端点帧
+            val last = photoFrameLastEdge
+            if (last != null && scrubP < 0f && scene == last.to) {
+                photoFrameLastEdge = null
+                logPhotoFrame(last, 1f, photo.id, photoMotion.v)
+            }
         } else {
             PhotoStyleMotion.sample(photo, effEdge, effT, aspect, anchorX, anchorY, photoMotion, paired)
+            photoFrameLastEdge = effEdge
         }
+        logPhotoFrame(effEdge, effT, photo.id, photoMotion.v)
 
         contentGate = 1f
         windowClipped = true
@@ -1524,13 +2279,18 @@ class AodPreviewView @JvmOverloads constructor(
         fill.color = alphaColor(0xFF02040A.toInt(), layers.dim)
         canvas.drawRect(0f, 0f, w, h, fill)
 
+        updatePhotoFrame(photo)
         val frame = photoFrame
         if (frame != null) {
             val pair = if (paired) framePhoto else null
             com.coloros16.liquidglass.engine.effect.AodMotion.evaluate(
                 SystemClock.uptimeMillis(), allowAodDynamic, aodColorMix, aodRotateSpeed, aodPhotoTilt, aodMotion,
             )
-            val tilt = if (scene == SceneState.AOD && effEdge == null) aodMotion.photoTiltDeg else 0f
+            val tilt = if (scene == SceneState.AOD && effEdge == null && PhotoStyleMotion.tiltEnabled(photo.id)) {
+                aodMotion.photoTiltDeg
+            } else {
+                0f
+            }
             val values = photoMotion.v
             val savedRotation = values[PhotoStyle.SLOT_ROTATION]
             values[PhotoStyle.SLOT_ROTATION] = savedRotation + tilt
@@ -1551,8 +2311,6 @@ class AodPreviewView @JvmOverloads constructor(
             )
             values[PhotoStyle.SLOT_ROTATION] = savedRotation
         }
-        updatePhotoFrame(photo)
-
         val lockHome = effEdge == TransitionEdge.LOCK_TO_HOME || effEdge == TransitionEdge.HOME_TO_LOCK
         ContentWindow.photo(photoMotion.v, w, h, contentWindow)
         val lockAlpha = layers.lockAlpha * contentGate
@@ -1570,7 +2328,7 @@ class AodPreviewView @JvmOverloads constructor(
         if (homeAlpha > 0.002f) {
             val layer = canvas.save()
             val clip = clipContentWindow(canvas, w, h, contentWindow)
-            val scale = if (lockHome) 1f else layers.homeScale
+            val scale = if (lockHome || iconEntranceElapsedMs() >= 0L) 1f else layers.homeScale
             canvas.scale(scale, scale, w / 2f, h * 0.52f)
             drawSceneHomeIcons(canvas, w, h, 1f)
             drawSceneHomeDock(canvas, w, h, 1f)
@@ -1582,6 +2340,73 @@ class AodPreviewView @JvmOverloads constructor(
         val chrome = maxOf(lockAlpha, homeAlpha)
         if (chrome > 0.002f) drawGestureBar(canvas, w, h, chrome)
         logContentWindow("photo", lockAlpha, homeAlpha)
+    }
+
+    /**
+     * 人像绘影：用户照片整屏 cover，锁屏↔桌面按官方 425ms 缩放（1.1→1.0）。
+     *
+     * 画布精修在外部应用内未取证，按既有裁决用照片 cover 铺满；官方周/农历/电池/通知
+     * 多行布局不在预览首版，时钟只画时间+日期（待 E3 精修）。
+     */
+    private fun drawPortraitScene(canvas: Canvas, w: Float, h: Float) {
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        val effT = if (scrubP >= 0f) scrubT else t
+        val backdrop = stylePhoto ?: backdropSource()
+        logBackdrop("portrait", backdrop)
+        if (backdrop != null) {
+            drawBitmapCover(canvas, backdrop, w, h, portraitScale(effEdge, effT), 0f, 0f)
+        } else {
+            fill.style = Paint.Style.FILL
+            fill.shader = null
+            fill.color = 0xFF02040A.toInt()
+            canvas.drawRect(0f, 0f, w, h, fill)
+        }
+        fill.style = Paint.Style.FILL
+        fill.shader = null
+        fill.color = alphaColor(0xFF02040A.toInt(), layers.dim)
+        canvas.drawRect(0f, 0f, w, h, fill)
+
+        val lockHome = effEdge == TransitionEdge.LOCK_TO_HOME || effEdge == TransitionEdge.HOME_TO_LOCK
+        val lockAlpha = layers.lockAlpha
+        if (lockAlpha > 0.002f) {
+            val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (lockAlpha * 255f).toInt())
+            val scale = if (lockHome) 1f else layers.lockScale
+            canvas.scale(scale, scale, w / 2f, h * 0.40f)
+            drawLockOverlay(canvas, w, h, 1f)
+            canvas.restoreToCount(layer)
+        }
+
+        val homeAlpha = layers.homeAlpha
+        if (homeAlpha > 0.002f) {
+            val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (homeAlpha * 255f).toInt())
+            val scale = if (lockHome || iconEntranceElapsedMs() >= 0L) 1f else layers.homeScale
+            canvas.scale(scale, scale, w / 2f, h * 0.52f)
+            drawSceneHomeIcons(canvas, w, h, 1f)
+            drawSceneHomeDock(canvas, w, h, 1f)
+            canvas.restoreToCount(layer)
+        }
+
+        drawSceneClock(canvas, w, h)
+        val chrome = maxOf(lockAlpha, homeAlpha)
+        if (chrome > 0.002f) drawGestureBar(canvas, w, h, chrome)
+        drawVignette(canvas, w, h)
+    }
+
+    /** 人像绘影缩放：锁屏静止 1.1、桌面落位 1.0；锁屏↔桌面按官方 425ms 曲线求值。 */
+    private fun portraitScale(effEdge: TransitionEdge?, effT: Float): Float {
+        if (effEdge == TransitionEdge.LOCK_TO_HOME || effEdge == TransitionEdge.HOME_TO_LOCK) {
+            val elapsed = if (effEdge == TransitionEdge.LOCK_TO_HOME) {
+                (effT * PortraitSource.TRANSITION_MS).toLong()
+            } else {
+                ((1f - effT) * PortraitSource.TRANSITION_MS).toLong()
+            }
+            return PortraitSource.frameAt(elapsed).scale
+        }
+        val from = if (effEdge != null) effEdge.from else scene
+        val to = if (effEdge != null) effEdge.to else scene
+        val fromScale = if (from == SceneState.LOCK) PortraitSource.LOCK_SCALE else PortraitSource.REST_SCALE
+        val toScale = if (to == SceneState.LOCK) PortraitSource.LOCK_SCALE else PortraitSource.REST_SCALE
+        return fromScale + (toScale - fromScale) * effT
     }
 
     /** 照片揭开目标层快照：photoAlpha<1 时色键内容混向的目标态整屏画面（对齐 u_launcher_effect）。 */
@@ -1599,8 +2424,7 @@ class AodPreviewView @JvmOverloads constructor(
         }
         val backdropId = System.identityHashCode(backdropSource())
         val key = "${target.name}:${w.toInt()}x${h.toInt()}:$backdropId:$useSystemWallpaper:$uiScale" +
-            ":$lockWallpaperEffect:$lockSpecialEffect:$lockWallpaperIntensity:$effectLayerKey" +
-            ":${System.identityHashCode(homeIcons)}:$homePages"
+            ":$lockWallpaperEffect:$lockSpecialEffect:$lockWallpaperIntensity:$effectLayerKey"
         val cached = revealCache
         if (cached != null && revealCacheKey == key) {
             if (!cached.isRecycled) {
@@ -1622,11 +2446,7 @@ class AodPreviewView @JvmOverloads constructor(
         drawEffectBackdrop(off, w, h, backdrop, null, 0f, target)
         when (target) {
             SceneState.LOCK -> drawLockOverlay(off, w, h, 1f, 0f, frozen = true)
-            SceneState.HOME -> {
-                drawDock(off, homeGeometry(w, h))
-                drawAppGrid(off, homeGeometry(w, h), -1L)
-                drawHomeDots(off, homeGeometry(w, h))
-            }
+            SceneState.HOME -> Unit
             SceneState.AOD -> Unit
         }
         photoRenderer.forgetReveal()
@@ -1635,7 +2455,7 @@ class AodPreviewView @JvmOverloads constructor(
         revealCacheKey = key
         logReveal(
             "build target=$target alpha=${"%.3f".format(revealAlpha)} size=${rw}x$rh " +
-                "lockFrozen=${target == SceneState.LOCK} backdrop=${backdrop != null} icons=${homeIcons.size}",
+                "lockFrozen=${target == SceneState.LOCK} backdrop=${backdrop != null}",
             key,
         )
         return bitmap
@@ -1645,6 +2465,37 @@ class AodPreviewView @JvmOverloads constructor(
     private var revealCacheKey: String? = null
     private var revealLogKey: String? = null
     private var revealLogAt = 0L
+
+    private var photoFrameAtEdge: TransitionEdge? = null
+    private var photoFrameAt = 0L
+    private var photoFrameDoneEdge: TransitionEdge? = null
+    private var photoFrameLastEdge: TransitionEdge? = null
+
+    /**
+     * 照片八通道逐帧诊断：槽位顺序同 `PhotoStyle.SLOT_*`，与 hook 的 `world-photo-ch` 一一对应。
+     *
+     * 边内 120ms 一条；每条边端点额外放行一次（静止态不打，避免逐帧刷屏）。
+     */
+    private fun logPhotoFrame(edge: TransitionEdge?, t: Float, styleId: Int, v: FloatArray) {
+        if (edge == null || v.size < 8) return
+        val msg = "edge=${edge.name} t=${"%.3f".format(t)} pid=$styleId " +
+            "ph=${"%.2f".format(v[0])}/${"%.2f".format(v[1])}/${"%.2f".format(v[2])}/" +
+            "${"%.2f".format(v[3])}/${"%.2f".format(v[4])}/${"%.2f".format(v[5])}/" +
+            "${"%.2f".format(v[6])}/${"%.3f".format(v[7])}"
+        val mode = if (scrubP >= 0f) "scrub" else "play"
+        val now = SystemClock.uptimeMillis()
+        if (t < 0.999f) {
+            if (photoFrameDoneEdge == edge) photoFrameDoneEdge = null
+            if (photoFrameAtEdge == edge && now - photoFrameAt < PREVIEW_FRAME_IN_EDGE_MS) return
+            photoFrameAtEdge = edge
+            photoFrameAt = now
+            Lg.i(TAG, "photo-frame: mode=$mode $msg")
+            return
+        }
+        if (photoFrameDoneEdge == edge) return
+        photoFrameDoneEdge = edge
+        Lg.i(TAG, "photo-frame: mode=$mode $msg")
+    }
 
     /** 揭开层诊断：按目标态与快照身份节流，换底图/换目标必打一条。 */
     private fun logReveal(msg: String, key: String) {
@@ -1720,7 +2571,7 @@ class AodPreviewView @JvmOverloads constructor(
         SystemSceneMotion.sampleStatic(edge.from, settleFromLayers)
         SystemSceneMotion.sample(edge, 0f, settleToLayers)
         val fromZoom = settleFromLayers.wallpaperScale
-        val toZoom = settleToLayers.wallpaperScale
+        val toZoom = WallpaperZoomSettle.edgeZoom(edge, 0f, settleToLayers.wallpaperScale)
         if (!WallpaperZoomSettle.needed(fromZoom, toZoom)) {
             enterZoomFrom = 0f
             return
@@ -1731,16 +2582,17 @@ class AodPreviewView @JvmOverloads constructor(
         scheduleZoomSettle()
     }
 
-    private fun startZoomSettle(prevEdge: TransitionEdge, target: SceneState) {
-        SystemSceneMotion.sample(prevEdge, 1f, settleFromLayers)
+    private fun startZoomSettle(prevEdge: TransitionEdge, progress: Float, target: SceneState) {
+        SystemSceneMotion.sample(prevEdge, progress, settleFromLayers)
         SystemSceneMotion.sampleStatic(target, settleToLayers)
         val from = settleFromLayers
         val to = settleToLayers
-        if (!WallpaperZoomSettle.needed(from.wallpaperScale, to.wallpaperScale)) {
+        val fromZoom = WallpaperZoomSettle.edgeZoom(prevEdge, progress, from.wallpaperScale)
+        if (!WallpaperZoomSettle.needed(fromZoom, to.wallpaperScale)) {
             zoomSettleFrom = 0f
             return
         }
-        zoomSettleFrom = from.wallpaperScale
+        zoomSettleFrom = fromZoom
         zoomSettleTo = to.wallpaperScale
         zoomSettleStartMs = SystemClock.uptimeMillis()
         scheduleZoomSettle()
@@ -1762,7 +2614,9 @@ class AodPreviewView @JvmOverloads constructor(
                 zoomSettleFrom, zoomSettleTo, elapsed,
             )
         }
-        return layers.wallpaperScale
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        val effT = if (scrubP >= 0f) scrubT else t
+        return WallpaperZoomSettle.edgeZoom(effEdge, effT, layers.wallpaperScale)
     }
 
     private var zoomSettleLogAt = 0L
@@ -1788,6 +2642,11 @@ class AodPreviewView @JvmOverloads constructor(
 
     /** 本次播放的边长，由控制端在 `clock.play` 同处写入，保证求值分母与时钟一致。 */
     var playbackEdgeMs: Long = 0L
+
+    /** 本次播放的起点（uptime），内容退场按它算绝对 elapsed；0 = 未播放。 */
+    var playbackStartMs: Long = 0L
+    private var lockExitGeneration = 0L
+    private var lockExitLastEased = -1f
 
     private var clockTailEdge: TransitionEdge? = null
     private var clockTailEdgeMs = 0L
@@ -1855,6 +2714,49 @@ class AodPreviewView @JvmOverloads constructor(
             edge != null -> SystemSceneMotion.sample(edge!!, t, layers, edgeMs = edgeMsFor(edge!!))
             else -> SystemSceneMotion.sampleStatic(scene, layers)
         }
+        applyLockExitElapsed()
+        applyFullAodAlpha()
+    }
+
+    /**
+     * 播放期内容退场按边起点绝对 elapsed：与整条边时长解耦，系统泵压快也不出台阶。
+     *
+     * 只覆盖锁屏↔桌面两条边的退场侧（锁屏解锁退锁屏、上滑回锁退桌面），
+     * 进场侧与拖动、静止态仍走 t 口径。
+     */
+    private fun applyLockExitElapsed() {
+        if (scrubP >= 0f || playbackStartMs <= 0L) return
+        val e = edge ?: return
+        if (e != TransitionEdge.LOCK_TO_HOME && e != TransitionEdge.HOME_TO_LOCK) return
+        val eased = SystemSceneMotion.lockExitEased(SystemClock.uptimeMillis() - playbackStartMs)
+        if (lockExitGeneration != playbackStartMs) {
+            lockExitGeneration = playbackStartMs
+            lockExitLastEased = -1f
+        }
+        if (eased < lockExitLastEased) return
+        lockExitLastEased = eased
+        if (e == TransitionEdge.LOCK_TO_HOME) {
+            layers.lockAlpha = 1f - eased
+            layers.lockScale = SystemSceneMotion.lockExitScale(
+                SystemSceneMotion.LOCK_SCALE_PANORAMIC_FROM,
+                SystemSceneMotion.LOCK_SCALE_PANORAMIC_TO,
+                eased,
+            )
+        } else {
+            layers.homeAlpha = 1f - eased
+            layers.homeScale = SystemSceneMotion.lockExitScale(1f, SystemSceneMotion.HOME_SCALE_IN, eased)
+        }
+    }
+
+    /** 全景息屏的整屏透明度走它自己的时长与曲线，不借系统转场时长。 */
+    private fun applyFullAodAlpha() {
+        if (style.form != AodForm.FULL) return
+        val scrubbing = scrubP >= 0f
+        val e = if (scrubbing) scrubEdge else edge
+        if (e == null) return
+        val p = if (scrubbing) scrubT else t
+        FullAodMotion.sample(e, p, fullAodOut, direct = scrubbing)
+        layers.aodAlpha = fullAodOut[0].coerceIn(0f, 1f)
     }
 
     private fun drawBitmapCover(
@@ -2076,10 +2978,12 @@ class AodPreviewView @JvmOverloads constructor(
      * 在轮到自己之前就被窗口吃掉（零位移消失）。取末槽保证退场一开始就位移。
      */
     private fun homeStaggerPose(h: Float): Pair<Float, Float> {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
         if (effEdge == null) return 1f to 0f
+        val effT = if (scrubP >= 0f) scrubT else t
         val entering = effEdge.to == SceneState.HOME
-        val layerProgress = if (entering) layers.homeAlpha else 1f - layers.homeAlpha
+        val windowP = if (sceneSpec?.lens == true) SailLensMotion.contentWindowProgress(effEdge, effT) else null
+        val layerProgress = windowP ?: if (entering) layers.homeAlpha else 1f - layers.homeAlpha
         val travel = if (entering || !windowClipped) HOME_STAGGER_TRAVEL else HOME_STAGGER_EXIT_TRAVEL
         SystemSceneMotion.contentStagger(
             layerProgress, SystemSceneMotion.CONTENT_STAGGER_COUNT - 1, entering, travel, homePose,
@@ -2096,7 +3000,7 @@ class AodPreviewView @JvmOverloads constructor(
 
     /** 桌面层错峰诊断：可见度与像素位移，节流按量化档位。 */
     private fun logHomeStagger(pose: Pair<Float, Float>) {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
         if (effEdge == null) return
         val now = SystemClock.uptimeMillis()
         val key = "${effEdge.name}|${(pose.first * 20f).toInt()}"
@@ -2113,14 +3017,19 @@ class AodPreviewView @JvmOverloads constructor(
     /** 镜片款息屏时钟淡入淡出系数：与息屏层同窗同曲线，只作用息屏段，其它态恒 1。 */
     private fun lensClockFade(): Float {
         if (sceneSpec?.lens != true) return 1f
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
         if (effEdge == null) return 1f
-        val effT = if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t
+        val effT = if (scrubP >= 0f) scrubT else t
         SailLensMotion.fade(effEdge, effT, sailFade)
-        val a = sailFade.aodClockAlpha
+        val aodWeight = AodClockEntry.weightOf(effEdge, effT, scene)
+        val a = 1f - (1f - sailFade.aodClockAlpha) * aodWeight
         logClockFade(effEdge, effT, a)
         return a
     }
+
+    /** 隐藏息屏时钟的可见度系数：只有息屏端吃它，编辑态恒 1 以便拖柄仍可操作。 */
+    private fun aodClockFactor(aodWeight: Float): Float =
+        if (editDelegate.editing) 1f else AodClockVisibility.factor(aodClockHidden, aodWeight)
 
     private var clockFadeLogKey: String? = null
     private var clockFadeLogAt = 0L
@@ -2136,7 +3045,9 @@ class AodPreviewView @JvmOverloads constructor(
 
     /** 锁屏↔桌面整屏轻模糊转清晰：画在锐利底图之后、压暗层之前，两者被同等压暗。 */
     private fun drawBlurClearLayer(canvas: Canvas, w: Float, h: Float, effEdge: TransitionEdge?, effT: Float) {
-        val a = SailLensMotion.blurClearAlpha(effEdge, effT)
+        val a = SailLensMotion.wallpaperBlur(
+            effEdge, effT, SailLensMotion.blurClearAlpha(effEdge, effT),
+        )
         if (a <= 0.002f) return
         lensRenderer.drawSoftBackdrop(canvas, w, h, a, wallpaperZoom())
         logBlurClear(effEdge, effT, a)
@@ -2160,25 +3071,51 @@ class AodPreviewView @JvmOverloads constructor(
 
     /** 全场景只画一颗时钟，位置/缩放/透明度/旋转由时钟状态机逐帧插值；布局配置的偏移随插值一起过渡。 */
     private fun drawSceneClock(canvas: Canvas, w: Float, h: Float) {
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        val effT = if (scrubP >= 0f) scrubT else t
+        val aodWeight = AodClockEntry.weightOf(effEdge, effT, scene)
+        val visible = aodClockFactor(aodWeight)
+        val staticAod = effEdge == null && scene == SceneState.AOD
+        val infoPercent = if (staticAod) batteryPercent() else null
+        val infoEnabled = staticAod && aodInfoBattery
         if (sceneSpec == null && edge == null && scrubP < 0f && clockTailEdge == null &&
-            editDelegate.drawClockOverride(canvas, w, h, timeText, dateText, sceneClockColor())
+            visible > 0.002f &&
+            editDelegate.drawClockOverride(
+                canvas, w, h, timeText, dateText, sceneClockColor(),
+                infoBatteryPercent = infoPercent, infoBatteryEnabled = infoEnabled,
+            )
         ) return
         val pose = clockMachine.pose
-        val a = (pose.alpha * lensClockFade()).coerceIn(0f, 1f)
+        val a = (pose.alpha * lensClockFade() * visible).coerceIn(0f, 1f)
         if (a <= 0.002f) return
-        val drift = if (edge == null && scrubP < 0f && scene == SceneState.AOD && !editDelegate.editing) {
-            AodDrift.offsetY(SystemClock.uptimeMillis())
-        } else {
+        // 漂移按息屏权重渐变：只在静止 AOD 给全量会让边首尾各跳一次
+        val drift = if (editDelegate.editing) {
             0f
+        } else {
+            AodDrift.offsetY(SystemClock.uptimeMillis()) * aodWeight
         }
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
-        val effT = if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t
         val off = editDelegate.clockOffset(effEdge, effT, scrubP >= 0f)
-        val cx = (pose.centerX + off.first) * w
-        val cy = (pose.centerY + off.second + drift) * h
         val entry = AodClockEntry.blend(clockEntryScale(), editDelegate.aodWeight(effEdge, effT))
         val clockScale = pose.scale * entry
-        val tookOver = editDelegate.drawSceneClockAt(canvas, w, h, cx, cy, a, pose.rotationDeg, effEdge, effT, timeText, dateText, clockScale, sceneClockColor(), scrubP >= 0f)
+        val portraitTopLeft = sceneSpec?.portrait == true && effEdge == null && scene == SceneState.AOD
+        val cx: Float
+        val cy: Float
+        if (portraitTopLeft) {
+            val measured = ClockGlyphPainter.measureTime(
+                text, ClockLayout.fontPx(w, h, clockScale), timeText,
+                deviceClock, -0.018f,
+            )
+            val center = PortraitSource.clockCenterPx(density * uiScale, measured[0], measured[1])
+            cx = center[0]
+            cy = center[1]
+        } else {
+            cx = (pose.centerX + off.first) * w
+            cy = (pose.centerY + off.second + drift) * h
+        }
+        val tookOver = editDelegate.drawSceneClockAt(
+            canvas, w, h, cx, cy, a, pose.rotationDeg, effEdge, effT, timeText, dateText,
+            clockScale, sceneClockColor(), scrubP >= 0f, infoPercent, infoEnabled,
+        )
         logClockScale(tookOver, pose.scale, entry, clockScale, effEdge, effT)
         if (tookOver) return
         val layer = if (a < 0.999f) {
@@ -2191,7 +3128,7 @@ class AodPreviewView @JvmOverloads constructor(
         } else {
             -1
         }
-        drawClockBlock(canvas, cx, cy, h * 0.145f * clockScale, sceneClockColor(), 0.62f)
+        drawClockBlock(canvas, cx, cy, ClockLayout.fontPx(w, h, clockScale), sceneClockColor(), 0.62f)
         if (rotated >= 0) canvas.restoreToCount(rotated)
         if (layer >= 0) canvas.restoreToCount(layer)
     }
@@ -2211,7 +3148,7 @@ class AodPreviewView @JvmOverloads constructor(
 
     private fun sceneClockColor(): Int = when {
         scrubP >= 0f -> if (scrubP <= 0.5f) {
-            lerpColor(AOD_CLOCK_COLOR, LOCK_CLOCK_COLOR, scrubP / 0.5f)
+            lerpColor(ClockLayout.AOD_CLOCK_COLOR, LOCK_CLOCK_COLOR, scrubP / 0.5f)
         } else {
             lerpColor(LOCK_CLOCK_COLOR, HOME_CLOCK_COLOR, (scrubP - 0.5f) / 0.5f)
         }
@@ -2226,7 +3163,7 @@ class AodPreviewView @JvmOverloads constructor(
     }
 
     private fun clockColorOf(state: SceneState): Int = when (state) {
-        SceneState.AOD -> AOD_CLOCK_COLOR
+        SceneState.AOD -> ClockLayout.AOD_CLOCK_COLOR
         SceneState.LOCK -> LOCK_CLOCK_COLOR
         SceneState.HOME -> HOME_CLOCK_COLOR
     }
@@ -2241,7 +3178,7 @@ class AodPreviewView @JvmOverloads constructor(
         timeColor: Int,
         dateAlpha: Float,
     ) {
-        text.typeface = vendorClock ?: clockThin
+        text.typeface = deviceClock
         text.textSize = base
         text.letterSpacing = -0.018f
         text.textAlign = Paint.Align.CENTER
@@ -2253,7 +3190,7 @@ class AodPreviewView @JvmOverloads constructor(
         text.typeface = sansMedium
         text.textSize = base * 0.132f
         text.letterSpacing = 0.10f
-        text.color = 0xFFE7EDF4.toInt()
+        text.color = EditChromePainter.DATE_COLOR
         text.alpha = (dateAlpha.coerceIn(0f, 1f) * 255f).toInt()
         canvas.drawText(dateText, cx, cy + base * 0.64f, text)
         text.alpha = 255
@@ -2268,10 +3205,12 @@ class AodPreviewView @JvmOverloads constructor(
      * 有窗口裁切的样式退场走大行程，让内容在仍可见时就滑出窗口，而不是淡没后才被裁。
      */
     private fun lockElementPose(index: Int, h: Float): Pair<Float, Float> {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
         if (effEdge == null) return 1f to 0f
+        val effT = if (scrubP >= 0f) scrubT else t
         val entering = effEdge.to == SceneState.LOCK
-        val layerProgress = if (entering) layers.lockAlpha else 1f - layers.lockAlpha
+        val windowP = if (sceneSpec?.lens == true) SailLensMotion.contentWindowProgress(effEdge, effT) else null
+        val layerProgress = windowP ?: if (entering) layers.lockAlpha else 1f - layers.lockAlpha
         val travel = lockExitTravel(entering, index)
         SystemSceneMotion.contentStagger(
             layerProgress, index, entering, travel, lockPose, direct = scrubP >= 0f,
@@ -2289,7 +3228,7 @@ class AodPreviewView @JvmOverloads constructor(
      * 解锁边窗口恒覆盖全屏、不裁切内容，大行程只会把内容甩出屏顶，故走小行程。
      */
     private fun lockExitTravel(entering: Boolean, index: Int): Float {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
         if (entering || !windowClipped) return LOCK_STAGGER_TRAVEL
         if (effEdge == TransitionEdge.LOCK_TO_HOME) return LOCK_STAGGER_TRAVEL
         val square = contentWindow.shape == ContentWindow.Shape.SQUARE
@@ -2322,6 +3261,17 @@ class AodPreviewView @JvmOverloads constructor(
         if (!frozen) logLockStagger(weatherPose, cardPose)
         drawLockWeather(canvas, w, h, weatherPose.first, weatherPose.second)
         drawLockCard(canvas, w, h, cardPose.first, cardPose.second)
+        val widgetAlpha = if (frozen) 1f else cardPose.first.coerceIn(0f, 1f)
+        if (widgetAlpha > 0.002f) {
+            val widgetLayer = if (widgetAlpha < 0.999f) {
+                canvas.saveLayerAlpha(0f, 0f, w, h, (widgetAlpha * 255f).toInt())
+            } else {
+                canvas.save()
+            }
+            if (!frozen && cardPose.second != 0f) canvas.translate(0f, cardPose.second)
+            editDelegate.drawContent(canvas, w, h, SceneState.LOCK)
+            canvas.restoreToCount(widgetLayer)
+        }
 
         canvas.restoreToCount(layer)
     }
@@ -2329,6 +3279,33 @@ class AodPreviewView @JvmOverloads constructor(
     private var lockStaggerLogKey: String? = null
     private var lockStaggerLogAt = 0L
     private var previewFrameLogAt = 0L
+    private var sceneWorldLogKey: String? = null
+    private var sceneWorldLogAt = 0L
+
+    /**
+     * 世界层取心诊断：内容锚点与样式时钟锚点同帧输出。
+     *
+     * 挪动或拉伸时钟后 `clockAod` 变而 `lens/photo` 必须不变，用于核对内容与时钟独立。
+     */
+    private fun logSceneWorld(spec: AodSceneSpec) {
+        val now = SystemClock.uptimeMillis()
+        val anchor = spec.contentAnchor
+        val key = "${spec.contract.id}|${anchor?.centerX}|${anchor?.centerY}|${scene}"
+        if (key == sceneWorldLogKey && now - sceneWorldLogAt < 1000L) return
+        sceneWorldLogKey = key
+        sceneWorldLogAt = now
+        val lens = WorldCenterPolicy.lensCenter(anchor)
+        val photo = WorldCenterPolicy.photoCenter(anchor)
+        val clock = spec.clockAnchors[SceneState.AOD]
+        Lg.i(
+            TAG,
+            "scene-world style=${spec.contract.id} state=$scene" +
+                " lens=${"%.3f,%.3f".format(lens.first, lens.second)}" +
+                " photo=${"%.3f,%.3f".format(photo.first, photo.second)}" +
+                " anchor=${anchor?.let { "%.3f,%.3f".format(it.centerX, it.centerY) } ?: "none"}" +
+                " clockAod=${clock?.let { "%.3f,%.3f".format(it.centerX, it.centerY) } ?: "none"}",
+        )
+    }
 
     /**
      * 预览侧逐帧通道：与 hook 的 `stage-frame-fast` 对应，供不需要 SystemUI 的 E2 取证。
@@ -2336,26 +3313,41 @@ class AodPreviewView @JvmOverloads constructor(
      * 边内 120ms、静止 800ms；静止态不打（只在播放/拖动时输出）。
      * `p` 是当前边的局部进度（拖动时取 `localT`），层量全部取自本帧 `layers`。
      */
-    private fun logPreviewFrame() {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
+    private fun logPreviewFrame(mask: Boolean? = null) {
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
         if (effEdge == null) return
         val now = SystemClock.uptimeMillis()
         val inEdge = scrubP < 0f && t < 1f
         if (now - previewFrameLogAt < (if (inEdge) PREVIEW_FRAME_IN_EDGE_MS else PREVIEW_FRAME_IDLE_MS)) return
         previewFrameLogAt = now
-        val p = if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t
+        val p = if (scrubP >= 0f) scrubT else t
+        val iconMs = iconEntranceElapsedMs()
+        val icon = if (iconMs >= 0L) {
+            // 日志与绘制各用一份姿态实例：绘制在分流之后，日志若读共享实例会落后一帧
+            HomeMotion.iconEntrance(homeIconEffect, iconMs, iconDurationMs(), homeIconTravelPercent, iconLogPose)
+            " ie=$iconMs is=${"%.3f".format(iconLogPose.scale)} ia=${"%.3f".format(iconLogPose.alpha)}" +
+                " ir=${"%.1f".format(iconLogPose.rotationDeg)}"
+        } else {
+            ""
+        }
         Lg.i(
             TAG,
             "preview-frame: edge=${effEdge.name} mode=${if (scrubP >= 0f) "scrub" else "play"}" +
                 " p=${"%.3f".format(p)} lk=${"%.3f".format(layers.lockAlpha)}" +
                 " aod=${"%.3f".format(layers.aodAlpha)} home=${"%.3f".format(layers.homeAlpha)}" +
-                " dim=${"%.3f".format(layers.dim)} wp=${"%.3f".format(wallpaperZoom())}",
+                " dim=${"%.3f".format(layers.dim)} wp=${"%.3f".format(wallpaperZoom())}" +
+                " ls=${"%.4f".format(layers.lockScale)}" +
+                " rect=${"%.0f,%.0f,%.0f,%.0f".format(phoneRect.left, phoneRect.top, phoneRect.right, phoneRect.bottom)}" +
+                " srcDraw=${"%.3f".format(stateAlpha(effEdge.from, effEdge, true))}" +
+                " dstDraw=${"%.3f".format(stateAlpha(effEdge.to, effEdge, false))}" +
+                icon +
+                (mask?.let { " mask=$it" } ?: ""),
         )
     }
 
     /** 逐元素错峰诊断：两元素可见度与像素位移，节流按量化档位。 */
     private fun logLockStagger(weather: Pair<Float, Float>, card: Pair<Float, Float>) {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
         if (effEdge == null) return
         val now = SystemClock.uptimeMillis()
         val key = "${effEdge.name}|${(weather.first * 20f).toInt()}|${(card.first * 20f).toInt()}"
@@ -2496,107 +3488,68 @@ class AodPreviewView @JvmOverloads constructor(
         visible: Float = 1f,
         shift: Float = 0f,
     ) {
-        if (visible <= 0.002f) return
         val count = min(previewApps.size, HomeLayout.COLUMNS * HomeLayout.ROWS)
-        val layer = canvas.saveLayerAlpha(
-            0f, 0f, canvas.width.toFloat(), canvas.height.toFloat(),
-            (visible.coerceIn(0f, 1f) * 255f).toInt(),
-        )
-        if (shift != 0f) canvas.translate(0f, shift)
+        val w = geo.widthPx
+        val h = geo.heightPx
+        val alpha: Float
+        if (entranceMs >= 0L) {
+            HomeMotion.iconEntrance(homeIconEffect, entranceMs, iconDurationMs(), homeIconTravelPercent, iconPose)
+            alpha = (iconPose.alpha * visible.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+        } else {
+            alpha = visible.coerceIn(0f, 1f)
+        }
+        if (alpha <= 0.002f) return
+        val layer = if (alpha < 0.999f) {
+            canvas.saveLayerAlpha(0f, 0f, w, h, (alpha * 255f).toInt())
+        } else {
+            canvas.save()
+        }
+        if (entranceMs >= 0L) {
+            canvas.rotate(iconPose.rotationDeg, w / 2f, h / 2f)
+            canvas.scale(iconPose.scale, iconPose.scale, w / 2f, h / 2f)
+        } else if (shift != 0f) {
+            canvas.translate(0f, shift)
+        }
         text.typeface = sansMedium
         text.textSize = HomeLayout.ICON_TEXT_SP * scaled * uiScale
         text.letterSpacing = 0f
         text.textAlign = Paint.Align.CENTER
-        text.color = HomeLayout.LABEL_COLOR_DARK_WP
+        text.color = HomeLayout.labelColorFor(isBrightBackdrop())
         text.setShadowLayer(
             HomeLayout.LABEL_SHADOW_RADIUS_DP * geo.density, 0f, 0f, HomeLayout.LABEL_SHADOW_COLOR,
         )
-        val w = canvas.width.toFloat()
-        val h = canvas.height.toFloat()
-        val phase = iconPhase(count)
+        text.getFontMetrics(labelMetrics)
         for (index in 0 until count) {
-            val left = geo.cellIconLeftPx(index)
-            val top = geo.cellIconTopPx(index)
-            val label = homeIcons.getOrNull(index)?.label ?: previewApps[index].label
-            text.getFontMetrics(labelMetrics)
-            val labelX = left + geo.iconSizePx / 2f
+            val labelX = geo.cellIconLeftPx(index) + geo.iconSizePx / 2f
             val labelY = geo.cellLabelTopPx(index) - labelMetrics.ascent
-            if (entranceMs < 0L) {
-                drawAppIcon(canvas, index, labelX, top + geo.iconSizePx / 2f, geo.iconSizePx)
-                canvas.drawText(label, labelX, labelY, text)
-                continue
-            }
-            HomeMotion.iconEntrance(
-                homeIconEffect, index, count, entranceMs,
-                phase.first, phase.second, homeIconTravelPercent, iconPose,
-            )
-            val save = canvas.save()
-            canvas.translate(iconPose.x * w, iconPose.y * h)
-            canvas.scale(iconPose.scale, iconPose.scale, labelX, top + geo.iconSizePx / 2f)
-            if (iconPose.rotationDeg != 0f) {
-                canvas.rotate(iconPose.rotationDeg, labelX, top + geo.iconSizePx / 2f)
-            }
-            val alphaLayer = canvas.saveLayerAlpha(
-                0f, 0f, w, h, (iconPose.alpha.coerceIn(0f, 1f) * 255f).toInt(),
-            )
-            drawAppIcon(canvas, index, labelX, top + geo.iconSizePx / 2f, geo.iconSizePx)
+            val label = homeIcons.getOrNull(index)?.label ?: previewApps[index].label
+            drawAppIcon(canvas, index, labelX, geo.cellIconTopPx(index) + geo.iconSizePx / 2f, geo.iconSizePx)
             canvas.drawText(label, labelX, labelY, text)
-            canvas.restoreToCount(alphaLayer)
-            canvas.restoreToCount(save)
         }
         text.clearShadowLayer()
         canvas.restoreToCount(layer)
     }
 
-    /**
-     * 图标入场已播时长；不在进桌面边返回 -1（按静态画）。
-     *
-     * 拖动期把整轨进度折算成毫秒，与播放期同一条求值曲线。
-     */
     private fun iconEntranceElapsedMs(): Long {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
-        if (effEdge != TransitionEdge.LOCK_TO_HOME && effEdge != TransitionEdge.AOD_TO_HOME) return -1L
-        val effT = if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t
-        val total = edgeMsFor(effEdge)
-        return (effT.coerceIn(0f, 1f) * total).toLong()
+        val effEdge = (if (scrubP >= 0f) scrubEdge else edge) ?: return -1L
+        val entering = effEdge.to == SceneState.HOME
+        if (!entering && effEdge.from != SceneState.HOME) return -1L
+        val effT = if (scrubP >= 0f) scrubT else t
+        val elapsed = effT.coerceIn(0f, 1f) * edgeMsFor(effEdge)
+        val duration = iconDurationMs()
+        val shownMs = if (entering) elapsed else duration - elapsed
+        return kotlin.math.ceil(shownMs.coerceIn(0f, duration)).toLong()
+    }
+
+    private fun iconDurationMs(): Float {
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        return if (effEdge == null) homeIconDurationMs else min(homeIconDurationMs, edgeMsFor(effEdge).toFloat())
     }
 
     private val iconPose = IconEntranceState()
 
-    /**
-     * 图标入场相位：期望节奏超出边长时等比压缩，保证末位在边结束前落位。
-     *
-     * 边长取与播放进度同一个来源，避免两处用不同分母。
-     */
-    private fun iconPhase(count: Int): Pair<Float, Float> {
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
-        val edgeMs = if (effEdge == null) -1L else edgeMsFor(effEdge)
-        val fitted = IconPhaseFit.fit(edgeMs, count, homeIconDurationMs, homeIconStaggerMs)
-        logIconPhase(effEdge, edgeMs, count, fitted)
-        return fitted
-    }
-
-    private var iconPhaseLogKey: String? = null
-
-    /** 相位压缩诊断：只在边长或配置变化时打一条，逐帧不刷屏。 */
-    private fun logIconPhase(
-        edge: TransitionEdge?,
-        edgeMs: Long,
-        count: Int,
-        fitted: Pair<Float, Float>,
-    ) {
-        val key = "${edge?.name}|$edgeMs|$count|$homeIconDurationMs|$homeIconStaggerMs"
-        if (key == iconPhaseLogKey) return
-        iconPhaseLogKey = key
-        Lg.i(
-            TAG,
-            "icon-phase edge=${edge?.name} edgeMs=$edgeMs count=$count" +
-                " want=${"%.1f".format(homeIconDurationMs)}/${"%.1f".format(homeIconStaggerMs)}" +
-                " fit=${"%.1f".format(fitted.first)}/${"%.2f".format(fitted.second)}" +
-                " need=${"%.1f".format(IconPhaseFit.neededMs(count, homeIconDurationMs, homeIconStaggerMs))}" +
-                " compressed=${IconPhaseFit.compressed(edgeMs, count, homeIconDurationMs, homeIconStaggerMs)}",
-        )
-    }
+    /** 日志专用姿态实例：避免读绘制实例时因调用次序拿到上一帧的值。 */
+    private val iconLogPose = IconEntranceState()
 
     private fun drawAppIcon(canvas: Canvas, index: Int, cx: Float, cy: Float, size: Float) {
         val icon = homeIcons.getOrNull(index)
@@ -2668,7 +3621,7 @@ class AodPreviewView @JvmOverloads constructor(
         val radius = geo.hotseatRadiusPx
         fill.style = Paint.Style.FILL
         fill.shader = null
-        fill.color = HomeLayout.HOTSEAT_FILL_DARK_WP
+        fill.color = HomeLayout.hotseatFillFor(isBrightBackdrop())
         canvas.drawRoundRect(r(left, top, right, bottom), radius, radius, fill)
         stroke.style = Paint.Style.STROKE
         stroke.strokeWidth = HomeLayout.HOTSEAT_STROKE_PX * uiScale
@@ -2757,7 +3710,15 @@ class AodPreviewView @JvmOverloads constructor(
     private fun lerpColor(a: Int, b: Int, t: Float): Int = SceneSkyMath.lerpColor(a, b, t)
 
     private fun drawWallpaperBackground(canvas: Canvas, w: Float, h: Float, scrim: Float): Boolean {
-        val bitmap = backdropSource() ?: return false
+        val effEdge = if (scrubP >= 0f) scrubEdge else edge
+        val effT = if (scrubP >= 0f) scrubT else t
+        val picked = backdropSource() ?: return false
+        // 系统壁纸在边内从源态那张起步，目标态另一张由 drawTargetWallpaper 交叉淡入。
+        val bitmap = if (effEdge != null && (picked === wallpaper || picked === homeWallpaper)) {
+            wallpaperOf(effEdge.from) ?: picked
+        } else {
+            picked
+        }
         logBackdrop("plain", bitmap)
         fill.style = Paint.Style.FILL
         fill.shader = null
@@ -2775,9 +3736,7 @@ class AodPreviewView @JvmOverloads constructor(
         val box = BackdropFit.coverRect(w, h, bitmap.width, bitmap.height, zoom) ?: return false
         dst.set(box[0], box[1], box[2], box[3])
         src.set(0, 0, bitmap.width, bitmap.height)
-        val effEdge = if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge
-        val effT = if (scrubP >= 0f) SceneTimeline.localT(scrubP) else t
-        val layer = requestEffectLayer(bitmap, w, h)
+        val layer = if (bitmap === wallpaper) requestEffectLayer(bitmap, w, h) else null
         val visibility = EffectOverlayPolicy.visibilityAt(scene, effEdge, effT)
         canvas.drawBitmap(bitmap, src, dst, fill)
         val layerBox = layer?.let { BackdropFit.coverRect(w, h, it.width, it.height, zoom) }
@@ -2788,6 +3747,7 @@ class AodPreviewView @JvmOverloads constructor(
             canvas.drawBitmap(layer, src, dst, iconPaint)
             iconPaint.alpha = 255
         }
+        drawTargetWallpaper(canvas, w, h, zoom, 0f, 0f, bitmap)
         fill.color = Color.argb((scrim.coerceIn(0f, 1f) * 255f).toInt(), 0, 0, 0)
         canvas.drawRect(0f, 0f, w, h, fill)
         return true
@@ -2816,6 +3776,313 @@ class AodPreviewView @JvmOverloads constructor(
         if (layer != null && EffectOverlayPolicy.drawable(visibility)) {
             drawBitmapCover(canvas, layer, w, h, wallpaperZoom(), 0f, 0f, visibility)
         }
+        drawTargetWallpaper(canvas, w, h, wallpaperZoom(), 0f, 0f, backdrop)
+    }
+
+    /** 景深视差选中且视图可见时才监听陀螺仪；其余情况立即注销并归零。 */
+    private fun syncDepthSensor() {
+        val want = isAttachedToWindow && rasterWindowVisible &&
+            lockSpecialEffect == EffectCatalog.LOCK_SP_DEPTH_3D
+        if (!want) {
+            stopDepthSensor()
+            return
+        }
+        if (depthSensorOn) return
+        val gyro = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        if (gyro == null) {
+            Log.w(TAG, "depth-sensor unavailable")
+            return
+        }
+        depthSensorOn = true
+        depthParallax.reset()
+        depthLogAtMs = 0L
+        sensorManager?.registerListener(depthGyroListener, gyro, SensorManager.SENSOR_DELAY_GAME)
+        Log.d(TAG, "depth-sensor on sp=$lockSpecialEffect")
+    }
+
+    private fun stopDepthSensor() {
+        if (depthSensorOn) {
+            sensorManager?.unregisterListener(depthGyroListener)
+            depthSensorOn = false
+            Log.d(TAG, "depth-sensor off")
+        }
+        if (depthTickScheduled) {
+            Choreographer.getInstance().removeFrameCallback(depthTick)
+            depthTickScheduled = false
+        }
+        depthLastTickNanos = 0L
+        depthDragging = false
+        depthParallax.reset()
+    }
+
+    private fun scheduleDepthTick() {
+        if (depthTickScheduled) return
+        depthTickScheduled = true
+        Choreographer.getInstance().postFrameCallback(depthTick)
+    }
+
+    /** 光栅选中且视图挂载可见时才监听陀螺仪；其余情况立即注销并归零。 */
+    private fun syncRasterSensor() {
+        val want = isAttachedToWindow && rasterWindowVisible &&
+            lockSpecialEffect == EffectCatalog.LOCK_SP_LENTICULAR
+        if (!want) {
+            stopRasterSensor()
+            return
+        }
+        if (rasterSensorOn) return
+        val gyro = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        if (gyro == null) {
+            Log.w(TAG, "raster-sensor unavailable")
+            return
+        }
+        rasterSensorOn = true
+        rasterIntegrator.reset()
+        rasterMapper.reset()
+        rasterMapper.gain = lockSpecialGyroGain
+        rasterProgress = RasterRotationMotion.shaderProgress(0f)
+        rasterLogAtMs = 0L
+        sensorManager?.registerListener(rasterGyroListener, gyro, SensorManager.SENSOR_DELAY_GAME)
+        Log.d(TAG, "raster-sensor on sp=$lockSpecialEffect gain=${rasterMapper.gain}")
+    }
+
+    private fun stopRasterSensor() {
+        if (rasterSensorOn) {
+            sensorManager?.unregisterListener(rasterGyroListener)
+            rasterSensorOn = false
+            Log.d(TAG, "raster-sensor off")
+        }
+        removeCallbacks(rasterSettle)
+        rasterMoving = false
+        rasterProgress = RasterRotationMotion.shaderProgress(0f)
+        if (lockSpecialEffect != EffectCatalog.LOCK_SP_LENTICULAR) releaseRasterMedia()
+    }
+
+    /** 光栅 A/B 素材按版次解码缓存：只在效果层构建线程里取。 */    private fun rasterMediaBitmaps(
+        version: Int,
+        media: RasterMediaSlots.Media?,
+    ): Pair<Bitmap?, Bitmap?> = synchronized(rasterMediaLock) {
+        if (version == rasterMediaVersion) return rasterMediaA to rasterMediaB
+        rasterMediaA?.recycle()
+        rasterMediaB?.recycle()
+        rasterMediaA = RasterMediaRepository.decode(media?.img1)
+        rasterMediaB = RasterMediaRepository.decode(media?.img2)
+        rasterMediaVersion = version
+        rasterMediaA to rasterMediaB
+    }
+
+    /** 换走光栅时放掉素材缓存；不在渲染线程里强制回收，避免用到在途位图。 */
+    private fun releaseRasterMedia() {
+        synchronized(rasterMediaLock) {
+            rasterMediaA = null
+            rasterMediaB = null
+            rasterMediaVersion = Int.MIN_VALUE
+        }
+    }
+
+    /** 液态 Q 弹：按下冲量、单指拖动跟手、双指开合推拉；液态生效时消费手势。 */
+    private fun handleSpringTouch(event: MotionEvent): Boolean {
+        if (lockSpecialEffect != EffectCatalog.LOCK_SP_LIQUID) return false
+        val w = phoneRect.width()
+        val h = phoneRect.height()
+        if (w < 4f || h < 4f) return false
+        val lattice = ensureSpringLattice(w.toInt(), h.toInt())
+        val speed = springSpeed()
+        val localX = event.x - phoneRect.left
+        val localY = event.y - phoneRect.top
+        val nx = (localX / w).coerceIn(0f, 1f) * 2f - 1f
+        val ny = 1f - (localY / h).coerceIn(0f, 1f) * 2f
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                springLastX = localX
+                springLastY = localY
+                springPinchSpan = 0f
+                lattice.touch(
+                    nx, ny,
+                    SpringLattice.TOUCH_IMPULSE_X * speed,
+                    SpringLattice.TOUCH_IMPULSE_Y * speed,
+                )
+                ensureSpringTapRipple().tap(
+                    (localX / w).coerceIn(0f, 1f),
+                    (localY / h).coerceIn(0f, 1f),
+                )
+                bumpSpring()
+                val now = SystemClock.uptimeMillis()
+                if (now - springLogAtMs >= 1_000L) {
+                    springLogAtMs = now
+                    Log.d(TAG, "spring-touch x=$localX y=$localY speed=$speed")
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> springPinchSpan = springSpan(event)
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount >= 2) {
+                    val span = springSpan(event)
+                    if (springPinchSpan > 1f && span > 1f) {
+                        val amount = ((span - springPinchSpan) / springPinchSpan).coerceIn(-0.2f, 0.2f)
+                        if (abs(amount) > 0.002f) {
+                            val cx = (event.getX(0) + event.getX(1)) * 0.5f - phoneRect.left
+                            val cy = (event.getY(0) + event.getY(1)) * 0.5f - phoneRect.top
+                            lattice.pinch(
+                                (cx / w).coerceIn(0f, 1f) * 2f - 1f,
+                                1f - (cy / h).coerceIn(0f, 1f) * 2f,
+                                amount,
+                                speed,
+                            )
+                        }
+                    }
+                    springPinchSpan = span
+                } else {
+                    val dx = (localX - springLastX) / w * 2f
+                    val dy = -(localY - springLastY) / h * 2f
+                    if (abs(dx) + abs(dy) > 1e-5f) lattice.drag(nx, ny, dx, dy, speed)
+                    springLastX = localX
+                    springLastY = localY
+                }
+                bumpSpring()
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // 抬起的手指可能是 0 号：拖动基准换到仍在屏上的手指，下一段 MOVE 不吃进累计位移。
+                val keep = if (event.actionIndex == 0) 1 else 0
+                if (keep < event.pointerCount) {
+                    springLastX = event.getX(keep) - phoneRect.left
+                    springLastY = event.getY(keep) - phoneRect.top
+                }
+                springPinchSpan = 0f
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> springPinchSpan = 0f
+            else -> return false
+        }
+        return true
+    }
+
+    private var springLastX = 0f
+    private var springLastY = 0f
+    private var springPinchSpan = 0f
+    private var springSpeedCache = 1f
+    private var springSpeedReadAt = 0L
+
+    private fun springSpan(event: MotionEvent): Float {
+        if (event.pointerCount < 2) return 0f
+        val dx = event.getX(0) - event.getX(1)
+        val dy = event.getY(0) - event.getY(1)
+        return kotlin.math.sqrt(dx * dx + dy * dy)
+    }
+
+    /** 液态速度滑杆：预览与 hook 同读一个键，1s 惰性缓存。 */
+    private fun springSpeed(): Float {
+        val now = SystemClock.uptimeMillis()
+        if (now - springSpeedReadAt < 1_000L) return springSpeedCache
+        springSpeedReadAt = now
+        springSpeedCache = runCatching {
+            EffectConfigStore.read(context).param(EffectParams.LOCK_SP_SPEED).coerceIn(0.2f, 3f)
+        }.getOrDefault(springSpeedCache)
+        return springSpeedCache
+    }
+
+    private fun bumpSpring() {
+        springFrame++
+        springLastNanos = 0L
+        scheduleSpring()
+        invalidate()
+    }
+
+    private fun scheduleSpring() {
+        if (springScheduled) return
+        springScheduled = true
+        Choreographer.getInstance().postFrameCallback(springTick)
+    }
+
+    private fun ensureSpringLattice(w: Int, h: Int): SpringLattice {
+        val current = springLattice
+        if (current != null && springWidth == w && springHeight == h) return current
+        val lattice = SpringLattice(w, h)
+        springLattice = lattice
+        springWidth = w
+        springHeight = h
+        springFrame = 0
+        springTapRipple?.reset()
+        return lattice
+    }
+
+    private fun ensureSpringTapRipple(): TapRipple {
+        val current = springTapRipple
+        if (current != null) return current
+        val created = TapRipple()
+        springTapRipple = created
+        return created
+    }
+
+    /** 弹簧格子与触摸涟漪合成一个位移场：涟漪按原版焦散法线方向折射。 */
+    private fun springField(lattice: SpringLattice, base: Bitmap): LiquidEffectMath.Field {
+        val snapshot = lattice.snapshot()
+        val taps = springTapRipple?.taps() ?: emptyList()
+        if (taps.isEmpty()) return snapshot
+        val ratio = base.width.toFloat() / base.height.toFloat()
+        val normals = ensureSpringNormals(base)
+        val ripple = if (normals != null) {
+            LiquidEffectMath.tapFieldWithNormals(normals, base.width, base.height, taps, ratio)
+        } else {
+            LiquidEffectMath.tapField(taps, ratio)
+        }
+        val tmp = FloatArray(2)
+        return LiquidEffectMath.Field { u, v, out ->
+            snapshot.displacementAt(u, v, out)
+            ripple.displacementAt(u, v, tmp)
+            out[0] += tmp[0]
+            out[1] += tmp[1]
+        }
+    }
+
+    /** 预览当前面生效的特殊效果强度：液态效果按减弱开关打折，其余原样。 */
+    private fun effectiveSpecialIntensity(): Float = GlassWeakPolicy.intensity(
+        scene, lockSpecialEffect, lockSpecialIntensity, aodGlassWeak, lockGlassWeak,
+    )
+
+    /** 预览效果层的焦散法线场，按底图身份+尺寸+强度缓存一次（在扭曲线程内调用）。 */
+    private fun ensureSpringNormals(base: Bitmap): FloatArray? {
+        val intensity = effectiveSpecialIntensity()
+        val key = "${System.identityHashCode(base)}|${base.width}x${base.height}|$intensity"
+        if (key == springNormalKey) return springNormalField
+        val field = try {
+            LiquidEffectRenderer.normalField(base.width, base.height, intensity, 0f)
+        } catch (t: Throwable) {
+            null
+        }
+        springNormalField = field
+        springNormalKey = key
+        return field
+    }
+
+    /** 液态触摸：静态液态图只合成一次，触摸期只对缓存图做位移重采样。 */
+    private fun liquidFrame(): Bitmap? {
+        val static = effectLayer ?: return null
+        if (static.isRecycled) return null
+        val identity = System.identityHashCode(static)
+        val key = "$identity|f=$springFrame"
+        val cached = liquidWarpLayer
+        if (key == liquidWarpKey && cached != null && !cached.isRecycled) return cached
+        if (!liquidWarpBusy) {
+            val lattice = springLattice
+            if (lattice != null) {
+                liquidWarpBusy = true
+                Thread({
+                    val out = LiquidEffectRenderer.warp(static, springField(lattice, static))
+                    post {
+                        liquidWarpBusy = false
+                        if (out != null) {
+                            liquidWarpLayer?.recycle()
+                            liquidWarpLayer = out
+                            liquidWarpKey = key
+                            invalidate()
+                        }
+                    }
+                }, "aod-liquid-warp").apply { isDaemon = true }.start()
+            }
+        }
+        return if (liquidWarpKey.startsWith("$identity|") && cached != null && !cached.isRecycled) {
+            cached
+        } else {
+            static
+        }
     }
 
     /** 效果参数一变就按当前预览尺寸预热，不等切到锁屏才构建。 */
@@ -2827,11 +4094,44 @@ class AodPreviewView @JvmOverloads constructor(
         val bitmap = backdropSource() ?: return
         logBackdrop("warm", bitmap)
         requestEffectLayer(bitmap, pw, ph)
+        if (lockSpecialEffect == EffectCatalog.LOCK_SP_BOKEH ||
+            lockSpecialEffect == EffectCatalog.LOCK_SP_DEPTH_3D
+        ) {
+            requestSubjectLayer(pw, ph)
+        }
     }
 
     /**
-     * 取当前效果处理后的整屏壁纸：贴图类做法线折射，模糊/景深走各自管线。
+     * 液态效果区掩码：与原版 area=2 同口径取主体抠图，按底图身份缓存。
      *
+     * 只在效果层构建线程调用；失败按同一键缓存空值，换底图才重跑。
+     */
+    private fun liquidMaskFor(bitmap: Bitmap, w: Int, h: Int): SubjectMask? {
+        val key = "${System.identityHashCode(bitmap)}:${bitmap.width}x${bitmap.height}:${w}x$h"
+        if (key == liquidMaskKey) return liquidMaskCache
+        AiunitMattingSource.ensureInstalled(context)
+        if (!SubjectMaskProvider.installed()) {
+            Lg.i(TAG, "liquid mask skipped: source absent")
+            liquidMaskKey = key
+            liquidMaskCache = null
+            return null
+        }
+        val mask = runCatching { SubjectMaskProvider.maskFor(bitmap, w, h) }.getOrElse {
+            Lg.w(TAG, "liquid mask failed ${it.javaClass.simpleName}:${it.message}")
+            null
+        }
+        liquidMaskKey = key
+        liquidMaskCache = mask
+        if (mask != null) {
+            Lg.i(TAG, "liquid mask ready ${mask.width}x${mask.height} coverage=${"%.3f".format(mask.coverage())}")
+        }
+        return mask
+    }
+
+    /**
+     * 取当前效果处理后的整屏壁纸：贴图类做法线折射，模糊走糊底管线。
+     *
+     * 景深不在此列：主体层要压在时钟之上，走 [requestSubjectLayer]。
      * 处理放后台线程，首帧先用原壁纸，算好再刷一次。
      */
     private fun requestEffectLayer(bitmap: Bitmap, w: Float, h: Float): Bitmap? {
@@ -2840,61 +4140,120 @@ class AodPreviewView @JvmOverloads constructor(
         val meizu = MeizuGlassRenderer.kindOf(wp)
         val textured = EffectTextureCatalog.hasTexture(wp)
         val blurred = wp == EffectCatalog.LOCK_WP_BLUR
-        val depth = sp == EffectCatalog.LOCK_SP_BOKEH
-        if (meizu == null && !textured && !blurred && !depth) return null
+        val liquid = sp == EffectCatalog.LOCK_SP_LIQUID
+        val raster = sp == EffectCatalog.LOCK_SP_LENTICULAR
+        val flash = sp == EffectCatalog.LOCK_SP_FLASH_CARD ||
+            sp == EffectCatalog.LOCK_SP_FLASH_CARD_D2 ||
+            sp == EffectCatalog.LOCK_SP_FLASH_CARD_D3 ||
+            sp == EffectCatalog.LOCK_SP_FLASH_CARD_D4 ||
+            sp == EffectCatalog.LOCK_SP_FLASH_CARD_D5
+        if (meizu == null && !textured && !blurred && !liquid && !raster && !flash) return null
+        if (!liquid && liquidWarpLayer != null) {
+            liquidWarpLayer?.recycle()
+            liquidWarpLayer = null
+            liquidWarpKey = ""
+        }
         val size = EffectOverlayPolicy.targetSize(w.toInt(), h.toInt())
         val tw = size[0].coerceAtLeast(1)
         val th = size[1].coerceAtLeast(1)
-        val intensity = lockWallpaperIntensity
-        val key = "$wp|$sp|$intensity|$tw|$th|${bitmap.width}x${bitmap.height}|${System.identityHashCode(bitmap)}"
-        if (key == effectLayerKey) return effectLayer
-        if (effectLoading) return effectLayer
+        val wpIntensity = lockWallpaperIntensity
+        val wpBlur = lockWallpaperBlur
+        // 液态效果按预览当前面（息屏/锁屏）套减弱开关，与真机两侧同口径。
+        val spIntensity = effectiveSpecialIntensity()
+        val rasterP = rasterProgress
+        val rasterMedia = if (raster) RasterMediaRepository.read(context) else null
+        val rasterVersion = RasterMediaSlots.identity(rasterMedia)
+        val rasterLowQuality = rasterMoving
+        val key = "$wp|$sp|$wpIntensity|$wpBlur|$spIntensity|$tw|$th|${bitmap.width}x${bitmap.height}|${System.identityHashCode(bitmap)}" +
+            when {
+                raster -> "|r=${rasterP.mix},${rasterP.alpha},${rasterP.direction}|m=$rasterVersion|lq=${if (rasterLowQuality) 1 else 0}"
+                else -> ""
+            }
+        if (key == effectLayerKey) return if (liquid) liquidFrame() ?: effectLayer else effectLayer
+        if (effectLoading) return if (liquid) liquidFrame() ?: effectLayer else effectLayer
         effectLoading = true
-        Lg.i(TAG, "effect layer build wp=$wp sp=$sp size=${tw}x$th")
+        Lg.i(
+            TAG,
+            "effect layer build wp=$wp sp=$sp wpI=$wpIntensity wpB=$wpBlur spI=$spIntensity " +
+                "media=${if (rasterMedia == null) 0 else if (rasterMedia.hasPair) 2 else if (!rasterMedia.img1.isNullOrEmpty()) 1 else 0} " +
+                "spring=$springFrame lowQ=$rasterLowQuality size=${tw}x$th",
+        )
         val assets = context.assets
         Thread({
             var fail: Throwable? = null
             val out = runCatching {
                 val base = Bitmap.createScaledBitmap(bitmap, tw, th, true)
-                val result = when {
+                // 壁纸效果先出底，特殊效果再压上去：双槽选中时与 hook 一样两层都画。
+                val wallBase = when {
                     meizu != null -> {
-                        val gray = if (meizu == MeizuGlassRenderer.FOG) {
-                            EffectTextureRenderer.decode(assets, "effect/meizu/fog.png")
-                        } else {
-                            null
-                        }
-                        val rendered = MeizuGlassRenderer.render(base, meizu, tw, th, intensity, gray, gray)
-                        gray?.recycle()
-                        rendered ?: base
+                        val fog = if (meizu == MeizuGlassRenderer.FOG) MeizuGlassRenderer.fogTextures() else null
+                        MeizuGlassRenderer.render(base, meizu, tw, th, wpIntensity, fog?.first, fog?.second) ?: base
                     }
                     textured -> {
                         val spec = EffectTextureCatalog.find(wp)!!
                         val normal = EffectTextureRenderer.decode(assets, spec.texturePath)
                         if (normal == null) base else {
-                            // 该效果普通档需背景模糊时先糊底图，再折射+叠玻璃（系统 step/radius 真值）
-                            val backdrop = if (EffectTextureCatalog.needsBlur(spec, false)) {
-                                AodBitmap.blur(base, spec.blurStep, spec.blurRadius)
+                            // 0 档沿用普通组；滑杆 >0 切原版 `.Blur` 参数组，半径按滑杆比例放大
+                            val backdrop = if (EffectTextureCatalog.needsBlurAt(spec, wpBlur)) {
+                                AodBitmap.blurGaussian(
+                                    base,
+                                    EffectTextureCatalog.blurStep(spec, wpBlur),
+                                    EffectTextureCatalog.blurRadius(spec, wpBlur),
+                                    tw.toFloat() / bitmap.width,
+                                )
                             } else {
                                 base
                             }
-                            val refracted = EffectTextureRenderer.refract(backdrop, normal, spec, tw, th, false)
-                            val overlay = EffectTextureRenderer.render(normal, spec, tw, th, false)
-                            val canvas = Canvas(refracted)
-                            EffectTextureRenderer.draw(canvas, overlay, tw.toFloat(), th.toFloat())
-                            overlay.recycle()
+                            val composed = EffectTextureRenderer.compose(
+                                backdrop, normal, spec, tw, th,
+                                EffectTextureCatalog.usesBlurVariant(spec, wpBlur),
+                            )
                             normal.recycle()
                             if (backdrop !== base) backdrop.recycle()
-                            refracted
+                            composed
                         }
                     }
-                    depth -> TiltShiftRenderer.render(base, tw, th)
-                    else -> TiltShiftRenderer.blurred(base, 18f).let { full ->
+                    blurred -> TiltShiftRenderer.blurred(base, 18f).let { full ->
                         val outB = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
                         Canvas(outB).drawBitmap(full, null, android.graphics.RectF(0f, 0f, tw.toFloat(), th.toFloat()), null)
                         full.recycle()
                         outB
                     }
+                    else -> base
                 }
+                val result = when {
+                    liquid -> LiquidEffectRenderer.render(
+                        wallBase, tw, th, spIntensity,
+                        mask = liquidMaskFor(wallBase, tw, th),
+                    ) ?: wallBase
+                    raster -> {
+                        val (mediaA, mediaB) = rasterMediaBitmaps(rasterVersion, rasterMedia)
+                        val source = mediaA ?: wallBase
+                        RasterEffectRenderer.render(
+                            source, tw, th, spIntensity,
+                            progress = rasterP.mix,
+                            alpha = rasterP.alpha,
+                            sourceB = mediaB,
+                            progressA = rasterP.alpha,
+                            direction = rasterP.direction,
+                            deriveSecond = mediaA == null,
+                            lowQuality = rasterLowQuality,
+                        ) ?: source
+                    }
+                    flash -> when (sp) {
+                        EffectCatalog.LOCK_SP_FLASH_CARD_D2 ->
+                            FlashCardEffectRenderer.renderD2(wallBase, tw, th, spIntensity) ?: wallBase
+                        EffectCatalog.LOCK_SP_FLASH_CARD_D3 ->
+                            FlashCardEffectRenderer.renderD3(wallBase, tw, th, spIntensity) ?: wallBase
+                        EffectCatalog.LOCK_SP_FLASH_CARD_D4 ->
+                            FlashCardEffectRenderer.renderD4(wallBase, tw, th, spIntensity) ?: wallBase
+                        EffectCatalog.LOCK_SP_FLASH_CARD_D5 ->
+                            FlashCardEffectRenderer.renderD5(wallBase, tw, th, spIntensity) ?: wallBase
+                        else -> FlashCardEffectRenderer.render(wallBase, tw, th, spIntensity) ?: wallBase
+                    }
+                    else -> wallBase
+                }
+                if (result !== wallBase && wallBase !== base) wallBase.recycle()
                 if (result !== base) base.recycle()
                 result
             }.getOrElse {
@@ -2904,7 +4263,7 @@ class AodPreviewView @JvmOverloads constructor(
             post {
                 effectLoading = false
                 if (out != null) {
-                    effectLayer?.recycle()
+                    if (!liquid) effectLayer?.recycle()
                     effectLayer = out
                     effectLayerKey = key
                     Lg.i(TAG, "effect layer ready wp=$wp sp=$sp")
@@ -2914,7 +4273,60 @@ class AodPreviewView @JvmOverloads constructor(
                 invalidate()
             }
         }, "aod-effect-layer").apply { isDaemon = true }.start()
-        return effectLayer
+        return if (liquid) liquidFrame() ?: effectLayer else effectLayer
+    }
+
+    /**
+     * 景深主体层：抠出主体后叠在时钟之上。
+     *
+     * 掩码来源未接入时不画（不拿移轴糊化冒充），只按底图身份记一条原因。
+     */
+    private fun requestSubjectLayer(w: Float, h: Float): Bitmap? {
+        val bitmap = backdropSource() ?: return null
+        val size = EffectOverlayPolicy.targetSize(w.toInt(), h.toInt())
+        val tw = size[0].coerceAtLeast(1)
+        val th = size[1].coerceAtLeast(1)
+        val key = "$tw|$th|${bitmap.width}x${bitmap.height}|${System.identityHashCode(bitmap)}"
+        if (key == subjectLayerKey) return subjectLayer
+        if (key == subjectFailKey && SystemClock.uptimeMillis() - subjectFailAt < SUBJECT_RETRY_MS) {
+            return null
+        }
+        if (subjectLoading) return null
+        AiunitMattingSource.ensureInstalled(context)
+        if (!SubjectMaskProvider.installed()) {
+            if (key != subjectWarnKey) {
+                subjectWarnKey = key
+                Lg.i(TAG, "subject layer skipped: mask source absent ${tw}x$th")
+            }
+            return null
+        }
+        subjectLoading = true
+        Thread({
+            var fail: Throwable? = null
+            val out = runCatching {
+                val mask = SubjectMaskProvider.maskFor(bitmap, tw, th) ?: return@runCatching null
+                SubjectLayerRenderer.render(bitmap, tw, th, mask)
+            }.getOrElse {
+                fail = it
+                null
+            }
+            post {
+                subjectLoading = false
+                if (out != null) {
+                    subjectFailKey = ""
+                    subjectLayer?.recycle()
+                    subjectLayer = out
+                    subjectLayerKey = key
+                    Lg.i(TAG, "subject layer ready ${tw}x$th")
+                } else {
+                    subjectFailKey = key
+                    subjectFailAt = SystemClock.uptimeMillis()
+                    Lg.w(TAG, "subject layer failed ${tw}x$th err=${fail?.javaClass?.simpleName}:${fail?.message}")
+                }
+                invalidate()
+            }
+        }, "aod-subject-layer").apply { isDaemon = true }.start()
+        return subjectLayer
     }
 
     private fun radial(canvas: Canvas, cx: Float, cy: Float, radius: Float, center: Int, edge: Int) {
@@ -2931,28 +4343,21 @@ class AodPreviewView @JvmOverloads constructor(
 
     private fun refreshTime() {
         val now = LocalDateTime.now()
-        timeText = if (android.text.format.DateFormat.is24HourFormat(context)) {
-            String.format("%02d:%02d", now.hour, now.minute)
-        } else {
-            val hour = now.hour % 12
-            String.format("%d:%02d", if (hour == 0) 12 else hour, now.minute)
-        }
-        val weekday = when (now.dayOfWeek.value) {
-            1 -> "周一"
-            2 -> "周二"
-            3 -> "周三"
-            4 -> "周四"
-            5 -> "周五"
-            6 -> "周六"
-            else -> "周日"
-        }
-        dateText = "${now.monthValue}月${now.dayOfMonth}日 $weekday"
+        timeText = ClockText.time(now, android.text.format.DateFormat.is24HourFormat(context))
+        dateText = ClockText.date(now)
     }
 
     private fun scheduleMinuteTick() {
         removeCallbacks(minuteTick)
         val delay = 60_000L - System.currentTimeMillis() % 60_000L
         postDelayed(minuteTick, delay)
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        rasterWindowVisible = visibility == VISIBLE
+        syncRasterSensor()
+        syncDepthSensor()
     }
 
     override fun onAttachedToWindow() {
@@ -2964,6 +4369,8 @@ class AodPreviewView @JvmOverloads constructor(
         refreshTime()
         scheduleMinuteTick()
         syncMotionTick()
+        syncRasterSensor()
+        syncDepthSensor()
     }
 
     override fun onDetachedFromWindow() {
@@ -2990,7 +4397,34 @@ class AodPreviewView @JvmOverloads constructor(
         revealCache?.recycle()
         revealCache = null
         revealCacheKey = null
+        stopRasterSensor()
+        stopDepthSensor()
+        removeCallbacks(rasterSettle)
+        if (springScheduled) {
+            Choreographer.getInstance().removeFrameCallback(springTick)
+            springScheduled = false
+        }
+        springLattice = null
+        liquidWarpLayer?.recycle()
+        liquidWarpLayer = null
+        liquidWarpKey = ""
         super.onDetachedFromWindow()
+    }
+
+    private var batteryPercentCache: Int? = null
+    private var batteryCheckedAtMs = 0L
+
+    /** 电量按 15s TTL 惰性读：静止期只在分钟刷新或重绘时取一次。 */
+    private fun batteryPercent(): Int? {
+        val now = SystemClock.uptimeMillis()
+        if (now - batteryCheckedAtMs < 15_000L) return batteryPercentCache
+        batteryCheckedAtMs = now
+        batteryPercentCache = runCatching {
+            context.getSystemService(BatteryManager::class.java)
+                ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                ?.takeIf { it in 0..100 }
+        }.getOrNull()
+        return batteryPercentCache
     }
 
     /** 场景底图一次性后台解码，缺资源时回退程序化天空。 */
@@ -3052,9 +4486,27 @@ class AodPreviewView @JvmOverloads constructor(
         const val TAG = "AodPreview"
         const val PREVIEW_ASPECT = com.coloros16.liquidglass.engine.SCREEN_ASPECT
 
+        /** 月球环境光，与 hook 世界层同源。 */
+        const val MOON_AMBIENT = 0.055f
+
         /** 预览逐帧通道的节流：边内要抓中间帧，静止只要端点。 */
         const val PREVIEW_FRAME_IN_EDGE_MS = 120L
         const val PREVIEW_FRAME_IDLE_MS = 800L
+
+        /** 主体层失败退避：同一底图失败后一分钟内不再重试，避免每帧重开线程。 */
+        const val SUBJECT_RETRY_MS = 60_000L
+
+        /** 光栅旋转停止判定：停手这么久后补一帧全画质。 */
+        const val RASTER_SETTLE_MS = 260L
+
+        /** 液态弹簧位移低于该值视为静止，停掉帧回调。 */
+        const val SPRING_EPS = 0.0005f
+
+        /** 触摸涟漪强度低于该值视为静止（位移按 0.1 倍折算，与 SPRING_EPS 同口径）。 */
+        const val SPRING_TAP_EPS = 0.005f
+
+        /** 底图亮度采样的步进（像素）。 */
+        const val BRIGHT_SAMPLE_STEP = 16
 
         /** 锁屏浮层错峰槽位：天气行 0、通知卡 1。 */
         const val LOCK_WEATHER_INDEX = 0
@@ -3094,8 +4546,7 @@ class AodPreviewView @JvmOverloads constructor(
 
         /** 播放期场景时间曲线：贝塞尔；拖动仍 1:1。 */
         private val SCENE_PLAY_CURVE = com.coloros16.liquidglass.engine.CubicBezierEasing(0.33f, 0f, 0.67f, 1f)
-        val AOD_CLOCK_COLOR = 0xFFC9D4E2.toInt()
-        val LOCK_CLOCK_COLOR = 0xFFF0F4F8.toInt()
-        val HOME_CLOCK_COLOR = 0xFFF5F8FB.toInt()
+        val LOCK_CLOCK_COLOR = ClockLayout.LOCK_CLOCK_COLOR
+        val HOME_CLOCK_COLOR = ClockLayout.HOME_CLOCK_COLOR
     }
 }

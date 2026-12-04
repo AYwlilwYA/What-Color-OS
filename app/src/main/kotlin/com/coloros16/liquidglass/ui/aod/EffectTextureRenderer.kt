@@ -88,6 +88,30 @@ object EffectTextureRenderer {
         return out
     }
 
+    /**
+     * 原版单遍合成：法线折射壁纸 + 高光 + 玻璃色混合，输出最终图。
+     *
+     * 与原版 `PatternShader` 同序；调用方需要先按需糊底，返回值负责回收。
+     */
+    fun compose(
+        wallpaper: Bitmap,
+        source: Bitmap,
+        spec: EffectTextureSpec,
+        widthPx: Int,
+        heightPx: Int,
+        blurred: Boolean,
+    ): Bitmap {
+        val grid = sampleGrid(source, spec, widthPx, heightPx)
+        val ww = wallpaper.width
+        val wh = wallpaper.height
+        val wp = IntArray(ww * wh)
+        wallpaper.getPixels(wp, 0, ww, 0, 0, ww, wh)
+        EffectTextureMath.composeGrid(wp, ww, wh, grid, spec, widthPx, heightPx, blurred)
+        val out = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        out.setPixels(grid, 0, widthPx, 0, 0, widthPx, heightPx)
+        return out
+    }
+
     /** 方向光高光条：用于缩略图等小尺寸示意。 */
     fun sheen(widthPx: Float, heightPx: Float, angleDeg: Float, strength: Float, color: Int): Shader {
         val rad = Math.toRadians(angleDeg.toDouble())

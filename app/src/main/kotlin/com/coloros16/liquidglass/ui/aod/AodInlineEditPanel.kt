@@ -15,6 +15,7 @@ import android.widget.Switch
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.coloros16.liquidglass.R
+import com.coloros16.liquidglass.engine.ClockPerspective
 import com.coloros16.liquidglass.engine.edit.ClockFonts
 import com.coloros16.liquidglass.engine.edit.ClockInfo
 import com.coloros16.liquidglass.engine.edit.ClockStyle
@@ -162,6 +163,70 @@ class AodInlineEditPanel(
         )
         content.addView(weightRow)
 
+        content.addView(groupLabel(R.string.settings_aod_edit_3d_group))
+        val maxAngle = ClockPerspective.MAX_ANGLE_DEG.toInt()
+        val tiltXSeek = valueSlider(
+            content,
+            max = maxAngle * 2,
+            initial = (layout.clockTiltX + maxAngle).toInt().coerceIn(0, maxAngle * 2),
+            label = { progress -> context.getString(R.string.settings_aod_edit_tilt_x, progress - maxAngle) },
+        ) { progress ->
+            layout.clockTiltX = (progress - maxAngle).toFloat()
+            onChanged()
+        }
+        val tiltYSeek = valueSlider(
+            content,
+            max = maxAngle * 2,
+            initial = (layout.clockTiltY + maxAngle).toInt().coerceIn(0, maxAngle * 2),
+            label = { progress -> context.getString(R.string.settings_aod_edit_tilt_y, progress - maxAngle) },
+        ) { progress ->
+            layout.clockTiltY = (progress - maxAngle).toFloat()
+            onChanged()
+        }
+        val distanceStep = 0.1f
+        val distanceSteps = ((ClockPerspective.MAX_DISTANCE - ClockPerspective.MIN_DISTANCE) / distanceStep).toInt()
+        val perspectiveSeek = valueSlider(
+            content,
+            max = distanceSteps,
+            initial = ((layout.clockPerspective - ClockPerspective.MIN_DISTANCE) / distanceStep)
+                .toInt().coerceIn(0, distanceSteps),
+            label = { progress ->
+                context.getString(R.string.settings_aod_edit_perspective, perspectiveOf(progress))
+            },
+        ) { progress ->
+            layout.clockPerspective = perspectiveOf(progress)
+            onChanged()
+        }
+        content.addView(
+            TextView(context).apply {
+                text = context.getString(R.string.settings_aod_edit_3d_desc)
+                setTextColor(ink400)
+                textSize = 11.5f
+            },
+        )
+        content.addView(
+            TextView(context).apply {
+                text = context.getString(R.string.settings_aod_edit_3d_reset)
+                textSize = 13f
+                setTextColor(ink100)
+                setPadding(dpi(12f), dpi(6f), dpi(12f), dpi(6f))
+                background = chipBackground(false)
+                setOnClickListener {
+                    layout.clockTiltX = 0f
+                    layout.clockTiltY = 0f
+                    layout.clockPerspective = ClockPerspective.DEFAULT_DISTANCE
+                    tiltXSeek.progress = maxAngle
+                    tiltYSeek.progress = maxAngle
+                    perspectiveSeek.progress =
+                        ((ClockPerspective.DEFAULT_DISTANCE - ClockPerspective.MIN_DISTANCE) / distanceStep)
+                            .toInt().coerceIn(0, distanceSteps)
+                    onChanged()
+                    Lg.i(TAG, "inline clock 3d reset")
+                }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
         content.addView(groupLabel(R.string.settings_aod_edit_layout_group))
         content.addView(
             TextView(context).apply {
@@ -177,6 +242,14 @@ class AodInlineEditPanel(
                     layout.clockScale = fresh.clockScale
                     layout.clockStretchX = fresh.clockStretchX
                     layout.clockStretchY = fresh.clockStretchY
+                    layout.clockTiltX = fresh.clockTiltX
+                    layout.clockTiltY = fresh.clockTiltY
+                    layout.clockPerspective = fresh.clockPerspective
+                    tiltXSeek.progress = (fresh.clockTiltX + maxAngle).toInt().coerceIn(0, maxAngle * 2)
+                    tiltYSeek.progress = (fresh.clockTiltY + maxAngle).toInt().coerceIn(0, maxAngle * 2)
+                    perspectiveSeek.progress =
+                        ((fresh.clockPerspective - ClockPerspective.MIN_DISTANCE) / distanceStep)
+                            .toInt().coerceIn(0, distanceSteps)
                     onChanged()
                     Lg.i(
                         TAG,
@@ -231,7 +304,7 @@ class AodInlineEditPanel(
                     if (layout.widget(def.id) != null) {
                         layout.removeWidget(def.id)
                     } else {
-                        WidgetCatalog.create(def.id)?.let { layout.setWidget(it) }
+                        WidgetCatalog.create(def.id, surface = layout.surface)?.let { layout.setWidget(it) }
                     }
                     onChanged()
                     dismiss()
@@ -282,7 +355,7 @@ class AodInlineEditPanel(
         Lg.i(TAG, "inline widget picker open")
     }
 
-    /** 小组件尺寸菜单：1×1 / 2×2 / 1×4 / 移除。 */
+    /** 小组件尺寸菜单：1×1 / 2×1 / 2×2 / 1×4 / 移除。 */
     fun showWidgetMenu(typeId: String, layout: LockLayoutSettings) {
         settings = layout
         val def = WidgetCatalog.find(typeId) ?: return
@@ -291,6 +364,7 @@ class AodInlineEditPanel(
         val (sheet, content) = buildSheet(title)
         val options = listOf(
             Triple(context.getString(R.string.settings_aod_edit_size_1x1), WidgetSize.SPAN_1X1, false),
+            Triple(context.getString(R.string.settings_aod_edit_size_2x1), WidgetSize.SPAN_2X1, false),
             Triple(context.getString(R.string.settings_aod_edit_size_2x2), WidgetSize.SPAN_2X2, false),
             Triple(context.getString(R.string.settings_aod_edit_size_1x4), WidgetSize.SPAN_1X4, false),
             Triple(context.getString(R.string.settings_aod_edit_widget_remove), WidgetSize.SPAN_1X1, true),
@@ -302,7 +376,7 @@ class AodInlineEditPanel(
                 if (remove) {
                     layout.removeWidget(typeId)
                 } else {
-                    val base = current ?: WidgetCatalog.create(typeId) ?: return@sheetRow
+                    val base = current ?: WidgetCatalog.create(typeId, surface = layout.surface) ?: return@sheetRow
                     layout.setWidget(base.copy(size = size))
                 }
                 onChanged()
@@ -471,6 +545,34 @@ class AodInlineEditPanel(
             })
         }
         content.addView(seek)
+        // 系统两个默认槽删不掉（解析期会补回），新增的槽必须能删，否则加多了没退路
+        if (typeId != PillType.FLASHLIGHT.id && typeId != PillType.CAMERA.id) {
+            content.addView(
+                TextView(context).apply {
+                    text = context.getString(R.string.settings_aod_edit_pill_remove)
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setTextColor(0xFFFF6B6B.toInt())
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(24f)
+                        setColor(0x14FFFFFF)
+                        setStroke(dpi(1f), 0x2FFFFFFF)
+                    }
+                    setPadding(0, dpi(13f), 0, dpi(13f))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        layout.removePill(typeId)
+                        onChanged()
+                        dismiss()
+                    }
+                },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dpi(14f) },
+            )
+        }
         sheet.show()
         Lg.i(TAG, "inline pill panel type=$typeId")
     }
@@ -480,6 +582,46 @@ class AodInlineEditPanel(
         layout.clock = style
         onChanged()
         syncChips()
+    }
+
+    /** 视距进度 → 视距值，步长 0.1。 */
+    private fun perspectiveOf(progress: Int): Float =
+        (ClockPerspective.MIN_DISTANCE + progress * 0.1f)
+            .coerceIn(ClockPerspective.MIN_DISTANCE, ClockPerspective.MAX_DISTANCE)
+
+    /** 一条带数值标签的滑杆：拖动只回调用户操作，标签始终跟随当前进度。 */
+    private fun valueSlider(
+        content: LinearLayout,
+        max: Int,
+        initial: Int,
+        label: (Int) -> String,
+        onChange: (Int) -> Unit,
+    ): SeekBar {
+        val value = TextView(context).apply {
+            text = label(initial)
+            setTextColor(ink100)
+            textSize = 13f
+        }
+        content.addView(value)
+        val seek = SeekBar(context).apply {
+            this.max = max
+            progress = initial.coerceIn(0, max)
+            progressDrawable = ContextCompat.getDrawable(context, R.drawable.lg_seek_track)
+            thumb = ContextCompat.getDrawable(context, R.drawable.lg_seek_thumb)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    value.text = label(progress)
+                    if (!fromUser) return
+                    onChange(progress)
+                }
+
+                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+
+                override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+            })
+        }
+        content.addView(seek)
+        return seek
     }
 
     private fun syncChips() {

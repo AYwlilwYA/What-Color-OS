@@ -1,7 +1,7 @@
 package com.coloros16.liquidglass.engine.effect
 
 /**
- * 设备能力快照：效果门槛的三项能力输入，由调用方一次探测后复用。
+ * 设备能力快照：效果门槛的四项能力输入，由调用方一次探测后复用。
  *
  * 独立成类而不是给 [EffectResolver.resolve] 留默认参数：
  * 带默认值的能力参让调用方漏传也能编译过，而漏传等于宣称「设备没这能力」。
@@ -10,10 +10,17 @@ data class EffectCapabilities(
     val hasGyro: Boolean,
     val panoramaAodActive: Boolean,
     val photoSceneAvailable: Boolean,
+    /** 3D/动态壁纸在场：贴图类壁纸效果叠不进连续场景。 */
+    val scene3dActive: Boolean,
 ) {
     companion object {
-        /** 三项能力全不可用；只作显式降级值，不作隐式缺省。 */
-        val NONE = EffectCapabilities(hasGyro = false, panoramaAodActive = false, photoSceneAvailable = false)
+        /** 四项能力全不可用；只作显式降级值，不作隐式缺省。 */
+        val NONE = EffectCapabilities(
+            hasGyro = false,
+            panoramaAodActive = false,
+            photoSceneAvailable = false,
+            scene3dActive = false,
+        )
     }
 }
 

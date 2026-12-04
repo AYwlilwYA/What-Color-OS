@@ -21,6 +21,7 @@ import com.coloros16.liquidglass.hook.StatusBarHook
 import com.coloros16.liquidglass.hook.SystemUiLifecycle
 import com.coloros16.liquidglass.hook.TiltPath
 import com.coloros16.liquidglass.hook.VersionPool
+import com.coloros16.liquidglass.hook.WallpaperEffectHook
 import com.coloros16.liquidglass.log.Lg
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
@@ -124,6 +125,11 @@ class XposedEntry : XposedModule() {
             AodHandoffHook.shutdownForHotReload()
         } catch (t: Throwable) {
             Lg.w(TAG, "hot-reload: aod handoff shutdown failed", t)
+        }
+        try {
+            WallpaperEffectHook.shutdownForHotReload()
+        } catch (t: Throwable) {
+            Lg.w(TAG, "hot-reload: wallpaper effect shutdown failed", t)
         }
         return true
     }
@@ -366,9 +372,25 @@ class XposedEntry : XposedModule() {
         installStep("AodStageHook") {
             com.coloros16.liquidglass.hook.aod.AodStageHook.install(this, classLoader)
         }
+        // 路线 B V2：薄信号 + 自驱时间轴 + 常驻独立幕布（开关默认关，关时零建窗）
+        installStep("AodStageV2Controller") {
+            com.coloros16.liquidglass.hook.aod.v2.AodStageV2Controller.install(this, classLoader)
+        }
+        // V2 安全输入信号：bouncer 显隐一到就收幕布，绝不遮挡密码盘
+        installStep("BouncerSignalHook") {
+            com.coloros16.liquidglass.hook.aod.v2.BouncerSignalHook.install(this, classLoader)
+        }
+        // 新通知点亮息屏：通知到来时拉起息屏时钟显示一段，到点收回
+        installStep("AodNotificationPulseHook") {
+            com.coloros16.liquidglass.hook.aod.AodNotificationPulseHook.install(this, classLoader)
+        }
         // 锁屏↔桌面边沿：系统无统一进度泵，用锁屏显隐/退场动画起内部时间轴
         installStep("KeyguardEdgeHook") {
             com.coloros16.liquidglass.hook.aod.KeyguardEdgeHook.install(this, classLoader)
+        }
+        // 静态壁纸效果：把壁纸效果画进系统壁纸帧，锁屏/桌面静止态可见
+        installStep("WallpaperEffectHook") {
+            WallpaperEffectHook.install(this, classLoader)
         }
         // [spec/82] ⛔ 曾有 display-root 通道探针挂在这里，**已删除** —— 见 DisplayRootChannel 头部说明：
         // 它在屏幕暗/AOD 时会连续 120 秒每 5 秒抓一次整屏，与 UI 合成抢 SF，

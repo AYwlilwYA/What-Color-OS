@@ -128,9 +128,21 @@ class LensClockFadeContractTest {
         val s = stage()
         assertTrue(
             "必须套在时钟写入链上",
-            s.contains("withLensClockFade(\n            withHandPaintFade(withDrift(base, surface), state, edge), surface, edge, t,\n        )"),
+            Regex(
+                """withLensClockFade\(\s*withHandPaintFade\(withDrift\(base, surface, driftWeight\), state, edge\), surface, edge, t,""",
+            ).containsMatchIn(s),
         )
-        assertTrue("写入用叠加后的值", s.contains("ClockAnchorApply.apply(clock, state, faded, \"stage\")"))
+        assertTrue(
+            "自绘绑定用叠加链结果，系统时钟写入用自绘让位后的锚点",
+            Regex(
+                """val systemAnchor = syncSelfClock\(\s*layer, surface, state, applied, edge, t, driveSystemViews = driveSystemClock,""",
+            ).containsMatchIn(s) &&
+                Regex("""ClockAnchorApply\.apply\(\s*clock, state, systemAnchor,""").containsMatchIn(s),
+        )
+        assertTrue(
+            "隐藏息屏时钟只能乘在叠加链结果上，不许另起一套写法",
+            s.contains("val applied = faded.copy(alpha = faded.alpha * visible)"),
+        )
     }
 
     /** 与手绘淡入互不冲突：两款互斥，各自只认自己的 spec 标志。 */

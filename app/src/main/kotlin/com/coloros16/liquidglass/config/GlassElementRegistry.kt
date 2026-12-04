@@ -32,18 +32,21 @@ object GlassElementRegistry {
         idPkg: String?,
         minW: Int, maxW: Int, minH: Int, maxH: Int,
         mountType: String,
+        parentChain: List<String> = emptyList(),
         suppressMode: String = GlassElementEntry.SUPPRESS_NONE,
         throatClass: String? = null,
         throatMethod: String? = null,
         throatSignature: String? = null,
         overrides: Map<String, Float> = emptyMap(),
         enabled: Boolean = true,
+        clearOpaqueBg: Boolean = false,
+        clearBgMinAlpha: Int = 255,
     ) = GlassElementEntry(
         label = label,
         anchorClassName = cls,
         anchorViewId = viewId,
         anchorIdPackage = idPkg,
-        anchorParentChain = emptyList(),
+        anchorParentChain = parentChain,
         anchorSizeMinW = minW,
         anchorSizeMaxW = maxW,
         anchorSizeMinH = minH,
@@ -56,12 +59,18 @@ object GlassElementRegistry {
         presetKey = "default",
         overrides = overrides,
         enabled = enabled,
+        clearOpaqueBg = clearOpaqueBg,
+        clearBgMinAlpha = clearBgMinAlpha,
     )
 
     private const val THROAT_SIG_CL =
         "c(android.graphics.Canvas,android.graphics.Path,float);" +
             "d(android.graphics.Canvas,android.graphics.Path,tc.b);" +
             "i(float,int,int)"
+
+    /** 计算器键阴影位图绘制咽喉：p(Canvas) 画整键白影位图，玻璃化后须跳过否则白团盖死玻璃。 */
+    private const val CALC_KEY_CLS = "com.android.calculator2.ui.widget.COUIButton"
+    private const val CALC_KEY_SHADOW_SIG = "p(android.graphics.Canvas)"
 
     /** 出厂预置：调查钉死的挂载目标；尺寸为宽松区间（调查未给精确 px）。 */
     private val DEFAULT_ENTRIES: List<GlassElementEntry> = listOf(
@@ -124,6 +133,138 @@ object GlassElementRegistry {
             idPkg = null,
             minW = 20, maxW = 800, minH = 20, maxH = 800,
             mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("cornerRadiusRatio" to 0.5f),
+            clearOpaqueBg = true,
+        ),
+        entry(
+            label = "相册底栏胶囊",
+            cls = "com.coui.appcompat.bottomfloatingtoolbar.COUIBottomFloatingToolbarMenuView",
+            viewId = null,
+            idPkg = null,
+            minW = 300, maxW = 1200, minH = 100, maxH = 400,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("cornerRadiusRatio" to 0.5f, "shapeFitChildren" to 1f),
+            clearOpaqueBg = true,
+        ),
+        entry(
+            label = "相册底栏胶囊子项",
+            cls = "com.oplus.gallery.photo_page.widget.menu.PhotoBottomFloatingItemView",
+            viewId = null,
+            idPkg = null,
+            minW = 20, maxW = 600, minH = 20, maxH = 600,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("swallowHostEffect" to 1f),
+        ),
+        entry(
+            label = "COUI 悬浮工具栏子项",
+            cls = "com.coui.appcompat.bottomfloatingtoolbar.COUIBottomFloatingToolbarItemView",
+            viewId = null,
+            idPkg = null,
+            minW = 20, maxW = 600, minH = 20, maxH = 600,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("swallowHostEffect" to 1f),
+        ),
+        entry(
+            label = "相册照片页圆钮",
+            cls = "android.widget.FrameLayout",
+            viewId = null,
+            idPkg = null,
+            parentChain = listOf("com.oplus.gallery.photo_page.widget.menu.MenuActionView"),
+            minW = 20, maxW = 400, minH = 20, maxH = 400,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("cornerRadiusRatio" to 0.5f, "shapeScaleRatio" to 0.917f),
+            clearOpaqueBg = true,
+            clearBgMinAlpha = 128,
+        ),
+        entry(
+            label = "相册照片页模糊层",
+            cls = "com.oplus.gallery.photo_page.widget.materialblur.blur.BlendPhotoBlurView",
+            viewId = null,
+            idPkg = null,
+            minW = 1, maxW = 4000, minH = 1, maxH = 4000,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("hideHost" to 1f),
+        ),
+        entry(
+            label = "相册照片页顶部模糊层",
+            cls = "android.widget.ImageView",
+            viewId = "topTranslucentBlurLayer",
+            idPkg = null,
+            minW = 200, maxW = 4000, minH = 100, maxH = 2000,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("hideHost" to 1f),
+        ),
+        entry(
+            label = "相册照片页底栏模糊层",
+            cls = "android.view.View",
+            viewId = "bottomMenuBlurLayer",
+            idPkg = null,
+            minW = 1, maxW = 4000, minH = 1, maxH = 2000,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("hideHost" to 1f),
+        ),
+        entry(
+            label = "COUI 工具栏返回钮",
+            cls = "android.widget.ImageButton",
+            viewId = "coui_toolbar_back_view",
+            idPkg = null,
+            minW = 40, maxW = 400, minH = 40, maxH = 400,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf(
+                "cornerRadiusRatio" to 0.5f,
+                "shapeScaleRatio" to 0.917f,
+                "shapeFitOutline" to 1f,
+                "shapeFitBackground" to 1f,
+            ),
+        ),
+        entry(
+            label = "侧边栏面板背景",
+            cls = "com.coui.appcompat.cardview.COUICardView",
+            viewId = null,
+            idPkg = null,
+            parentChain = listOf("com.oplus.smartsidebar.panelview.edgepanel.mainpanel.UserPanelView"),
+            minW = 300, maxW = 1200, minH = 600, maxH = 3200,
+            mountType = GlassElementEntry.MOUNT_BACKGROUND,
+            overrides = mapOf("panelBackdropDecor" to 1f, "pageGlassSkip" to 1f),
+        ),
+        entry(
+            label = "计算器竖屏键",
+            cls = "com.android.calculator2.ui.widget.COUIButtonPort",
+            viewId = null,
+            idPkg = null,
+            minW = 20, maxW = 800, minH = 20, maxH = 800,
+            mountType = GlassElementEntry.MOUNT_DRAW_HOOK,
+            suppressMode = GlassElementEntry.SUPPRESS_THROAT,
+            throatClass = CALC_KEY_CLS,
+            throatMethod = "p",
+            throatSignature = CALC_KEY_SHADOW_SIG,
+            clearOpaqueBg = true,
+        ),
+        entry(
+            label = "计算器键",
+            cls = CALC_KEY_CLS,
+            viewId = null,
+            idPkg = null,
+            minW = 20, maxW = 800, minH = 20, maxH = 800,
+            mountType = GlassElementEntry.MOUNT_DRAW_HOOK,
+            suppressMode = GlassElementEntry.SUPPRESS_THROAT,
+            throatClass = CALC_KEY_CLS,
+            throatMethod = "p",
+            throatSignature = CALC_KEY_SHADOW_SIG,
+            clearOpaqueBg = true,
+        ),
+        entry(
+            label = "计算器缩放键",
+            cls = "com.android.calculator2.ui.widget.COUIButtonZoom",
+            viewId = null,
+            idPkg = null,
+            minW = 20, maxW = 800, minH = 20, maxH = 800,
+            mountType = GlassElementEntry.MOUNT_DRAW_HOOK,
+            suppressMode = GlassElementEntry.SUPPRESS_THROAT,
+            throatClass = CALC_KEY_CLS,
+            throatMethod = "p",
+            throatSignature = CALC_KEY_SHADOW_SIG,
+            clearOpaqueBg = true,
         ),
     )
 
@@ -222,6 +363,8 @@ object GlassElementRegistry {
             presetKey = o.optString("presetKey").ifEmpty { "default" },
             overrides = overrides,
             enabled = o.optBoolean("enabled", true),
+            clearOpaqueBg = o.optBoolean("clearOpaqueBg", false),
+            clearBgMinAlpha = o.optInt("clearBgMinAlpha", 255),
         )
     }
 
@@ -248,6 +391,8 @@ object GlassElementRegistry {
         for ((k, v) in e.overrides) po.put(k, v.toDouble())
         o.put("overrides", po)
         o.put("enabled", e.enabled)
+        o.put("clearOpaqueBg", e.clearOpaqueBg)
+        o.put("clearBgMinAlpha", e.clearBgMinAlpha)
         return o
     }
 
@@ -358,6 +503,22 @@ object GlassElementRegistry {
         val entry = computeMatch(view, w, h)
         matchCache[view] = MatchCache(entry, ver, w, h)
         return entry
+    }
+
+    /**
+     * 未布局视图预筛：只比类名 / ID / 父链，不看尺寸。
+     * B 族 `setBackground` 常发生在 0x0 阶段，[matchAnchor] 会直接返回 null。
+     */
+    fun peekAnchor(view: View): GlassElementEntry? {
+        val cls = view.javaClass.name
+        for (e in load()) {
+            if (!e.enabled) continue
+            if (e.anchorClassName != cls) continue
+            if (!idMatches(view, e)) continue
+            if (!parentChainMatches(view, e.anchorParentChain)) continue
+            return e
+        }
+        return null
     }
 
     private fun computeMatch(view: View, w: Int, h: Int): GlassElementEntry? {

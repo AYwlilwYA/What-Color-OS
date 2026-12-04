@@ -232,7 +232,7 @@ class BackdropFourWayWiringContractTest {
     @Test
     fun allGuardsUseNewWordingNotReadinessImplication() {
         val text = world()
-        for (key in listOf("world-nosource", "world-base-nosource")) {
+        for (key in listOf("world-nosource", "world-base-nosource", "world-portrait-nosource")) {
             val bodies = Regex("\"$key\",\\s*\\n\\s*([^\\n]*)").findAll(text).map { it.groupValues[1] }.toList()
             assertTrue("$key 至少一处", bodies.isNotEmpty())
             for (b in bodies) {
@@ -241,8 +241,8 @@ class BackdropFourWayWiringContractTest {
             }
         }
         assertEquals(
-            "三处守卫都走同一份原因",
-            3, Regex("backdropMissReason\\(useSystemWallpaper\\)").findAll(text).count(),
+            "四处守卫都走同一份原因",
+            4, Regex("backdropMissReason\\(useSystemWallpaper\\)").findAll(text).count(),
         )
     }
 
@@ -302,9 +302,14 @@ class BackdropFourWayWiringContractTest {
             "天空分支底图必须走策略件",
             body(src, "drawSceneWorld").contains("val sky = backdropSource()"),
         )
+        val plain = body(src, "drawWallpaperBackground")
         assertTrue(
             "非场景款底图必须走策略件",
-            body(src, "drawWallpaperBackground").contains("val bitmap = backdropSource()"),
+            plain.contains("backdropSource()"),
+        )
+        assertTrue(
+            "边内源态底图按态取壁纸，不得固定同一张",
+            plain.contains("wallpaperOf(effEdge.from)"),
         )
         assertTrue(
             "效果层预热必须走策略件",

@@ -15,6 +15,7 @@ import com.coloros16.liquidglass.ui.aod.AodStyleCatalog
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,7 +62,9 @@ class SkyBranchContractTest {
     fun nonSceneStylesHaveNoSpecAtAll() {
         assertNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_FULLSCREEN))
         assertNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_TEXT))
-        assertNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_PORTRAIT))
+        val portrait = AodSceneCatalog.forStyle(AodStyleCatalog.ID_PORTRAIT)
+        assertNotNull(portrait)
+        assertFalse("人像绘影不是天空分支", portrait!!.sky)
     }
 
     @Test

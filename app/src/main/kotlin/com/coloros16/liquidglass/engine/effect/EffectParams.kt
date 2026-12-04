@@ -29,6 +29,7 @@ object EffectParams {
     const val AOD_FRAME_ANGLE = "aod.frame_angle"
     const val LOCK_WP_SPEED = "lock.wp.speed"
     const val LOCK_WP_INTENSITY = "lock.wp.intensity"
+    const val LOCK_WP_BLUR = "lock.wp.blur"
     const val LOCK_SP_SPEED = "lock.sp.speed"
     const val LOCK_SP_INTENSITY = "lock.sp.intensity"
     const val LOCK_SP_GYRO_GAIN = "lock.sp.gyro_gain"
@@ -48,6 +49,8 @@ object EffectParams {
         EffectParam(AOD_FRAME_ANGLE, EffectParamGroup.AOD_MOTION, "effect_param_frame_angle", -45f, 45f, 0f, 1f),
         EffectParam(LOCK_WP_SPEED, EffectParamGroup.LOCK_WALLPAPER, "effect_param_lock_wp_speed", 0.2f, 3f, 1f, 0.1f),
         EffectParam(LOCK_WP_INTENSITY, EffectParamGroup.LOCK_WALLPAPER, "effect_param_lock_wp_intensity", 0f, 100f, 60f, 1f),
+        // 0 = 普通档（现状）；>0 切原版模糊档参数组，糊底半径按比例放大
+        EffectParam(LOCK_WP_BLUR, EffectParamGroup.LOCK_WALLPAPER, "effect_param_lock_wp_blur", 0f, 100f, 0f, 1f),
         EffectParam(LOCK_SP_SPEED, EffectParamGroup.LOCK_SPECIAL, "effect_param_lock_sp_speed", 0.2f, 3f, 1f, 0.1f),
         EffectParam(LOCK_SP_INTENSITY, EffectParamGroup.LOCK_SPECIAL, "effect_param_lock_sp_intensity", 0f, 100f, 60f, 1f),
         EffectParam(LOCK_SP_GYRO_GAIN, EffectParamGroup.LOCK_SPECIAL, "effect_param_gyro_gain", 0f, 200f, 100f, 5f),

@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.util.AttributeSet
@@ -76,6 +77,10 @@ class AodEffectThumbView @JvmOverloads constructor(
             EffectCatalog.LOCK_SP_LIQUID -> liquid(canvas, w, h)
             EffectCatalog.LOCK_SP_LENTICULAR -> lenticular(canvas, w, h)
             EffectCatalog.LOCK_SP_FLASH_CARD -> flashCard(canvas, w, h)
+            EffectCatalog.LOCK_SP_FLASH_CARD_D2 -> flashGlow(canvas, w, h)
+            EffectCatalog.LOCK_SP_FLASH_CARD_D3 -> flashBeam(canvas, w, h)
+            EffectCatalog.LOCK_SP_FLASH_CARD_D4 -> flashParticles(canvas, w, h)
+            EffectCatalog.LOCK_SP_FLASH_CARD_D5 -> flashSpot(canvas, w, h)
             EffectCatalog.LOCK_SP_DEPTH_3D -> depth3d(canvas, w, h)
             EffectCatalog.LOCK_SP_BOKEH -> bokeh(canvas, w, h)
             EffectCatalog.HOME_TRANSITION_CROSSFADE -> crossfade(canvas, w, h)
@@ -282,6 +287,53 @@ class AodEffectThumbView @JvmOverloads constructor(
         )
         canvas.drawRoundRect(r(w * 0.34f, h * 0.14f, w * 0.82f, h * 0.74f), dp(4f), dp(4f), fill)
         fill.shader = null
+    }
+
+    /** 闪卡·辉光：卡片外圈径向渐亮。 */
+    private fun flashGlow(canvas: Canvas, w: Float, h: Float) {
+        flashCard(canvas, w, h)
+        fill.shader = RadialGradient(
+            w * 0.5f, h * 0.5f, w * 0.42f,
+            intArrayOf(0x66FFFFFF, 0x00FFFFFF), null, Shader.TileMode.CLAMP,
+        )
+        canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.42f, fill)
+        fill.shader = null
+    }
+
+    /** 闪卡·光束：卡片上叠斜向光束。 */
+    private fun flashBeam(canvas: Canvas, w: Float, h: Float) {
+        flashCard(canvas, w, h)
+        stroke.strokeWidth = dp(2.4f)
+        stroke.color = 0x8CFFFFFF.toInt()
+        for (i in 0 until 3) {
+            val x = w * (0.22f + i * 0.22f)
+            canvas.drawLine(x - dp(10f), 0f, x + dp(16f), h, stroke)
+        }
+    }
+
+    /** 闪卡·聚光：两束错位聚光。 */
+    private fun flashSpot(canvas: Canvas, w: Float, h: Float) {
+        flashCard(canvas, w, h)
+        fill.color = 0x59FFFFFF
+        canvas.drawCircle(w * 0.38f, h * 0.4f, w * 0.2f, fill)
+        fill.color = 0x40FFFFFF
+        canvas.drawCircle(w * 0.64f, h * 0.62f, w * 0.16f, fill)
+    }
+
+    private fun flashParticles(canvas: Canvas, w: Float, h: Float) {
+        flashCard(canvas, w, h)
+        val dots = listOf(
+            Triple(0.30f, 0.34f, 2.2f), Triple(0.52f, 0.28f, 1.4f), Triple(0.68f, 0.44f, 2.6f),
+            Triple(0.40f, 0.52f, 1.6f), Triple(0.60f, 0.64f, 2.0f), Triple(0.34f, 0.70f, 1.2f),
+            Triple(0.72f, 0.74f, 1.8f),
+        )
+        for ((fx, fy, r) in dots) {
+            fill.color = 0xA6FFFFFF.toInt()
+            canvas.drawCircle(w * fx, h * fy, dp(r), fill)
+        }
+        stroke.color = 0x33FFFFFF
+        stroke.strokeWidth = dp(1f)
+        canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.38f, stroke)
     }
 
     private fun depth3d(canvas: Canvas, w: Float, h: Float) {

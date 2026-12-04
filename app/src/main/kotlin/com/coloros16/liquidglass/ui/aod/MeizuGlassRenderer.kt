@@ -30,8 +30,96 @@ object MeizuGlassRenderer {
 
     /** 官方 glassState 锁屏档参数：线宽/线距/遮罩阈值/偏移强度。 */
     fun params(kind: Int): FloatArray = when (kind) {
-        WAVE -> floatArrayOf(0.05f, 0.072f, 0f, 0.03f, 0.007f)
-        else -> floatArrayOf(0.04f, 0.076f, 0f, 0.03f, 0f)
+        WAVE -> floatArrayOf(0.05f, 0.05f, 0f, 0.03f, 0.007f)
+        else -> floatArrayOf(0.04f, 0.04f, 0f, 0.03f, 0f)
+    }
+
+    private const val FOG_GRAY_W = 768
+    private const val FOG_GRAY_H = 1365
+    private const val FOG_MASK_SIZE = 1024
+
+    private val fogLock = Any()
+    private var fogGrayCache: Bitmap? = null
+    private var fogMaskCache: Bitmap? = null
+
+    /**
+     * 雾花位移场与遮罩纹理，首次调用生成后复用。
+     *
+     * 位移场是多倍频平滑噪声叠加细颗粒，遮罩是白噪声逐像素门控；
+     * 两者都不依赖素材文件，尺寸固定，供预览与 hook 共用。
+     */
+    fun fogTextures(): Pair<Bitmap, Bitmap>? = synchronized(fogLock) {
+        val cachedGray = fogGrayCache
+        val cachedMask = fogMaskCache
+        if (cachedGray != null && !cachedGray.isRecycled && cachedMask != null && !cachedMask.isRecycled) {
+            return cachedGray to cachedMask
+        }
+        val gray = runCatching { generateFogGray(FOG_GRAY_W, FOG_GRAY_H) }.getOrNull() ?: return null
+        val mask = runCatching { generateFogMask(FOG_MASK_SIZE) }.getOrNull()
+        if (mask == null) {
+            gray.recycle()
+            return null
+        }
+        fogGrayCache = gray
+        fogMaskCache = mask
+        gray to mask
+    }
+
+    private fun smooth(t: Float): Float = t * t * (3f - 2f * t)
+
+    private fun generateFogGray(w: Int, h: Int): Bitmap {
+        val random = java.util.Random(0x5EEDF0L)
+        val field = FloatArray(w * h)
+        var amplitude = 1f
+        var total = 0f
+        var cols = 14
+        var rows = 25
+        repeat(5) {
+            val lattice = FloatArray((cols + 1) * (rows + 1)) { random.nextFloat() }
+            for (y in 0 until h) {
+                val gy = y.toFloat() / h * rows
+                val y0 = gy.toInt().coerceIn(0, rows - 1)
+                val ty = smooth(gy - y0)
+                val row0 = y0 * (cols + 1)
+                val row1 = row0 + cols + 1
+                val base = y * w
+                for (x in 0 until w) {
+                    val gx = x.toFloat() / w * cols
+                    val x0 = gx.toInt().coerceIn(0, cols - 1)
+                    val tx = smooth(gx - x0)
+                    val v0 = lattice[row0 + x0] + (lattice[row0 + x0 + 1] - lattice[row0 + x0]) * tx
+                    val v1 = lattice[row1 + x0] + (lattice[row1 + x0 + 1] - lattice[row1 + x0]) * tx
+                    field[base + x] += (v0 + (v1 - v0) * ty) * amplitude
+                }
+            }
+            total += amplitude
+            amplitude *= 0.5f
+            cols *= 2
+            rows *= 2
+        }
+        val pixels = IntArray(w * h)
+        for (i in pixels.indices) {
+            val cloud = field[i] / total
+            val grain = random.nextFloat() - 0.5f
+            val v = (0.36f + cloud * 0.28f + grain * 0.30f).coerceIn(0f, 1f)
+            val level = (v * 255f).toInt().coerceIn(0, 255)
+            pixels[i] = (0xFF shl 24) or (level shl 16) or (level shl 8) or level
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, w, 0, 0, w, h)
+        }
+    }
+
+    private fun generateFogMask(size: Int): Bitmap {
+        val random = java.util.Random(0xA11CE5L)
+        val pixels = IntArray(size * size)
+        for (i in pixels.indices) {
+            val level = random.nextInt(256)
+            pixels[i] = (0xFF shl 24) or (level shl 16) or (level shl 8) or level
+        }
+        return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, size, 0, 0, size, size)
+        }
     }
 
     private val renderLock = Any()
@@ -79,13 +167,17 @@ object MeizuGlassRenderer {
             shader.setFloatUniform("uLineFrequency", 40f)
             shader.setFloatUniform("uLineAmplitude", 0.045f)
             if (kind == FOG) {
-                val gray = fogGray ?: wallpaper
-                val mask = fogMask ?: wallpaper
-                shader.setInputBuffer("uGray", BitmapShader(gray, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT))
-                shader.setInputBuffer("uMask", BitmapShader(mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                val pair = if (fogGray != null && fogMask != null) fogGray to fogMask else fogTextures()
+                val gray = pair?.first ?: wallpaper
+                val mask = pair?.second ?: wallpaper
+                val phase = java.util.Random().nextFloat()
+                shader.setInputBuffer("uGray", BitmapShader(gray, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                shader.setInputBuffer("uMask", BitmapShader(mask, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT))
                 shader.setFloatUniform("uGraySize", gray.width.toFloat(), gray.height.toFloat())
                 shader.setFloatUniform("uMaskSize", mask.width.toFloat(), mask.height.toFloat())
-                shader.setFloatUniform("uMinGray", 0.03f)
+                shader.setFloatUniform("uMaskUvScale", 0.5f, 0.88f)
+                shader.setFloatUniform("uMaskUvOffset", phase, phase)
+                shader.setFloatUniform("uMinGray", 0f)
                 shader.setFloatUniform("uDudv", 1f / gray.width, 1f / gray.height)
             }
             paint.shader = shader
@@ -177,6 +269,8 @@ uniform float uLineFrequency;
 uniform float uLineAmplitude;
 uniform float uMinGray;
 uniform vec2 uDudv;
+uniform vec2 uMaskUvScale;
+uniform vec2 uMaskUvOffset;
 
 float interp(float x) { return x * x * x; }
 
@@ -252,11 +346,11 @@ vec4 main(vec2 coord) {
         if (gray < 0.0 && maskOffset > 0.01) { return vec4(base, 1.0); }
         float g = waveG(gray, maskOffset);
         float ox = (1.0 - sqrt(g) - 0.5) * 2.0;
-        vec2 off = vec2(ox, -ox) * vec2(uOffsetX, uOffsetX);
+        vec2 off = vec2(ox, -ox) * vec2(uOffsetX, uOffsetY);
         return vec4(uWall.eval(wallUv(uv + off)).rgb, 1.0);
     }
 
-    float mask = uMask.eval(uv * uMaskSize).r;
+    float mask = uMask.eval((uv * uMaskUvScale + uMaskUvOffset) * uMaskSize).r;
     if (mask <= uMaskThreshold) { return vec4(base, 1.0); }
     float maskOffset = abs(mask - uMaskThreshold);
     if (maskOffset < 0.05) { return vec4(base, 1.0); }

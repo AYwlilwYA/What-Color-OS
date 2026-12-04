@@ -51,16 +51,15 @@ class ClockStretchClampContractTest {
         }
     }
 
-    /** ★存量超框配置：进编辑时先收一次，否则手柄早就不可点。 */
     @Test
-    fun staleOversizeConfigIsFittedOnTouch() {
+    fun oversizedClockKeepsReachableHandleWithoutChangingOnTouch() {
         for ((name, src) in listOf("预览" to delegate(), "独立页" to editView())) {
-            assertTrue("$name 要有 ensureStretchFits", src.contains("private fun ensureStretchFits("))
             val down = src.substringAfter("ACTION_DOWN ->").substringBefore("ACTION_MOVE")
-            assertTrue("$name DOWN 里要先收再判命中", down.contains("ensureStretchFits(s)"))
+            assertFalse("$name 按下不能改时钟尺寸", down.contains("ensureStretchFits"))
+            assertFalse("$name 松手不能再夹时钟中心", src.contains("clampClock(s)"))
         }
-        val settings = File("src/main/kotlin/com/coloros16/liquidglass/engine/edit/LockLayoutSettings.kt").readText()
-        assertTrue("载入侧直读任意 stretch（故必须靠进编辑时收）", settings.contains("\"clock.stretch_x\""))
+        val chrome = File("src/main/kotlin/com/coloros16/liquidglass/ui/aod/EditChromePainter.kt").readText()
+        assertTrue("可见手柄与触摸区域共用裁切边界", chrome.contains("hookCenter(rect.right, width, density)"))
     }
 
     /**
@@ -76,8 +75,6 @@ class ClockStretchClampContractTest {
         val b = body(d, "resizeClock")
         assertTrue("resize 用可达宽", b.contains("hookReachW(w)"))
         assertFalse("不得直接用手机框宽当上限", b.contains("density, w, h,"))
-        val e = body(d, "ensureStretchFits")
-        assertTrue("载入路径也用可达宽", e.contains("hookReachW(w)"))
         // ★钉恒等式不钉数值：换机型 / 横屏 / 分屏时 phone.left 与屏宽都会变
         val reachBody = body(d, "hookReachW")
         assertTrue("上限必须由屏幕宽与画布左沿算出", reachBody.contains("screenW - phoneRect.left"))

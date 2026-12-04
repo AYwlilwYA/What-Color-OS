@@ -35,20 +35,36 @@ object SeedlingCutoutGeometry {
      * 胶囊最小宽：挖孔宽 + 两侧间隙 + 左半（内边距+符号+间隙）+ 右半（间隙+波形+内边距），
      * 与内容宽取大——保证包住挖孔且两侧各有内容位。
      */
-    fun capsuleWidth(contentWidth: Float, hole: Hole?, gapPx: Float, padPx: Float, symbolR: Float = 0f, waveW: Float = 0f): Float {
+    fun capsuleWidth(contentWidth: Float, hole: Hole?, gapPx: Float, padPx: Float, symbolR: Float = 0f,
+                     waveW: Float = 0f, minTextWidth: Float = 24f): Float {
         if (hole == null) return contentWidth
         return when (classify(hole)) {
             CutoutKind.CENTER, CutoutKind.WATERDROP -> {
                 // 分居两侧：左右半各需 内边距+元素+间隙+最小文字宽24+间隙，绕孔对称
-                val half = padPx + maxOf(symbolR * 2f, waveW) + gapPx + 24f + gapPx
+                val half = padPx + maxOf(symbolR * 2f, waveW) + gapPx + minTextWidth + gapPx
                 val aroundHole = hole.width + gapPx * 2f + half * 2f
                 maxOf(contentWidth, aroundHole)
             }
             else -> {
                 // 单侧布局：孔+两侧间隙+符号+文字+波形+内边距全在一侧（文字区再留一份最小宽）
-                val oneSide = hole.width + gapPx * 2f + padPx + symbolR * 2f + gapPx + 24f + gapPx + waveW + padPx + 24f
+                val oneSide = hole.width + gapPx * 2f + padPx + symbolR * 2f + gapPx + minTextWidth + gapPx + waveW + padPx + 24f
                 maxOf(contentWidth, oneSide)
             }
+        }
+    }
+
+    /** 音乐紧凑态（左封面 + 挖孔 + 右波形）的贴合胶囊宽度。 */
+    fun compactMediaWidth(hole: Hole?, gapPx: Float, padPx: Float, symbolR: Float, waveW: Float): Float {
+        if (hole == null) return padPx * 2f + symbolR * 2f + gapPx * 2f + waveW
+        return when (classify(hole)) {
+            CutoutKind.CENTER, CutoutKind.WATERDROP -> {
+                val side = padPx + maxOf(symbolR * 2f, waveW) + gapPx
+                hole.width + gapPx * 2f + side * 2f
+            }
+            CutoutKind.LEFT, CutoutKind.RIGHT -> {
+                hole.width + gapPx * 2f + padPx * 2f + symbolR * 2f + gapPx + waveW
+            }
+            CutoutKind.NONE -> padPx * 2f + symbolR * 2f + gapPx * 2f + waveW
         }
     }
 
@@ -69,6 +85,14 @@ object SeedlingCutoutGeometry {
         else (hole.centerY - capsuleH / 2f).coerceAtLeast(0f)
     }
 
+    fun roundPunchRadius(hole: Hole, maxRadius: Float): Float =
+        minOf(hole.width / 2f, hole.height / 2f, maxRadius).coerceAtLeast(0f)
+
+    fun compactGroupLeft(anchorLeft: Float, screenWidth: Float, mainWidth: Float, accessoryWidth: Float, edge: Float): Float {
+        val maxLeft = (screenWidth - mainWidth - accessoryWidth - edge).coerceAtLeast(0f)
+        return (anchorLeft - accessoryWidth / 2f).coerceIn(edge.coerceAtMost(maxLeft), maxLeft)
+    }
+
     /**
      * 胶囊内容布局：返回 [符号中心x, 文字区左, 文字区右, 波形中心x]（屏幕 px，-1=不画）。
      * 居中挖孔：符号在左半、文字在右半（挖孔两侧）；左挖孔：内容全排右侧；右挖孔镜像；
@@ -85,15 +109,16 @@ object SeedlingCutoutGeometry {
         val hl = hole.left - gapPx
         val hr = hole.right + gapPx
         return when (classify(hole)) {
-            CutoutKind.CENTER -> {
+            CutoutKind.CENTER, CutoutKind.WATERDROP -> {
                 val tl = hr + gapPx
                 val tr = r - padPx - waveW - gapPx
                 if (tr - tl < 24f) {
                     // 右半放不下文字：降级单侧布局（内容全排孔右，胶囊已保证包孔）
                     floatArrayOf(hr + gapPx + symbolR, hr + gapPx + symbolR * 2f + gapPx, r - padPx - waveW - gapPx, r - padPx - waveW / 2f)
                 } else {
+                    val symCx = minOf(l + padPx + symbolR, hl - symbolR)
                     floatArrayOf(
-                        (l + padPx + hl) / 2f,                    // 符号中心=左半中心
+                        symCx,                                    // 符号中心紧贴左圆弧且不越挖孔左界
                         tl,                                       // 文字区左=挖孔右+间隙
                         tr,                                       // 文字区右=波形左
                         r - padPx - waveW / 2f,
@@ -112,7 +137,7 @@ object SeedlingCutoutGeometry {
                 hl - gapPx - waveW - gapPx,
                 hl - gapPx - waveW / 2f,
             )
-            CutoutKind.WATERDROP, CutoutKind.NONE -> cyNone
+            CutoutKind.NONE -> cyNone
         }
     }
 
@@ -148,7 +173,10 @@ object SeedlingCutoutGeometry {
     ): FloatArray? {
         val hw = notchHalfWidth(hole, gapPx)
         if (hw <= 0f) return null
-        val cx = hole!!.centerX.coerceIn(left + hw + cornerR, right - hw - cornerR)
+        val minX = left + hw + cornerR
+        val maxX = right - hw - cornerR
+        if (minX > maxX) return null
+        val cx = hole!!.centerX.coerceIn(minX, maxX)
         val depth = (hole.bottom - top + gapPx).coerceAtLeast(cornerR)
         return floatArrayOf(cx - hw, cx + hw, top + depth)
     }

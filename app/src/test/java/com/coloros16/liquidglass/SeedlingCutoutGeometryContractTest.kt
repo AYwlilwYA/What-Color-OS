@@ -5,6 +5,7 @@ import com.coloros16.liquidglass.engine.SeedlingCutoutGeometry.CutoutKind
 import com.coloros16.liquidglass.engine.SeedlingCutoutGeometry.Hole
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -122,6 +123,19 @@ class SeedlingCutoutGeometryContractTest {
     // ---------- 内容分居两侧 ----------
 
     @Test
+    fun roundPunchUsesCameraSizeInsteadOfStatusBarReservation() {
+        assertEquals(21f, SeedlingCutoutGeometry.roundPunchRadius(leftHole(), 21f), 0f)
+        assertEquals(10f, SeedlingCutoutGeometry.roundPunchRadius(
+            SeedlingCutoutGeometry.Hole(470f, 20f, 490f, 40f, sw), 21f,
+        ), 0f)
+    }
+
+    @Test
+    fun narrowTransientCapsuleDoesNotThrowWhenNotchCannotFit() {
+        assertNull(SeedlingCutoutGeometry.notchGeometry(490f, 0f, 590f, 30f, waterdrop(), gap))
+    }
+
+    @Test
     fun centerHoleContentSplitsAroundHole() {
         val hole = centerHole()
         val cw = SeedlingCutoutGeometry.capsuleWidth(300f, hole, gap, pad, 24f, 60f)
@@ -162,8 +176,36 @@ class SeedlingCutoutGeometryContractTest {
     }
 
     @Test
-    fun waterdropKeepsOriginalLayout() {
-        val a = SeedlingCutoutGeometry.capsuleContent(340f, 400f, waterdrop(), gap, pad, 24f, 60f)
-        assertEquals("水滴不改变水平布局（凹口在顶缘）", 340f + pad + 24f, a[0], 1e-3f)
+    fun waterdropKeepsContentOutsideItsSilhouette() {
+        val hole = waterdrop()
+        val width = SeedlingCutoutGeometry.capsuleWidth(400f, hole, gap, pad, 24f, 60f)
+        val left = SeedlingCutoutGeometry.capsuleLeft(hole, sw, width, gap, pad)
+        val layout = SeedlingCutoutGeometry.capsuleContent(left, width, hole, gap, pad, 24f, 60f)
+        assertTrue(layout[0] + 24f < hole.left)
+        assertTrue(layout[1] > hole.right)
+        assertTrue(layout[2] > layout[1])
+    }
+
+    @Test
+    fun compactMediaWidthWrapsHoleTightly() {
+        val centerW = SeedlingCutoutGeometry.compactMediaWidth(centerHole(), gap, pad, 24f, 60f)
+        val waterdropW = SeedlingCutoutGeometry.compactMediaWidth(waterdrop(), gap, pad, 24f, 60f)
+        val leftW = SeedlingCutoutGeometry.compactMediaWidth(leftHole(), gap, pad, 24f, 60f)
+        val noneW = SeedlingCutoutGeometry.compactMediaWidth(null, gap, pad, 24f, 60f)
+        assertEquals(380f, centerW, 1e-3f)
+        assertEquals(400f, waterdropW, 1e-3f)
+        assertEquals(344f, leftW, 1e-3f)
+        assertEquals(240f, noneW, 1e-3f)
+        assertTrue(centerW < SeedlingCutoutGeometry.capsuleWidth(300f, centerHole(), gap, pad, 24f, 60f))
+    }
+
+    @Test
+    fun centerHoleSymbolHugsLeftArc() {
+        val hole = centerHole()
+        val cw = 600f
+        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad)
+        val layout = SeedlingCutoutGeometry.capsuleContent(cl, cw, hole, gap, pad, 24f, 60f)
+        assertEquals("居中挖孔符号紧贴左圆弧", cl + pad + 24f, layout[0], 1e-3f)
+        assertTrue("符号不越挖孔左界", layout[0] + 24f <= hole.left - gap)
     }
 }

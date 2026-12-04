@@ -30,6 +30,9 @@ enum class SeedlingKind {
         get() = this == FACE_UNLOCK || this == CALL
 
     companion object {
+        /** 新通知瞬时抢占主岛优先级（高于媒体与验证码，低于录音与通话）。 */
+        const val MESSAGE_BURST_PRIORITY = 75
+
         /** 参考序号映射（0=face_unlock 1=call 2=recording 7/8/10=status 3=timer 4/9=live_update 5=media 6=message 11=code）。 */
         fun ofOrdinal(ordinal: Int): SeedlingKind = when (ordinal) {
             0 -> FACE_UNLOCK
@@ -76,7 +79,7 @@ data class SeedlingDisplayRules(
     val showOnLockscreen: Boolean = true,
     val showOnAod: Boolean = false,
     val showInLandscape: Boolean = true,
-    val hideOnShade: Boolean = true,
+    val hideOnShade: Boolean = false,
     val hideInSourceApp: Boolean = true,
     val satellites: Boolean = true,
     val statusBarAvoid: Boolean = true,

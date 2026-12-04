@@ -15,6 +15,9 @@
                 <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginTop="16dp" android:layout_marginBottom="12dp" android:background="?attr/colorOutlineVariant" />
                 <com.coloros16.liquidglass.ui.LgSwitch android:id="@+id/switchCaptureAll" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="0dp" android:text="@string/settings_capture_include_all" android:textColor="@color/lg_ink_100" android:textSize="15sp" android:thumb="@drawable/lg_sw_thumb" android:track="@drawable/lg_sw_track" />
                 <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="@string/settings_internal_capture_all_desc" android:textAppearance="?attr/textAppearanceBodySmall" android:textColor="?android:attr/textColorSecondary" />
+                <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginTop="16dp" android:layout_marginBottom="12dp" android:background="?attr/colorOutlineVariant" />
+                <com.coloros16.liquidglass.ui.LgSwitch android:id="@+id/switchAliveAodStageV2" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="0dp" android:text="@string/settings_alive_aod_stage_v2" android:textColor="@color/lg_ink_100" android:textSize="15sp" android:thumb="@drawable/lg_sw_thumb" android:track="@drawable/lg_sw_track" />
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="@string/settings_alive_aod_stage_v2_desc" android:textAppearance="?attr/textAppearanceBodySmall" android:textColor="?android:attr/textColorSecondary" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
         <TextView style="@style/ShellHint" android:text="@string/settings_internal_log_hint" />

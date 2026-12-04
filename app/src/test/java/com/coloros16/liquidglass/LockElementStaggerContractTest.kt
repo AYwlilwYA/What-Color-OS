@@ -254,7 +254,7 @@ class LockElementStaggerContractTest {
     @Test
     fun iconEntranceIsADifferentTrackNotDuplicateStagger() {
         val home = File("src/main/kotlin/com/coloros16/liquidglass/engine/effect/HomeMotion.kt").readText()
-        assertTrue("图标轨按绝对毫秒与可变个数", home.contains("elapsedMs: Long") && home.contains("count: Int"))
+        assertTrue("图标组仅使用一份时间", home.contains("elapsedMs: Long") && !home.contains("count: Int"))
         assertTrue("图标轨四种效果分支", home.contains("HOME_ICON_ROTATE_FLY"))
         assertTrue("图标轨带缩放与旋转", home.contains("out.rotationDeg") && home.contains("out.scale"))
         val eng = File("src/main/kotlin/com/coloros16/liquidglass/engine/SystemSceneMotion.kt").readText()

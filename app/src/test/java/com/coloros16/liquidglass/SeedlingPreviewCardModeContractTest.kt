@@ -106,6 +106,8 @@ class SeedlingPreviewCardModeContractTest {
     fun hookAndPreviewSamePolicy_positiveControl() {
         val hook = File("src/main/kotlin/com/coloros16/liquidglass/hook/SeedlingIslandWindow.kt").readText()
         assertTrue("hook 与预览同一 policy 类", hook.contains("SeedlingCardModePolicy.cycleExpanded") && preview().contains("SeedlingCardModePolicy.cycleExpanded"))
-        assertTrue("hook 与预览同一 stackTop", hook.contains("SeedlingCardModePolicy.stackTop(top, idx + 1") && preview().contains("SeedlingCardModePolicy.stackTop(t, idx + 1"))
+        assertTrue(hook.contains("ct += rowH + gap"))
+        assertTrue(hook.contains("localTop + rowH"))
+        assertTrue(preview().contains("SeedlingCardModePolicy.stackTop(t, idx + 1"))
     }
 }

@@ -224,6 +224,16 @@ class StatusBarDuoView(context: Context) : View(context) {
         handler.post(tintAnimTask)
     }
 
+    /** 系统色直落（分发器逐帧推进时用，不再叠自己的补间）。 */
+    fun setTintImmediate(color: Int) {
+        if (tint == color && tintTarget == color) return
+        handler.removeCallbacks(tintAnimTask)
+        tint = color
+        tintTarget = color
+        displayedTint = color
+        invalidate()
+    }
+
     /** 挂载时主动取一次系统当前图标色（错过的 onDarkChanged 不补发）。 */
     fun syncInitialTint(fallback: Int) {
         if (tint >= 0) return
@@ -262,7 +272,7 @@ class StatusBarDuoView(context: Context) : View(context) {
 
         ringPaint.color = arcColorNow
         ringPaint.alpha = 255
-        val sweep = (TRACK_SPAN_DEG * level / 100f).coerceIn(MIN_SWEEP_DEG, TRACK_SPAN_DEG)
+        val sweep = batteryArcSweepDeg(level, TRACK_SPAN_DEG)
         canvas.drawArc(arcRect, TRACK_START_DEG, sweep, false, ringPaint)
 
         levelPaint.color = arcColorNow
@@ -579,7 +589,6 @@ class StatusBarDuoView(context: Context) : View(context) {
         private const val TRACK_ALPHA_ON_LIGHT = 140
         private const val TRACK_START_DEG = 150f
         private const val TRACK_SPAN_DEG = 240f
-        private const val MIN_SWEEP_DEG = 60f
         private const val COLOR_CHARGING = 0xFF34C759.toInt()
         private const val COLOR_LOW = 0xFFFF3B30.toInt()
         private const val COLOR_SAVE = 0xFFFFCC00.toInt()
@@ -730,6 +739,22 @@ object StatusBarDuoHost {
                 tintProxies.remove(v)?.let { p -> removeDarkReceiver(old, v, p) }
             }
             registerTint(v)
+        }
+    }
+
+    /** 系统图标色推送：认领分发器并把当前色直落所有球（分发器逐帧推进时同步跟随）。 */
+    fun onSystemTint(instance: Any, tint: Int) {
+        if (dispatcher !== instance) {
+            dispatcher = instance
+            for (ref in mountedViews) {
+                val v = ref.get() ?: continue
+                registerTint(v)
+            }
+        }
+        if (tint == 0) return
+        for (ref in mountedViews) {
+            val v = ref.get() ?: continue
+            v.post { v.setTintImmediate(tint) }
         }
     }
 
@@ -916,36 +941,35 @@ object StatusBarDuoHost {
         }
     }
 
-    /** 挂载即时色：dispatcher → 整棵状态栏树已染色的系统图标 → 白。 */
+    /** 挂载即时色：dispatcher 的图标色 → 整棵状态栏树已染色的系统图标 → 白。 */
     private fun readSystemIconTint(host: ViewGroup): Int {
         val d = dispatcher
-        if (d == null || !hasDispatcherApi(d)) {
-            val sibling = siblingIconTint(statusBarRoot(host) ?: host)
-            if (sibling != null) return sibling
-            tintDiag("无 dispatcher 且整树无系统图标色 → WHITE host=${host.javaClass.simpleName}")
-            return android.graphics.Color.WHITE
+        if (d != null) {
+            val fromDispatcher = dispatchIconTint(d)
+            if (fromDispatcher != null) return fromDispatcher
         }
-        return try {
-            val m = d.javaClass.methods.firstOrNull {
-                it.name == "getTint" && it.parameterCount == 2
-            }
-            if (m == null) {
-                tintDiag("getTint(2args) 未解析 cls=${d.javaClass.simpleName} → WHITE")
-                return android.graphics.Color.WHITE
-            }
-            val area = host.getChildAt(0) ?: host
-            val v = m.invoke(d, area, null) as? Int
-            if (v != null && v != 0) {
-                tintDiag("getTint=0x${Integer.toHexString(v)} area=${area.javaClass.simpleName}")
-                v
-            } else {
-                tintDiag("getTint 返回 $v area=${area.javaClass.simpleName} → WHITE")
-                android.graphics.Color.WHITE
-            }
-        } catch (t: Throwable) {
-            tintDiag("getTint 抛 ${t.javaClass.simpleName} → WHITE")
-            android.graphics.Color.WHITE
+        val sibling = siblingIconTint(statusBarRoot(host) ?: host)
+        if (sibling != null) return sibling
+        tintDiag("无图标色可读 → WHITE host=${host.javaClass.simpleName}")
+        return android.graphics.Color.WHITE
+    }
+
+    /** 读 dispatcher 当前图标色：优先字段 `mIconTint`，其次 `getTint`。取不到返回 null。 */
+    private fun dispatchIconTint(d: Any): Int? {
+        val byField = runCatching {
+            d.javaClass.getDeclaredField("mIconTint").apply { isAccessible = true }.getInt(d)
+        }.getOrNull()
+        if (byField != null && byField != 0) {
+            tintDiag("mIconTint=0x${Integer.toHexString(byField)}")
+            return byField
         }
+        val m = d.javaClass.methods.firstOrNull { it.name == "getTint" && it.parameterCount == 2 } ?: return null
+        val v = runCatching { m.invoke(d, null, null) as? Int }.getOrNull()
+        if (v != null && v != 0) {
+            tintDiag("getTint=0x${Integer.toHexString(v)}")
+            return v
+        }
+        return null
     }
 
     /**
@@ -1022,23 +1046,32 @@ object StatusBarDuoHost {
         // 亮度是 O(1) 查表，每帧对账：任何一次重同步写回错色都会被下一帧纠回，
         // 不依赖一次性额度（额度用尽后旧值会一直挂着）
         val loc = IntArray(2)
-        val bright = try {
-            view.getLocationOnScreen(loc)
-            com.coloros16.liquidglass.hook.BlurDrawHook.localBrightnessAt(
-                loc[0] + view.width / 2, loc[1] + view.height / 2,
-            )
-        } catch (t: Throwable) {
-            -1
-        }
-        // 面板展开时系统色按它自己的模糊底算，与我们玻璃底不一致 ⇒ 以自采亮度为准
+        // 面板展开时系统色按它自己的模糊底算，与我们玻璃底不一致 ⇒ 以自采可见亮度为准
         val panelOpen = try {
             com.coloros16.liquidglass.hook.BlurDrawHook.isPanelExpanded()
         } catch (t: Throwable) {
             false
         }
-        if (registered && !panelOpen) return
+        val bright = try {
+            view.getLocationOnScreen(loc)
+            // 可见亮度只在面板态刷新；收起态沿用系统分发器，不用可能过期的可见值
+            if (panelOpen) {
+                com.coloros16.liquidglass.hook.BlurDrawHook.visibleBrightnessAt(
+                    loc[0] + view.width / 2, loc[1] + view.height / 2,
+                )
+            } else {
+                -1
+            }
+        } catch (t: Throwable) {
+            -1
+        }
+        if (registered) return
         if (bright >= 0) {
-            val wantDark = bright > com.coloros16.liquidglass.hook.BlurDrawHook.TEXT_CONTRAST_BRIGHTNESS_THRESHOLD
+            val wantDark = com.coloros16.liquidglass.engine.TextTintHysteresis.wantDarkText(
+                bright,
+                com.coloros16.liquidglass.hook.BlurDrawHook.TEXT_CONTRAST_BRIGHTNESS_THRESHOLD,
+                view.currentTint(),
+            )
             if (isDarkTint(view.currentTint()) == wantDark) return
             val c = if (wantDark) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
             tintDiag("绘制期按亮度纠正 brightness=$bright 0x${Integer.toHexString(view.currentTint())} → 0x${Integer.toHexString(c)}")
@@ -1058,17 +1091,19 @@ object StatusBarDuoHost {
      * 球该用的色：优先按球所在位置的背景亮度判黑白（与文字链同源，已实证双向判对），
      * 拿不到亮度再读兄弟系统图标当前色。
      */
-    /** 分发器身份校验：必须同时具备 addDarkReceiver 与 getTint，排除只实现 DarkReceiver 的图标 View。 */
+    /**
+     * 分发器身份校验：具备 addDarkReceiver，且能读到当前图标色（`mIconTint` 字段或 `getTint`）。
+     * 只实现 DarkReceiver 的图标 View 两者皆无，据此排除。
+     */
     private fun hasDispatcherApi(inst: Any): Boolean {
         var add = false
-        var get = false
         for (m in inst.javaClass.methods) {
-            when (m.name) {
-                "addDarkReceiver" -> if (m.parameterCount == 1) add = true
-                "getTint" -> if (m.parameterCount == 2) get = true
-            }
+            if (m.name == "addDarkReceiver" && m.parameterCount == 1) { add = true; break }
         }
-        return add && get
+        if (!add) return false
+        val hasField = runCatching { inst.javaClass.getDeclaredField("mIconTint") }.isSuccess
+        val hasGetter = inst.javaClass.methods.any { it.name == "getTint" }
+        return hasField || hasGetter
     }
 
     /** 上溯到状态栏根容器，使图标色扫描覆盖整条状态栏而非仅 duo 宿主。 */
@@ -1159,16 +1194,25 @@ object StatusBarDuoHost {
         try {
             val iface = receiverInterface(d) ?: return
             val cl = iface.classLoader ?: return
-            val proxy = Proxy.newProxyInstance(cl, arrayOf(iface)) { _, method, args ->
-                // 两个回调的入参位置不同：onDarkChanged(areas, intensity, iconTint)
-                // 与 onDarkChangedWithContrast(areas, iconTint, contrastTint) 末位是「对比色」，
-                // 照末位取色会让图标恒取对比色（与系统图标相反）。
-                val color = pickIconTint(method.name, args)
-                if (color != null) {
-                    tintDiag("${method.name} color=0x${Integer.toHexString(color)} args=${args?.size}")
-                    view.post { view.setTint(color) }
+            val proxy = Proxy.newProxyInstance(cl, arrayOf(iface)) { proxyObj, method, args ->
+                // hashCode/equals 必须按身份实现：分发器把接收者放进 ArrayMap 时会调 hashCode，
+                // 返回 null 会在内部拆箱抛 NPE，注册直接失败（实测 InvocationTargetException，图标恒白）
+                when (method.name) {
+                    "hashCode" -> System.identityHashCode(proxyObj)
+                    "equals" -> proxyObj === args?.getOrNull(0)
+                    "toString" -> "LgDarkReceiver"
+                    else -> {
+                        // 两个回调的入参位置不同：onDarkChanged(areas, intensity, iconTint)
+                        // 与 onDarkChangedWithContrast(areas, iconTint, contrastTint) 末位是「对比色」，
+                        // 照末位取色会让图标恒取对比色（与系统图标相反）。
+                        val color = pickIconTint(method.name, args)
+                        if (color != null) {
+                            tintDiag("${method.name} color=0x${Integer.toHexString(color)} args=${args?.size}")
+                            view.post { view.setTintImmediate(color) }
+                        }
+                        null
+                    }
                 }
-                null
             }
             d.javaClass.getMethod("addDarkReceiver", iface).invoke(d, proxy)
             tintProxies[view] = proxy
@@ -1216,3 +1260,12 @@ internal fun pickIconTint(methodName: String, args: Array<Any?>?): Int? = when (
     "onDarkChangedWithContrast" -> args?.getOrNull(1) as? Int
     else -> null
 }
+
+/**
+ * 电量弧长（度）：按电量线性映射到整条轨道，不设人为下限。
+ *
+ * 圆头端帽（`Paint.Cap.ROUND`）本身就保证低电量仍是一个可见圆点，
+ * 再叠加角度下限会让 25% 以下的弧长完全不变（1% 与 20% 同形）。
+ */
+internal fun batteryArcSweepDeg(level: Int, spanDeg: Float): Float =
+    (spanDeg * level.coerceIn(0, 100) / 100f).coerceIn(0f, spanDeg)

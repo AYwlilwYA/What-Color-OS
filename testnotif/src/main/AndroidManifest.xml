@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:label="TestNotif" android:theme="@android:style/Theme.Material.Light">
         <activity android:name="com.lg.testnotif.MainActivity" android:exported="true">
             <intent-filter>
@@ -7,5 +8,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <receiver android:name="com.lg.testnotif.PostReceiver" android:exported="true" />
     </application>
 </manifest>

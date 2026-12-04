@@ -8,6 +8,15 @@ object ClockLayout {
     /** 时钟字号 = 屏短边 × 该比例 × 缩放。 */
     const val BASE_FRACTION = 0.26f
 
+    /** 息屏时钟默认文字色：配置仍是出厂白时用它，预览与真机同源。 */
+    const val AOD_CLOCK_COLOR = 0xFFC9D4E2.toInt()
+
+    /** 锁屏时钟默认文字色：与息屏同口径，预览与真机同源。 */
+    const val LOCK_CLOCK_COLOR = 0xFFF0F4F8.toInt()
+
+    /** 桌面时钟默认文字色。 */
+    const val HOME_CLOCK_COLOR = 0xFFF5F8FB.toInt()
+
     /**
      * 时钟字号（像素）；非正尺寸返回 0。
      *
@@ -79,8 +88,30 @@ object ClockLayout {
     fun configToVisual(config: Float, anchor: Float, default: Float): Float =
         if (EditAnchorOverlay.isDefaultAxis(config, default)) anchor else config
 
-    fun visualToConfig(visual: Float, anchor: Float, default: Float): Float =
-        if (EditAnchorOverlay.isDefaultAxis(visual, anchor)) default else visual
+    fun visualToConfig(visual: Float, anchor: Float, default: Float): Float = when {
+        EditAnchorOverlay.isDefaultAxis(visual, anchor) -> default
+        EditAnchorOverlay.isDefaultAxis(visual, default) -> {
+            // 避开旧配置中代表样式锚点的保留值。
+            val margin = 0.0005f + Math.ulp(default)
+            if (visual < default) default - margin else default + margin
+        }
+        else -> visual
+    }
+
+    fun snapVisualCenter(
+        x: Float,
+        y: Float,
+        surface: EditSurface,
+        enabled: Boolean,
+        fitsX: (Float) -> Boolean,
+        fitsY: (Float) -> Boolean,
+    ): SnapResult {
+        if (!enabled) return SnapResult(x, y)
+        val guides = SnapEngine.guides(surface).filter {
+            if (it.axis == SnapAxis.X) fitsX(it.position) else fitsY(it.position)
+        }
+        return SnapEngine.snap(x, y, guides, surface.axis)
+    }
 
     /**
      * 按整串时间宽度再钳一次缩放，避免大字号时横向溢出。

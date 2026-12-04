@@ -29,10 +29,21 @@
     <!-- 壁纸服务：设置页拉起系统壁纸选择器 -->
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
 
+    <!-- 预览读取系统壁纸：WallpaperManager.getDrawable() 要求图片读取权限 -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+
     <!-- 包可见性声明（hook 安装分发与设置页读取宿主信息用） -->
     <queries>
         <package android:name="com.android.systemui" />
         <package android:name="com.android.launcher" />
+        <!-- 景深抠图借用系统相册壁纸自带的本地抠图客户端 -->
+        <package android:name="com.oplus.wallpapers" />
+        <!-- 抠图客户端底层走 aiunit 服务，需可见才判得出服务可用 -->
+        <package android:name="com.oplus.aiunit" />
+        <package android:name="com.aiunit.aon" />
+        <package android:name="com.oplus.ocs" />
+        <package android:name="com.coloros.ocs.opencapabilityservice" />
     </queries>
 
     <application
@@ -94,6 +105,13 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- 息屏照片跨进程通道：App 落盘、SystemUI 读；只对持 STATUS_BAR_SERVICE 的调用方开放 -->
+        <provider
+            android:name=".provider.AodPhotoProvider"
+            android:authorities="${applicationId}.aodphoto"
+            android:exported="true"
+            android:readPermission="android.permission.STATUS_BAR_SERVICE" />
 
     </application>
 

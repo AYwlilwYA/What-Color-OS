@@ -56,7 +56,19 @@ class PreviewFrameChannelContractTest {
         }
         assertTrue("lk 必须取自本帧 layers", b.contains("layers.lockAlpha"))
         assertTrue("p 必须与 layers 同源（播放取 t）", b.contains("else t"))
-        assertTrue("拖动取整轨的局部进度", b.contains("SceneTimeline.localT(scrubP)"))
+        assertTrue("拖动取有向边的局部进度", b.contains("if (scrubP >= 0f) scrubT else t"))
+        assertTrue("拖动取有向边", b.contains("if (scrubP >= 0f) scrubEdge else edge"))
+        assertTrue("带两层真实绘制可见度（判交叉淡只能看它，不能看轨道 lk）", b.contains("srcDraw=") && b.contains("dstDraw="))
+        assertTrue("绘制可见度必须与绘制同源", b.contains("stateAlpha(effEdge.from, effEdge, true)"))
+        assertTrue("入场层同源", b.contains("stateAlpha(effEdge.to, effEdge, false)"))
+        // 图标入场四效果只能靠预览验（Launcher 侧另属适配线）：帧行必须带姿态，否则 E2 只剩肉眼
+        for (f in listOf("ie=", "is=", "ia=", "ir=")) {
+            assertTrue("图标姿态缺 $f", b.contains(f))
+        }
+        assertTrue("图标进度必须与绘制同源", b.contains("iconEntranceElapsedMs()"))
+        assertTrue("姿态必须用与绘制同一求值器", b.contains("HomeMotion.iconEntrance("))
+        assertTrue("日志用独立姿态实例（绘制在分流之后，读共享实例会落后一帧）",
+            b.contains("iconLogPose.scale") && b.contains("iconLogPose.rotationDeg"))
     }
 
     /** 边内节流必须比整条边长得多的小，否则 3840ms 只留个位数样本。 */

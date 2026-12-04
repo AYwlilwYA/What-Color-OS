@@ -140,15 +140,18 @@ class MaskVeilParityContractTest {
 
     // ---------------------------------------------------------------- 缺陷B：veil 取 dim
 
-    /** veil 不透明度必须取分层 dim，不得硬编码。 */
+    /** veil 不透明度必须取分层策略给的额外压暗，不得硬编码。 */
     @Test
-    fun veilAlphaComesFromLayerDimNotConstant() {
+    fun veilAlphaComesFromPolicyNotConstant() {
         val src = body(preview(), "drawMaskFeather")
         assertTrue(
-            "取 layers.dim",
-            src.contains("Color.argb((layers.dim.coerceIn(0f, 1f) * 255f).toInt(), 0, 0, 0)"),
+            "取调用方给的额外压暗",
+            src.contains("Color.argb((alpha.coerceIn(0f, 1f) * 255f).toInt(), 0, 0, 0)"),
         )
         assertFalse("不得残留硬编码 0x66", preview().contains("0x66000000"))
+        val draw = body(preview(), "onDraw")
+        assertTrue("调用点按策略给额外压暗", draw.contains("RevealDimPolicy.extra(srcDim, dstDim)"))
+        assertTrue("调用点按策略给基线", draw.contains("RevealDimPolicy.base(srcDim, dstDim)"))
     }
 
     /** 阳性对照：硬编码 0x66=102 与三态 dim 字节全都不同，最大差 4.08 倍。 */
@@ -170,9 +173,18 @@ class MaskVeilParityContractTest {
     }
 
     @Test
-    fun hookVeilAlsoTakesDim() {
-        val src = body(layer(), "drawMaskVeil")
-        assertTrue(src.contains("Color.argb((dim.coerceIn(0f, 1f) * 255f).toInt(), 0, 0, 0)"))
+    fun hookVeilTakesCallerAlpha() {
+        val src = body(layer(), "drawMaskOutside")
+        assertTrue(
+            "取调用方给的叠加值",
+            src.contains("Color.argb((alpha.coerceIn(0f, 1f) * 255f).toInt(), 0, 0, 0)"),
+        )
+        assertFalse(
+            "不得自己读 dim（分层时区外只吃差额）",
+            src.contains("Color.argb((dim.coerceIn(0f, 1f) * 255f).toInt(), 0, 0, 0)"),
+        )
+        val split = body(layer(), "drawRevealDim")
+        assertTrue("边未知退回 dim", split.contains("drawMaskOutside(canvas, w, h, p, dim)"))
     }
 
     // ---------------------------------------------------------------- 缺陷C：双重压暗
@@ -186,8 +198,16 @@ class MaskVeilParityContractTest {
             src.contains("WorldMaskPolicy.veilDrawable("),
         )
         assertTrue(
-            "底图按门控给 0",
-            src.contains("drawWallpaperOnce(canvas, pw, ph, if (veilOwnsDim) 0f else layers.dim)"),
+            "揭开边底图铺两态较浅的基线",
+            src.contains("revealSplit -> baseDim"),
+        )
+        assertTrue(
+            "遮罩承担压暗时底图给 0",
+            src.contains("veilOwnsDim -> 0f"),
+        )
+        assertTrue(
+            "其余边底图吃整屏压暗",
+            src.contains("else -> layers.dim"),
         )
     }
 
@@ -256,7 +276,10 @@ class MaskVeilParityContractTest {
         assertTrue("NONE 分支后仍有硬边绘制", src.contains("FeatherPainter.Mode.NONE -> Unit"))
         assertTrue("硬边走差集", src.contains("Path.Op.DIFFERENCE"))
         assertTrue("硬边也画", src.contains("canvas.drawPath(maskVeilPath, fill)"))
-        assertTrue("硬边有诊断", src.contains("logFeather(\"hard\", p, outer, veil)"))
+        assertTrue(
+            "硬边有诊断（内外两侧都要能分辨）",
+            src.contains("logFeather(if (inside) \"hard-in\" else \"hard\", p, outer, veil, base, alpha)"),
+        )
     }
 
     /** 阳性对照：修前调用点用 hasFeather 包住 ⇒ 无羽化时预览外侧零压暗。 */
@@ -267,7 +290,10 @@ class MaskVeilParityContractTest {
             "调用点不得再被 hasFeather 包住",
             src.contains("if (MaskGeometry.hasFeather(params.maskFeather)) {\n                        drawMaskFeather"),
         )
-        assertTrue("现在无条件调", src.contains("drawMaskFeather(canvas, pw, ph, params)"))
+        assertTrue(
+            "现在无条件调，且压暗分层由策略给",
+            src.contains("drawMaskFeather(\n                        canvas, pw, ph, params,"),
+        )
     }
 
     /** 无羽化圆角矩形外侧占屏比例：小半径时高达 95.7%，零压暗差别极大。 */
@@ -319,19 +345,23 @@ class MaskVeilParityContractTest {
         assertTrue("含外径", fn.contains("outer="))
         assertTrue("含 dim", fn.contains("dim="))
         assertTrue("含原因", fn.contains("reason="))
-        val veil = body(lay, "drawMaskVeil")
-        assertEquals(
-            "画法只求值一次（分派与诊断必须同源）",
-            1,
-            Regex("""FeatherPainter\.mode\(""").findAll(veil).count(),
-        )
-        assertEquals("画与早退两处都要诊断", 2, Regex("""logMaskVeil\(""").findAll(veil).count())
-        assertTrue("分派复用同一次求值", veil.contains("when (mode)"))
+        for (name in listOf("drawMaskOutside", "drawMaskInside")) {
+            val veil = body(lay, name)
+            assertEquals(
+                "$name 画法只求值一次（分派与诊断必须同源）",
+                1,
+                Regex("""FeatherPainter\.mode\(""").findAll(veil).count(),
+            )
+            assertEquals("$name 画与早退两处都要诊断", 2, Regex("""logMaskVeil\(""").findAll(veil).count())
+            assertTrue("$name 分派复用同一次求值", veil.contains("when (mode)"))
+        }
     }
 
     @Test
     fun hookVeilHasNoPolling() {
-        for (name in listOf("drawMaskVeil", "drawFeatherRing", "logMaskVeil")) {
+        for (name in listOf(
+            "drawMaskOutside", "drawMaskInside", "drawFeatherRing", "drawFeatherRingInside", "logMaskVeil",
+        )) {
             val src = body(layer(), name)
             assertFalse("$name 不得 sleep", src.contains("Thread.sleep"))
             assertFalse("$name 不得自调度", src.contains("postDelayed"))

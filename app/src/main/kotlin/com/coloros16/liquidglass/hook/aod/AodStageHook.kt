@@ -1,18 +1,31 @@
 package com.coloros16.liquidglass.hook.aod
 
+import android.content.Context
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.WindowManager
+import android.widget.FrameLayout
 import com.coloros16.liquidglass.config.EffectConfigStore
 import com.coloros16.liquidglass.config.LayoutConfigStore
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.AodClockEntry
+import com.coloros16.liquidglass.engine.AodClockTargetPolicy
+import com.coloros16.liquidglass.engine.AodClockVisibility
 import com.coloros16.liquidglass.engine.AodDrift
 import com.coloros16.liquidglass.engine.AodDriftSchedule
+import com.coloros16.liquidglass.engine.AodFramePacing
+import com.coloros16.liquidglass.engine.AodMotionWindow
 import com.coloros16.liquidglass.engine.AodSpinGate
 import com.coloros16.liquidglass.engine.AodStageAnchors
+import com.coloros16.liquidglass.engine.BouncerVeilPolicy
 import com.coloros16.liquidglass.engine.EdgeResumePolicy
 import com.coloros16.liquidglass.engine.LazyMountPolicy
 import com.coloros16.liquidglass.engine.AodSurfaceGate
@@ -23,17 +36,29 @@ import com.coloros16.liquidglass.engine.ClockHandoffPolicy
 import com.coloros16.liquidglass.engine.ClockStateMachine
 import com.coloros16.liquidglass.engine.ContentLayerMapper
 import com.coloros16.liquidglass.engine.ContentMotionSource
+import com.coloros16.liquidglass.engine.DozingEntryGate
 import com.coloros16.liquidglass.engine.EffectOverlayPolicy
+import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.KeyedTtlCache
 import com.coloros16.liquidglass.engine.LockOnlyLayerPolicy
+import com.coloros16.liquidglass.engine.MoonLandingGate
+import com.coloros16.liquidglass.engine.MoonSceneCamera
+import com.coloros16.liquidglass.engine.PhotoStyleMotion
 import com.coloros16.liquidglass.engine.SailLensMotion
 import com.coloros16.liquidglass.engine.SceneState
+import com.coloros16.liquidglass.engine.SceneSkyMath
+import com.coloros16.liquidglass.engine.StageOverlayFadePolicy
+import com.coloros16.liquidglass.engine.StageOverlayReleasePolicy
 import com.coloros16.liquidglass.engine.SystemSceneMotion
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.WallpaperZoomSettle
 import com.coloros16.liquidglass.engine.TransitionParams
 import com.coloros16.liquidglass.engine.TransitionStartDelay
+import com.coloros16.liquidglass.engine.edit.ClockLayout
+import com.coloros16.liquidglass.engine.edit.ClockInfo
+import com.coloros16.liquidglass.engine.edit.ClockStyle
 import com.coloros16.liquidglass.engine.edit.EditSurface
+import com.coloros16.liquidglass.engine.edit.ExtraPillMath
 import com.coloros16.liquidglass.engine.edit.LockLayoutSettings
 import com.coloros16.liquidglass.engine.edit.WidgetCatalog
 import com.coloros16.liquidglass.engine.effect.AodDisplayGate
@@ -50,12 +75,16 @@ import com.coloros16.liquidglass.hook.AodHandoffHook
 import com.coloros16.liquidglass.hook.DesktopClockAnchorBridge
 import com.coloros16.liquidglass.hook.DeviceClockFont
 import com.coloros16.liquidglass.hook.HookAssetSource
+import com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus
+import com.coloros16.liquidglass.ui.aod.AiunitMattingSource
 import com.coloros16.liquidglass.ui.aod.AodSceneCatalog
 import com.coloros16.liquidglass.ui.aod.AodSceneSpec
 import com.coloros16.liquidglass.ui.aod.AodStyleCatalog
+import com.coloros16.liquidglass.ui.aod.ClockTypefaces
 import com.coloros16.liquidglass.log.Lg
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedInterface.ExceptionMode
+import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
@@ -69,7 +98,9 @@ object AodStageHook {
 
     private const val TAG = "LgAodStage"
     private const val PKG_SYSTEMUI = AodStageAnchors.PKG_SYSTEMUI
+    private const val PKG_MODULE = "com.coloros16.liquidglass"
     private const val ID_AOD_ROOT = AodStageAnchors.ID_AOD_ROOT
+    private const val ID_PANEL_PAGER = "panel_view_pager"
     private const val ID_LOCK_ROOT = AodStageAnchors.ID_LOCK_ROOT
     private const val CLASS_AOD_CLOCK_SUFFIX = AodStageAnchors.SUFFIX_AOD_CLOCK
     private const val CLASS_LOCK_CLOCK_SUFFIX = AodStageAnchors.SUFFIX_LOCK_CLOCK
@@ -91,20 +122,49 @@ object AodStageHook {
     private const val ID_KEYGUARD_BOUNCER = "keyguard_bouncer_container"
     private const val GATE_TTL_MS = 500L
     private const val EFFECT_TTL_MS = 500L
+    private const val SCENE3D_TTL_MS = 10_000L
     private const val THROTTLE_MS = 2000L
     private const val FAST_THROTTLE_MS = 120L
     private const val SPIN_GATE_LOG_MS = 1000L
     private const val LAYER_TAG = "lg-aod-stage"
     private const val WIDGET_LAYER_TAG = "lg-lock-widgets"
+    private const val EXTRA_PILL_LAYER_TAG = "lg-extra-pills"
+
+    /** 锁屏→桌面专用覆盖窗口：状态栏子面板层（base 181000）高于通知面板，解锁期不随面板销毁。 */
+    private const val OVERLAY_TAG = "lg-aod-overlay"
+    private const val OVERLAY_WINDOW_TYPE = 2017
+
+    private const val OVERLAY_CLEAR_GRACE_MS = 400L
+
+    /** 预建窗未上屏时的重试间隔：帧泵逐帧会调，不能每帧都建窗。 */
+    private const val PREWARM_RETRY_MS = 2000L
+
+    /** 换宿主等待新边的帧数上限（60fps 下约 2s），只防边一直不来。 */
+    private const val HOLD_MAX_FRAMES = 120
+
+    /** 息屏时钟由本层自绘（置 false 即整条交回系统时钟）。 */
+    private const val SELF_DRAW_CLOCK = true
+
+    /** 息屏完全自绘：隐藏系统 AOD 内容子树（电池/充电/通知等），只留本层像素。 */
+    private const val HIDE_SYSTEM_AOD_CONTENT = true
 
     private val fastAt = HashMap<String, Long>()
     private var fastDoneEdge: TransitionEdge? = null
 
+    private var edgeStartMs = 0L
+    private var edgeStartEdge: TransitionEdge? = null
+    private var lockExitLastEased = -1f
+
     private var playEdge: TransitionEdge? = null
     private var playEdgeMs: Long = 0L
     private var clockDoneEdge: TransitionEdge? = null
+    private var lastDriftWeight = 0f
     private val throttleAt = ConcurrentHashMap<String, Long>()
     private val mounted = WeakHashMap<View, AodTransitionLayer>()
+    private val systemAodRoots = WeakHashMap<AodTransitionLayer, List<ViewGroup>>()
+    private val systemAodAlpha = WeakHashMap<View, Float>()
+    private val hiddenLockClocks = WeakHashMap<View, Float>()
+    private val lockClockGuards = WeakHashMap<AodTransitionLayer, LockClockGuard>()
     private val ids = ConcurrentHashMap<String, Int>()
 
     @Volatile private var installed = false
@@ -117,9 +177,13 @@ object AodStageHook {
     @Volatile private var effectReadAt = 0L
     @Volatile private var effectSlot = EffectSlot(null, null, 1f)
     @Volatile private var gyroCached: Boolean? = null
+    @Volatile private var scene3dCached: Boolean? = null
+    @Volatile private var scene3dReadAt = 0L
     @Volatile private var lastEffectGateKey = ""
     @Volatile private var lastEffectInputKey = ""
     @Volatile private var homeLogged = false
+    /** 内容来源诊断的后半段采样：每条边只补一条 t≥0.5 的样本，早段仍走节流。 */
+    private var contentSrcLateEdge: TransitionEdge? = null
     @Volatile private var lastInteractAt = 0L
     @Volatile private var displayVisible = true
     @Volatile private var displayReason = "always"
@@ -147,12 +211,24 @@ object AodStageHook {
     private data class StyleEntry(val styleId: String, val readAtMs: Long)
 
     @Volatile private var styleCache: StyleEntry? = null
+
+    private data class BoolEntry(val value: Boolean, val readAtMs: Long)
+
+    @Volatile private var clockHiddenCache: BoolEntry? = null
+    @Volatile private var clockHiddenLogged: Boolean? = null
     private val widgetNames = ConcurrentHashMap<String, String>()
 
     @Volatile private var widgetLayer: LockWidgetLayer? = null
+    @Volatile private var extraPillLayer: ExtraPillLayer? = null
+
+    /** 解锁界面（密码盘）在场：自绘钟与锁屏小组件让位，层内铺压暗。 */
+    @Volatile private var bouncerVisible = false
 
     private var api: XposedInterface? = null
     private val sceneLayers = SystemSceneMotion.Layers()
+    private val moonLandingGate = MoonLandingGate()
+    private var moonLandingLock = 0
+    private var moonLandingHome = 0
     /** 入边补间：进边第一帧的缩放与上一静止态不同时补一段（`HOME_TO_LOCK` 起点 1.0、边内恒 1.1）。 */
     private var enterZoomFrom = 0f
     private var enterZoomTo = 0f
@@ -160,6 +236,7 @@ object AodStageHook {
     private var enterZoomEdge: TransitionEdge? = null
     private val enterFromLayers = SystemSceneMotion.Layers()
     private val contentPoses = ContentLayerMapper.Poses()
+    private val hiddenLockPose = ContentLayerMapper.Pose()
 
     private fun logThrottled(key: String, msg: String) {
         val now = SystemClock.uptimeMillis()
@@ -171,10 +248,10 @@ object AodStageHook {
     }
 
     /** 转场期专用低节流诊断：只在播放路径里调用，静止态零输出。 */
-    private fun logFast(key: String, msg: String) {
+    private fun logFast(key: String, msg: String, minMs: Long = FAST_THROTTLE_MS) {
         val now = SystemClock.uptimeMillis()
         val last = fastAt[key]
-        if (last != null && now - last < FAST_THROTTLE_MS) return
+        if (last != null && now - last < minMs) return
         fastAt[key] = now
         if (fastAt.size > 32) fastAt.clear()
         Lg.i(TAG, "$key: $msg")
@@ -312,7 +389,8 @@ object AodStageHook {
             logThrottled("stage-gate", "门控关闭，不挂层 attach=$attachHits")
             return
         }
-        if (!host.isAttachedToWindow) {
+        // 自建覆盖窗口刚 addView 时还没上屏：挂载任务走 post，等 attach 后再落树
+        if (!host.isAttachedToWindow && host.tag != OVERLAY_TAG) {
             logThrottled("stage-notattached", "宿主未上屏 ${host.javaClass.simpleName}")
             return
         }
@@ -338,35 +416,98 @@ object AodStageHook {
         val existing = findLayer(stage)
         if (existing != null) {
             existing.surface = stateOfStage(stage)
+            existing.bindBouncerVeil(bouncerVisible)
             mounted[host] = existing
             layerStage[existing] = stage
             logThrottled("stage-reuse", "复用已挂层 attach=$attachHits")
-            armFrameLoop(existing)
-            resumeSystemEdge(existing)
+            scheduleMount(existing, host, stage)
             return
         }
-        val orphan = sweepTagged(stage.rootView ?: stage, LAYER_TAG)
-        if (orphan > 0) Lg.i(TAG, "stage-orphan-swept kind=stage n=$orphan host=${host.javaClass.simpleName}")
         val ctx = stage.context ?: run {
             logThrottled("stage-noctx", "舞台 context 为空")
             return
         }
         val layer = AodTransitionLayer(ctx)
         layer.tag = LAYER_TAG
+        layer.id = View.generateViewId()
         layer.surface = stateOfStage(stage)
-        stage.addView(
+        layer.bindBouncerVeil(bouncerVisible)
+        mounted[host] = layer
+        layerStage[layer] = stage
+        scheduleMount(layer, host, stage)
+    }
+
+    /**
+     * 延迟挂载：attach 与失效回调可能落在父容器的布局过程中。
+     *
+     * 当口增删兄弟视图会把父容器正在遍历的子视图数组写坏（layoutChildren 空槽 NPE），
+     * 必须等本次遍历结束再动树；挂载点也到那一刻重算，树可能已经变了。
+     */
+    private fun scheduleMount(layer: AodTransitionLayer, host: View, stage: ViewGroup) {
+        val task = Runnable { mountLayerNow(layer, host, stage) }
+        if (!stage.post(task)) {
+            logThrottled("stage-post-fail", "挂载任务未排上 stage=${stage.javaClass.simpleName}")
+            mounted.remove(host)
+            layer.release()
+        }
+    }
+
+    /**
+     * 立即把层挂上舞台：转场中途主线程被系统动画占满时，post 排队会错过整条边。
+     *
+     * 只允许在 pre-draw / 帧回调里调（那时改树是安全的）；其它时机仍走 [scheduleMount]。
+     */
+    private fun mountLayerNow(layer: AodTransitionLayer, host: View, stage: ViewGroup): Boolean {
+        if (mounted[host] !== layer) return false
+        val point = mountPointOf(stage)
+        val parent = point.parent
+        if (!parent.isAttachedToWindow) {
+            logThrottled("stage-mount-detached", "挂载点未上屏 ${parent.javaClass.simpleName}")
+            return false
+        }
+        if (mountSatisfied(layer, point)) {
+            layerMount[layer] = point
+            armFrameLoop(layer)
+            resumeSystemEdge(layer)
+            return true
+        }
+        if (layer.parent == null) {
+            val orphan = sweepTagged(stage.rootView ?: stage, LAYER_TAG, skip = layer)
+            if (orphan > 0) {
+                Lg.i(TAG, "stage-orphan-swept kind=stage n=$orphan host=${host.javaClass.simpleName}")
+            }
+        }
+        (layer.parent as? ViewGroup)?.removeView(layer)
+        val fresh = mountPointOf(stage)
+        fresh.parent.addView(
             layer,
-            if (stateOfStage(stage) == SceneState.AOD) 0 else bouncerIndex(stage),
+            fresh.index.coerceIn(0, fresh.parent.childCount),
             ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
-        mounted[host] = layer
-        layerStage[layer] = stage
-        Lg.i(TAG, "stage-mounted host=${host.javaClass.simpleName} stage=${stage.javaClass.simpleName} size=${stage.width}x${stage.height}")
+        layerMount[layer] = fresh
+        Lg.i(
+            TAG,
+            "stage-mounted host=${host.javaClass.simpleName} stage=${stage.javaClass.simpleName} " +
+                "size=${stage.width}x${stage.height} " +
+                "at=${fresh.parent.javaClass.simpleName}#${fresh.parent.indexOfChild(layer)}",
+        )
+        if (layoutFor(EditSurface.AOD).clock.info == ClockInfo.WEATHER) {
+            AodInfoFeed.refreshWeather(host.context)
+        }
         armFrameLoop(layer)
         resumeSystemEdge(layer)
+        return true
+    }
+
+    /** 挂载点是否已满足：index 是插入位，插入后层应落在 index 前一位（index=0 即首子位）。 */
+    private fun mountSatisfied(layer: AodTransitionLayer, point: MountPoint): Boolean {
+        if (layer.parent !== point.parent) return false
+        val at = point.parent.indexOfChild(layer)
+        if (at < 0) return false
+        return at == if (point.index == 0) 0 else point.index - 1
     }
 
     /** 层刚挂上时若系统边已在跑，补武装帧回调（建边事件早于挂层会漏掉）。 */
@@ -387,15 +528,23 @@ object AodStageHook {
         releaseContentLayers(layer)
         ContentLayerApply.forget(layer.parent as? View)
         ContentLayerApply.forget(findLockRoot(layer))
+        ContentLayerApply.forget(findLockNotifications(layer))
         (layer.parent as? ViewGroup)?.let {
-            ClockAnchorApply.forget(findAodClock(it))
+            ClockAnchorApply.forget(aodClockTarget(it))
             ClockAnchorApply.forget(findLockClock(it))
         }
+        aodClockBound = null
         PillPlacementApply.forget(layer.rootView)
         releaseWidgets()
+        releaseExtraPills()
+        syncSystemAodContent(layer, active = false, forceRestore = true)
+        syncLockClockHidden(layer, active = false, forceRestore = true)
         layer.release()
         (layer.parent as? ViewGroup)?.removeView(layer)
-        if (mounted.isEmpty()) AodEffectOverlay.clear()
+        if (mounted.isEmpty()) {
+            AodEffectOverlay.clear()
+            AodSubjectOverlay.clear()
+        }
         Lg.i(TAG, "stage-unmounted detach=$detachHits")
     }
 
@@ -406,6 +555,7 @@ object AodStageHook {
      * 使新一代 install 从干净状态开始（避免旧实例带着旧求值逻辑继续跑）。
      */
     fun shutdownForHotReload() {
+        removeOverlayStage("hot-reload")
         val roots = (sweepRoots() + windowRoots()).distinctBy { System.identityHashCode(it) }
         val hosts = ArrayList(mounted.keys)
         var removed = 0
@@ -417,22 +567,28 @@ object AodStageHook {
                 ContentLayerApply.forget(layer.parent as? View)
                 ContentLayerApply.forget(findLockRoot(layer))
                 (layer.parent as? ViewGroup)?.let {
-                    ClockAnchorApply.forget(findAodClock(it))
+                    ClockAnchorApply.forget(aodClockTarget(it))
                     ClockAnchorApply.forget(findLockClock(it))
                 }
+                aodClockBound = null
                 PillPlacementApply.forget(layer.rootView)
+                syncSystemAodContent(layer, active = false, forceRestore = true)
+                syncLockClockHidden(layer, active = false, forceRestore = true)
                 layer.release()
                 (layer.parent as? ViewGroup)?.removeView(layer)
                 removed++
             }
         }
         runCatching { releaseWidgets() }
+        runCatching { releaseExtraPills() }
         var swept = 0
         for (root in roots) {
             swept += runCatching { sweepTagged(root, LAYER_TAG) }.getOrDefault(0)
             swept += runCatching { sweepTagged(root, WIDGET_LAYER_TAG) }.getOrDefault(0)
+            swept += runCatching { sweepTagged(root, EXTRA_PILL_LAYER_TAG) }.getOrDefault(0)
         }
         runCatching { AodEffectOverlay.clear() }
+        runCatching { AodSubjectOverlay.clear() }
         runCatching { AodWorldLayer.release() }
         runCatching { HookAssetSource.reset() }
         runCatching { DeviceClockFont.reset() }
@@ -444,12 +600,19 @@ object AodStageHook {
         widgetNames.clear()
         displayCache = null
         styleCache = null
+        clockHiddenCache = null
+        clockHiddenLogged = null
+        systemAodRoots.clear()
+        systemAodAlpha.clear()
         effectReadAt = 0L
         gyroCached = null
+        scene3dCached = null
+        scene3dReadAt = 0L
         lastEffectGateKey = ""
         lastEffectInputKey = ""
-        lastSpinGateKeys.clear()
+        spinGateAt.clear()
         clockTails.clear()
+        clockTailDone.clear()
         fastDoneEdge = null
         clockDoneEdge = null
         playEdge = null
@@ -476,12 +639,16 @@ object AodStageHook {
         return host as? ViewGroup
     }
 
+    /**
+     * 同一窗口里已挂的层即复用：舞台可能从窗口根换成息屏根，层不必重建。
+     *
+     * 重建要走「摘旧层 + 重新插」，而这两步一旦落在父容器的布局过程中就会写坏子视图数组。
+     */
     private fun findLayer(stage: ViewGroup): AodTransitionLayer? {
-        for (i in 0 until stage.childCount) {
-            val child = stage.getChildAt(i)
-            if (child is AodTransitionLayer && child.tag == LAYER_TAG) return child
+        val win = stage.rootView
+        return mounted.values.firstOrNull {
+            it.parent != null && (layerStage[it] === stage || (win != null && layerStage[it]?.rootView === win))
         }
-        return null
     }
 
     /**
@@ -489,11 +656,12 @@ object AodStageHook {
      *
      * 旧实例的帧泵与延迟任务仍挂在宿主上，只清账本摘不掉它，必须按 tag 找到并从树上移除。
      */
-    private fun sweepTagged(root: View?, tag: String, depth: Int = 0): Int {
+    private fun sweepTagged(root: View?, tag: String, depth: Int = 0, skip: View? = null): Int {
         if (root !is ViewGroup || depth > SCAN_MAX_DEPTH) return 0
         var removed = 0
         for (i in root.childCount - 1 downTo 0) {
             val child = root.getChildAt(i) ?: continue
+            if (child === skip) continue
             if (child.tag == tag) {
                 runCatching {
                     child.visibility = View.GONE
@@ -502,7 +670,7 @@ object AodStageHook {
                 }
                 continue
             }
-            removed += sweepTagged(child, tag, depth + 1)
+            removed += sweepTagged(child, tag, depth + 1, skip)
         }
         return removed
     }
@@ -536,8 +704,17 @@ object AodStageHook {
         val roots = windowRoots()
         var n = 0
         for (root in roots) {
+            if (root.tag == OVERLAY_TAG) {
+                // 旧代次的覆盖窗口没有账本可查，只能按 tag 认出来再整窗摘掉
+                runCatching {
+                    (root.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(root)
+                }
+                n++
+                continue
+            }
             n += runCatching { sweepTagged(root, LAYER_TAG) }.getOrDefault(0)
             n += runCatching { sweepTagged(root, WIDGET_LAYER_TAG) }.getOrDefault(0)
+            n += runCatching { sweepTagged(root, EXTRA_PILL_LAYER_TAG) }.getOrDefault(0)
         }
         if (n > 0 || roots.isNotEmpty()) {
             Lg.i(TAG, "stage-stale-sweep n=$n roots=${roots.size}")
@@ -579,6 +756,20 @@ object AodStageHook {
     private val frameLoops = WeakHashMap<AodTransitionLayer, ViewTreeObserver.OnPreDrawListener>()
 
     /**
+     * 落位记账的键：**边 + 落位时的舞台面**。
+     *
+     * 静止值随面变（息屏 0.62 压暗 + 世界层，锁屏 0.30），只记边会在换面后
+     * 命中旧账跳过静止态 —— 换面后第一次泵必须重新落一遍。
+     */
+    private data class SettledKey(val edge: TransitionEdge?, val surface: SceneState)
+
+    /** 已按静止态收尾的层：命中即跳过本帧，避免重推自己续帧。 */
+    private val settledLayers = WeakHashMap<AodTransitionLayer, SettledKey>()
+
+    /** 落位帧已交付的边：先画一帧终点，下一帧才收静止态，末帧不被吞。 */
+    private val doneEdges = WeakHashMap<AodTransitionLayer, TransitionEdge>()
+
+    /**
      * 帧泵：跟随宿主绘制节奏取参数；内部时间轴播放期用 Choreographer 续帧。
      *
      * 静止时不武装任何回调，只有转场在跑才逐帧（无固定间隔轮询）。
@@ -587,7 +778,11 @@ object AodStageHook {
         if (frameLoops.containsKey(layer)) return
         val listener = ViewTreeObserver.OnPreDrawListener {
             try {
-                pump(layer)
+                if (frameDue(layer, System.nanoTime())) {
+                    pump(layer, "pre")
+                } else {
+                    ensureStillFrameDriver(layer)
+                }
             } catch (t: Throwable) {
                 Lg.e(TAG, "stage-pump-err ${t.javaClass.simpleName}: ${t.message}", t)
             }
@@ -598,6 +793,17 @@ object AodStageHook {
         logThrottled("stage-arm", "帧泵已挂")
     }
 
+    /**
+     * 节拍门挡下 pre-draw 本帧时，静止自转不能断帧：交给防烧屏帧回调按同一节拍续。
+     *
+     * 本帧不再 invalidate，下一帧只能由动画回调发起，否则循环停在半路。
+     */
+    private fun ensureStillFrameDriver(layer: AodTransitionLayer) {
+        if (staticState(layer) != SceneState.AOD) return
+        if (!stillWorldAnimating(layer)) return
+        startDriftFrames(layer)
+    }
+
     private fun disarmFrameLoop(layer: AodTransitionLayer) {
         val listener = frameLoops.remove(layer) ?: return
         runCatching { layer.viewTreeObserver.removeOnPreDrawListener(listener) }
@@ -605,6 +811,9 @@ object AodStageHook {
         disarmDrift(layer)
         disarmDisplayWake(layer)
         clockTails.remove(layer)
+        cancelV2ClockTail(layer)
+        settledLayers.remove(layer)
+        doneEdges.remove(layer)
         logThrottled("stage-disarm", "帧泵已撤")
     }
 
@@ -640,8 +849,57 @@ object AodStageHook {
 
     private val choreoCallbacks = WeakHashMap<AodTransitionLayer, Choreographer.FrameCallback>()
 
+    /** 层 → 上次真正出帧的 vsync 时刻。 */
+    private val lastPumpNanos = WeakHashMap<AodTransitionLayer, Long>()
+
+    /** 层 → 当前是否已被节拍门限速（只用于一次性诊断）。 */
+    private val frameCapped = WeakHashMap<AodTransitionLayer, Boolean>()
+
+    /** 层 → 出帧间隔统计：[帧数, 累计纳秒, 最小间隔, 超过 21ms 的帧数]。 */
+    private val paceStat = WeakHashMap<AodTransitionLayer, LongArray>()
+
+    /**
+     * 出帧节拍门：单帧成本高于 120Hz 的 8.3ms 槽，逐 vsync 抢帧会让帧间隔在
+     * 8.3/16.6/25ms 之间跳（2/2/3 节拍），看起来一顿一顿；隔一个 vsync 出一次
+     * 即得到整齐的 16.6ms 节拍。60Hz 屏上 vsync 间隔本就 ≥16.6ms，门恒开。
+     */
+    private fun frameDue(layer: AodTransitionLayer, frameTimeNanos: Long): Boolean {
+        val last = lastPumpNanos[layer] ?: 0L
+        if (AodFramePacing.due(last, frameTimeNanos)) {
+            if (last > 0L && frameTimeNanos > last) recordPace(layer, frameTimeNanos - last)
+            lastPumpNanos[layer] = frameTimeNanos
+            frameCapped.remove(layer)
+            return true
+        }
+        if (frameCapped[layer] != true) {
+            frameCapped[layer] = true
+            logThrottled("stage-frame-pacing", "单帧成本高于 120Hz 槽，出帧限到 60Hz 节拍")
+        }
+        return false
+    }
+
+    /** 累积出帧间隔，每 120 帧打一条汇总：平均/最小间隔与掉槽帧数直接反映观感是否均匀。 */
+    private fun recordPace(layer: AodTransitionLayer, gapNanos: Long) {
+        val stat = paceStat[layer] ?: LongArray(4).also { it[2] = Long.MAX_VALUE; paceStat[layer] = it }
+        stat[0]++
+        stat[1] += gapNanos
+        if (gapNanos < stat[2]) stat[2] = gapNanos
+        if (gapNanos > 21_000_000L) stat[3]++
+        if (stat[0] < 120L) return
+        Lg.i(TAG, "stage-pace n=${stat[0]} avg=${stat[1] / stat[0] / 1_000_000L}ms min=${stat[2] / 1_000_000L}ms over21=${stat[3]}")
+        stat[0] = 0L
+        stat[1] = 0L
+        stat[2] = Long.MAX_VALUE
+        stat[3] = 0L
+    }
+
     /** 层 → 挂载舞台：转场中途宿主会把子视图全摘掉，靠这份账本把层挂回去。 */
     private val layerStage = WeakHashMap<AodTransitionLayer, ViewGroup>()
+
+    /** 层 → 实际挂载点：息屏根压住系统时钟时，层挂在息屏根之外。 */
+    private val layerMount = WeakHashMap<AodTransitionLayer, MountPoint>()
+
+    private class MountPoint(val parent: ViewGroup, val index: Int)
 
     /** 内部时间轴需要自己续帧：宿主静止时不会重绘，只靠 OnPreDraw 会停在中途。 */
     private fun startChoreographer(layer: AodTransitionLayer): Boolean {
@@ -649,16 +907,34 @@ object AodStageHook {
             logThrottled("stage-choreo-rearm", "帧回调本就在位，不重复武装 att=${layer.isAttachedToWindow}")
             return false
         }
+        // 建边事件走 binder 线程，取不到 Looper 时不能把回调留在账本里：残留会让主线程后续武装被当成「已在位」
+        val choreo = try {
+            Choreographer.getInstance()
+        } catch (t: Throwable) {
+            logThrottled(
+                "stage-choreo-nolooper",
+                "当前线程无 Looper，帧回调不在此武装 ${t.javaClass.simpleName}",
+            )
+            return false
+        }
         val callback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
+                if (!frameDue(layer, frameTimeNanos)) {
+                    if (layer.isAttachedToWindow) {
+                        runCatching { choreo.postFrameCallback(this) }
+                    } else {
+                        choreoCallbacks.remove(layer)
+                    }
+                    return
+                }
                 val playing = try {
-                    pump(layer)
+                    pump(layer, "choreo")
                 } catch (t: Throwable) {
                     Lg.e(TAG, "stage-choreo-err ${t.javaClass.simpleName}: ${t.message}", t)
                     false
                 }
                 if (playing && layer.isAttachedToWindow) {
-                    Choreographer.getInstance().postFrameCallback(this)
+                    runCatching { choreo.postFrameCallback(this) }
                 } else {
                     choreoCallbacks.remove(layer)
                     logThrottled("stage-choreo-stop", "转场收尾，帧回调已撤")
@@ -666,7 +942,11 @@ object AodStageHook {
             }
         }
         choreoCallbacks[layer] = callback
-        Choreographer.getInstance().postFrameCallback(callback)
+        if (!runCatching { choreo.postFrameCallback(callback) }.isSuccess) {
+            choreoCallbacks.remove(layer)
+            logThrottled("stage-choreo-nolooper", "帧回调投递失败，已清账本")
+            return false
+        }
         logThrottled("stage-choreo-start", "内部时间轴起播，帧回调已武装")
         return true
     }
@@ -694,9 +974,10 @@ object AodStageHook {
             return
         }
         if (layer.parent != null) return
-        stage.addView(
+        val point = layerMount[layer] ?: MountPoint(stage, 0)
+        point.parent.addView(
             layer,
-            if (stateOfStage(stage) == SceneState.AOD) 0 else bouncerIndex(stage),
+            point.index.coerceIn(0, point.parent.childCount),
             ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -705,24 +986,32 @@ object AodStageHook {
         logThrottled("stage-reattach", "层被宿主摘掉，已挂回 stage=${stage.javaClass.simpleName}")
     }
 
-    /** 返回本帧是否仍在播放（供帧回调决定是否续帧）。 */
-    private fun pump(layer: AodTransitionLayer): Boolean {
+    /** 返回本帧是否仍在播放（供帧回调决定是否续帧）；via 标明本次调用的驱动方。 */
+    private fun pump(layer: AodTransitionLayer, via: String): Boolean {
         if (!refreshGate()) {
             logThrottled("stage-pump-gate", "帧泵空转：门控关闭，本帧直接退出")
+            settledLayers.remove(layer)
+            doneEdges.remove(layer)
             layer.bind(null, null, playing = false)
             layer.bindEffect(null, 0f)
             layer.bindWorld(null, SceneState.AOD, null, 0f, 0f, 0f, false, 0f)
+            handBackSystemContent(layer)
             releaseContentLayers(layer)
             clockTails.remove(layer)
+            cancelV2ClockTail(layer)
             return false
         }
         reattachIfDetached(layer)
+        if (layer.heldSurface != null && holdUntilNewEdge(layer)) return true
         val pumpSurface = surfaceStateOf(layer)
         if (!surfaceGate(pumpSurface)) {
             logThrottled("stage-surface-off", "该面开关关闭，撤效果 surface=$pumpSurface")
+            settledLayers.remove(layer)
+            doneEdges.remove(layer)
             layer.bind(null, null, playing = false)
             layer.bindEffect(null, 0f)
             layer.bindWorld(null, SceneState.AOD, null, 0f, 0f, 0f, false, 0f)
+            handBackSystemContent(layer)
             releaseContentLayers(layer)
             clockTails.remove(layer)
             disarmDrift(layer)
@@ -731,57 +1020,214 @@ object AodStageHook {
         }
         if (pumpSurface == SceneState.AOD && !displayAllowsAod()) {
             releaseForDisplay(layer)
+            settledLayers.remove(layer)
+            doneEdges.remove(layer)
             return false
         }
-        if (secureInputVisible(layer)) {
-            logThrottled("stage-secure", "安全输入界面可见，撤效果")
+        // 息屏在屏时就把覆盖窗建好：临场建窗要等布局，唤醒边首帧会画在未上屏的窗口上。
+        // 静止态可能一直不落位（镜片自转让世界层常动），不能只靠 applyStatic 触发。
+        if (pumpSurface == SceneState.AOD && aodRootVisible(layer)) prewarmOverlayStage()
+        if (pumpSurface == SceneState.AOD && !aodRootVisible(layer)) {
+            // 层挂在息屏根之外时，息屏根 GONE 就代表不在息屏态，不能把世界层留在锁屏/桌面上。
+            // 目标是锁屏的边例外：窗口根就是合法舞台，撤层这一刻改挂过去续播，否则整条边零帧。
+            val exitEdge = AodHandoffHook.currentEdgeOrNull()
+            val handover = when {
+                LazyMountPolicy.continuesOnLockStage(exitEdge) -> mountLockStageForAodExit(exitEdge!!)
+                LazyMountPolicy.continuesOnOverlayStage(exitEdge) -> mountOverlayStageForAodExit(exitEdge!!)
+                else -> false
+            }
+            logThrottled(
+                "stage-aod-hidden",
+                "息屏根不可见，撤效果 handover=$handover edge=$exitEdge " +
+                    "att=${layer.isAttachedToWindow} shown=${layer.isShown} " +
+                    "parent=${layer.parent?.javaClass?.simpleName ?: "null"} " +
+                    "stage=${layerStage[layer]?.javaClass?.simpleName ?: "null"} " +
+                    "stageShown=${layerStage[layer]?.isShown}",
+            )
+            if (!handover) {
+                settledLayers.remove(layer)
+                doneEdges.remove(layer)
+                layer.bind(null, null, playing = false)
+                layer.bindEffect(null, 0f)
+                layer.bindWorld(null, SceneState.AOD, null, 0f, 0f, 0f, false, 0f)
+                handBackSystemContent(layer)
+                releaseContentLayers(layer)
+                clockTails.remove(layer)
+                cancelV2ClockTail(layer)
+                disarmDrift(layer)
+                disarmDisplayWake(layer)
+                stopChoreographer(layer)
+                return false
+            }
+            // 改挂成功但新边还没起播：这段时间钉住息屏面继续出像素。
+            // 撤层会让迁移窗口整屏空（实测黑 2 帧）；就地按旧边收尾则会先闪一帧锁屏静止态。
+            holdAodSurface(layer, exitEdge!!)
+            return true
+        }
+        if (secureInputUnderLayer(layer)) {
+            logThrottled("stage-secure", "安全输入界面会被本层盖住，撤效果")
+            settledLayers.remove(layer)
+            doneEdges.remove(layer)
             layer.bind(null, null, playing = false)
             layer.bindEffect(null, 0f)
             layer.bindWorld(null, SceneState.AOD, null, 0f, 0f, 0f, false, 0f)
+            handBackSystemContent(layer)
             releaseContentLayers(layer)
             clockTails.remove(layer)
+            cancelV2ClockTail(layer)
             return false
         }
         val bridge = AodHandoffHook.bridgeOrNull()
         if (bridge == null) {
             logThrottled("stage-nobridge", "求值桥未就绪")
+            settledLayers.remove(layer)
+            doneEdges.remove(layer)
             layer.bind(null, null, playing = false)
             layer.bindEffect(null, 0f)
             layer.bindWorld(null, SceneState.AOD, null, 0f, 0f, 0f, false, 0f)
+            handBackSystemContent(layer)
             releaseContentLayers(layer)
             clockTails.remove(layer)
+            cancelV2ClockTail(layer)
             return false
         }
         AodHandoffHook.refreshRevealCapability()
         bridge.advance()
         val params = bridge.evaluateNow()
         val edge = params.edge
+        // 已离开锁屏才兜底撤压暗：完结的旧边会一直挂在桥上，按「有边就撤」会在密码盘出现时撤掉让位。
+        // V2 门开时旧桥停在冻结边（可能正是 LOCK_TO_HOME），让位只能由 V2 或系统显隐信号清。
+        if (!TransitionSignalBus.gateOpen() && BouncerVeilPolicy.clearOnEdge(edge)) {
+            clearBouncerVeil("edge=$edge")
+        }
         val cs = bridge.clock.state()
         logFast(
             "stage-pump-tick",
             "edge=$edge t=${"%.3f".format(params.t)} ct=${"%.3f".format(cs.t)} " +
                 "src=${cs.source} playing=${cs.playing} saw=${bridge.clock.pumpSawMovement()} " +
-                "active=${params.active} surface=$pumpSurface att=${layer.isAttachedToWindow}",
+                "active=${params.active} surface=$pumpSurface att=${layer.isAttachedToWindow} " +
+                "via=$via choreo=${choreoCallbacks.containsKey(layer)}",
         )
+        // 灭屏边由系统自己的平滑熄屏动画接管：本层再压一遍会与系统错相，实测亮度先压到
+        // 一半又被本层拉回（回弹闪一下）。息屏根真正上屏后，静止链再接手画息屏面。
+        if (DozingEntryGate.defersToSystem(pumpSurface, edge, isDozingOnLockHost(layer))) {
+            if (settledLayers[layer] != SettledKey(edge, SceneState.LOCK)) {
+                settledLayers[layer] = SettledKey(edge, SceneState.LOCK)
+                doneEdges.remove(layer)
+                layer.bind(null, null, playing = false)
+                layer.bindEffect(null, 0f)
+                layer.bindWorld(null, SceneState.LOCK, null, 0f, 0f, 0f, false, 0f)
+                layer.bindSelfClock(null)
+                syncSystemAodContent(layer, active = false)
+                syncLockClockHidden(layer, active = false)
+                releaseContentLayers(layer)
+                clockTails.remove(layer)
+                cancelV2ClockTail(layer)
+                logThrottled(
+                    "stage-dozing-sysanim",
+                    "灭屏边交回系统平滑动画 edge=$edge surface=$pumpSurface",
+                )
+            }
+            return false
+        }
         if (edge != null && !AodSurfaceGate.edge(gateEnabled, edge, screenShow, lockShow)) {
+            // 该边被开关挡住时也是静止态：同一「边+面」只落一次，否则「撤 → 重推压暗」每帧互相续帧
+            if (settledLayers[layer] == SettledKey(edge, staticState(layer))) return false
             logThrottled("stage-edge-gate", "该边两端均未开，不起播 edge=$edge")
             layer.bind(null, null, playing = false)
             clockTails.remove(layer)
             applyStatic(layer)
+            settledLayers[layer] = SettledKey(edge, staticState(layer))
             return false
         }
-        if (edge == null || !params.active) {
+        // V2 门开时系统泵不再推进旧桥，桥会停在最后一条非息屏边；照它取层会把息屏世界画成全透明，
+        // 压暗也按那条边的终点态给。幕布收起后交给静止链，幕布在画时仍留给幕布，避免两套输入写同一层。
+        if (TransitionSignalBus.gateOpen() && !TransitionSignalBus.curtainShowing()) {
+            if (settledLayers[layer] == SettledKey(null, staticState(layer))) return false
             layer.bind(null, null, playing = false)
             clockTails.remove(layer)
             applyStatic(layer)
+            settledLayers[layer] = SettledKey(null, staticState(layer))
+            logThrottled(
+                "stage-static-v2-${staticState(layer).name}",
+                "V2 下静止链接管 state=${staticState(layer)} 旧边=$edge " +
+                    "dim=${"%.2f".format(sceneLayers.dim)} aod=${"%.2f".format(sceneLayers.aodAlpha)} " +
+                    "lk=${"%.2f".format(sceneLayers.lockAlpha)} ha=${"%.2f".format(sceneLayers.homeAlpha)} " +
+                    "wp=${"%.3f".format(sceneLayers.wallpaperScale)}",
+            )
+            return false
+        }
+        if (edge == null || !params.active) {
+            if (settledLayers[layer] == SettledKey(null, staticState(layer))) return false
+            layer.bind(null, null, playing = false)
+            clockTails.remove(layer)
+            applyStatic(layer)
+            settledLayers[layer] = SettledKey(null, staticState(layer))
+            Lg.i(TAG, "stage-static: edge=$edge active=${params.active} state=${staticState(layer)}")
             return false
         }
         val running = clockTails[layer]
         if (running != null && running.edge != edge) clockTails.remove(layer)
-        SystemSceneMotion.sample(edge, params.t, sceneLayers, edgeMs = stageEdgeMs(edge))
-        sceneLayers.wallpaperScale = enterZoomOf(edge, params.t, sceneLayers.wallpaperScale)
+        val edgeDone = params.t >= 1f
+        if (!edgeDone) clockTailDone.remove(layer)
+        if (edgeDone) {
+            if (overlayEdge == edge) scheduleOverlayRemoval("edge-done")
+            noteClockTail(layer, edge)
+            clearEdgeStart()
+        }
+        // 非息屏舞台落位后按静止态收尾：求值器会把 active 一直挂到系统收边，
+        // 继续按末帧参数整层铺会把压暗与效果层永久留在锁屏/桌面上。
+        // 息屏舞台同样收：世界层不再随时间变化时继续整屏重算只会把 OnPreDraw 拖成满帧。
+        val aodWorldIdle = staticState(layer) == SceneState.AOD && !stillWorldAnimating(layer)
+        val settleNow = edgeDone && !cs.playing && !clockTails.containsKey(layer) &&
+            enterZoomFrom <= 0f && (staticState(layer) != SceneState.AOD || aodWorldIdle)
+        if (settleNow) {
+            if (settledLayers[layer] == SettledKey(edge, staticState(layer))) return false
+            if (doneEdges[layer] == edge) {
+                settledLayers[layer] = SettledKey(edge, staticState(layer))
+                applyStatic(layer)
+                Lg.i(TAG, "stage-settle: edge=$edge state=${staticState(layer)} worldIdle=$aodWorldIdle")
+                return false
+            }
+            doneEdges[layer] = edge
+        } else {
+            doneEdges.remove(layer)
+        }
+        settledLayers.remove(layer)
+        val edgeMs = stageEdgeMs(edge)
+        // 退场进度与逐帧日志必须用同一个取时点，否则日志 el 与 ex 对不上公式
+        val elapsedNow = if (edgeStartMs > 0L) SystemClock.uptimeMillis() - edgeStartMs else -1L
+        SystemSceneMotion.sample(edge, params.t, sceneLayers, edgeMs = edgeMs)
+        applyLockExitElapsed(edge, elapsedNow)
+        sceneLayers.wallpaperScale = WallpaperZoomSettle.edgeZoom(
+            edge, params.t, enterZoomOf(edge, params.t, sceneLayers.wallpaperScale),
+        )
+        // 本层不画桌面图标：内容段整窗不透明，末尾短淡出让真桌面接手，避免图标被压住整条边。
+        // 淡的是层内内容，不是整窗：自绘钟要飞到落点再交接，跟窗一起淡会在半路消失。
+        val overlay = overlayHost
+        if (overlay != null && mounted[overlay] === layer) {
+            if (overlayEdge == edge) {
+                val fade = StageOverlayFadePolicy.alpha(edge, params.t, sceneLayers.homeAlpha)
+                if (overlay.alpha != 1f) overlay.alpha = 1f
+                layer.bindContentAlpha(fade)
+                logFast(
+                    "stage-overlay-state",
+                    "hid=${System.identityHashCode(overlay)} alpha=${"%.3f".format(fade)} " +
+                        "att=${overlay.isAttachedToWindow} shown=${overlay.isShown} " +
+                        "size=${overlay.width}x${overlay.height} t=${"%.3f".format(params.t)} ha=${"%.3f".format(sceneLayers.homeAlpha)}",
+                    FAST_THROTTLE_MS,
+                )
+            }
+        } else {
+            layer.bindContentAlpha(1f)
+        }
+        val targetState = staticState(layer)
+        layer.surface = targetState
         layer.bind(params, sceneLayers, playing = true)
-        applyWorld(layer, staticState(layer), edge, params.t, sceneLayers.aodAlpha)
+        // 边已走完的息屏静止段按静止语义绑世界层：继续带已结束的边会让世界层永远按边内末帧渲染
+        // （手绘不再逐帧补点、镜片自转门被关）。
+        val worldEdge = if (edgeDone && pumpSurface == SceneState.AOD) null else edge
+        applyWorld(layer, staticState(layer), worldEdge, params.t, sceneLayers.aodAlpha)
         applyClockAnchor(layer, edge, params.t, sceneLayers.aodClockScale)
         applyEffect(
             layer,
@@ -791,26 +1237,33 @@ object AodStageHook {
         applyContentLayers(layer, params, sceneLayers, edge)
         applyPills(layer)
         applyWidgets(layer)
-        val edgeDone = params.t >= 1f
-        if (edgeDone) noteClockTail(layer, edge)
+        if (edgeDone && targetState == SceneState.AOD && stillWorldAnimating(layer)) {
+            ensureStillFrameDriver(layer)
+        }
         if (clockTails.containsKey(layer) || enterZoomFrom > 0f) startChoreographer(layer)
         logThrottled(
             "stage-frame",
             "edge=$edge t=${"%.3f".format(params.t)} mask=${params.maskEnabled} byFrame=${params.maskByFrame} r=${"%.0f".format(params.maskRadius)} dim=${"%.2f".format(sceneLayers.dim)} clock=${"%.3f".format(sceneLayers.aodClockScale)}",
         )
         val pose = DesktopClockAnchorBridge.machine.pose
-        val fastLine = "edge=$edge t=${"%.3f".format(params.t)} dim=${"%.3f".format(sceneLayers.dim)} " +
+        val fastLine = "edge=$edge t=${"%.3f".format(params.t)} em=$edgeMs el=$elapsedNow dim=${"%.3f".format(sceneLayers.dim)} " +
             "wp=${"%.3f".format(sceneLayers.wallpaperScale)} aod=${"%.3f".format(sceneLayers.aodAlpha)} " +
             "cx=${"%.4f".format(pose.centerX)} cy=${"%.4f".format(pose.centerY)} " +
             "s=${"%.4f".format(pose.scale)} a=${"%.3f".format(pose.alpha)} " +
             "maskR=${"%.0f".format(params.maskRadius)} " +
-            "att=${layer.isAttachedToWindow} par=${layer.parent?.javaClass?.simpleName ?: "null"} " +
-            "lk=${"%.3f".format(sceneLayers.lockAlpha)}"
+            "att=${layer.isAttachedToWindow} shown=${layer.isShown} par=${layer.parent?.javaClass?.simpleName ?: "null"} " +
+            "lk=${"%.3f".format(sceneLayers.lockAlpha)} ha=${"%.3f".format(sceneLayers.homeAlpha)} " +
+            "ex=${"%.3f".format(lockExitLastEased)} " +
+            "dw=${"%.3f".format(lastDriftWeight)}"
         // 边内按 120ms 采；落位那一帧不受节流，否则端点会被吞掉、逐帧判据判不了终点
         if (params.t < 1f) {
             // 边还在跑 ⇒ 上次落位账本作废，否则同一条边第二次播放的末帧会被吞
             fastDoneEdge = null
-            logFast("stage-frame-fast", fastLine)
+            val lockExit = edge == TransitionEdge.LOCK_TO_HOME || edge == TransitionEdge.HOME_TO_LOCK
+            // 系统泵接管后整条边只有约 300ms、退场窗仅其前四分之一：必须逐帧采才量得到窗口宽窄
+            val pumpFed = AodHandoffHook.bridgeOrNull()?.clock?.pumpSawMovement() == true
+            val fastMs = if (lockExit && pumpFed) 0L else FAST_THROTTLE_MS
+            logFast("stage-frame-fast", fastLine, fastMs)
         } else if (fastDoneEdge != edge) {
             fastDoneEdge = edge
             Lg.i(TAG, "stage-frame-fast: $fastLine")
@@ -818,24 +1271,141 @@ object AodStageHook {
         return !edgeDone || clockTailPending(layer)
     }
 
+    /**
+     * 锁屏↔桌面的退场侧改按边起点墙钟求值：系统泵会把整条边压到几百毫秒，
+     * 按 t 查表会把 200ms 退场缩成几十毫秒并在泵首写处跳变；墙钟与边长无关。
+     *
+     * 只覆盖离场层（解锁退锁屏、上滑回锁退桌面），进场侧原样；起点未知时退回 t 口径。
+     */
+    private fun applyLockExitElapsed(edge: TransitionEdge, elapsedMs: Long) {
+        if (edge != TransitionEdge.LOCK_TO_HOME && edge != TransitionEdge.HOME_TO_LOCK) return
+        if (elapsedMs < 0L) return
+        val eased = SystemSceneMotion.lockExitEased(elapsedMs)
+        // 同一帧内保持单向：系统时钟回拨或补帧会让 elapsed 倒退，退场不许回涨
+        if (eased < lockExitLastEased) return
+        lockExitLastEased = eased
+        if (edge == TransitionEdge.LOCK_TO_HOME) {
+            sceneLayers.lockAlpha = 1f - eased
+            sceneLayers.lockScale = SystemSceneMotion.lockExitScale(
+                SystemSceneMotion.LOCK_SCALE_PANORAMIC_FROM,
+                SystemSceneMotion.LOCK_SCALE_PANORAMIC_TO,
+                eased,
+            )
+        } else {
+            sceneLayers.homeAlpha = 1f - eased
+            sceneLayers.homeScale = SystemSceneMotion.lockExitScale(1f, SystemSceneMotion.HOME_SCALE_IN, eased)
+        }
+    }
+
+    /** 记录边起点：同一边不重置，换边才重新计时并清单调账本。 */
+    private fun markEdgeStart(edge: TransitionEdge) {        if (edgeStartEdge == edge && edgeStartMs > 0L) return
+        edgeStartEdge = edge
+        edgeStartMs = SystemClock.uptimeMillis()
+        lockExitLastEased = -1f
+    }
+
+    /** 边结束/撤回时清起点与单调账本，下次起播重新计时。 */
+    private fun clearEdgeStart() {
+        edgeStartEdge = null
+        edgeStartMs = 0L
+        lockExitLastEased = -1f
+    }
+
     /** 静止态：按当前舞台可见性取静态分层，壁纸效果满强度，内容层交回系统。 */
     private fun applyStatic(layer: AodTransitionLayer) {
         val state = staticState(layer)
+        if (BouncerVeilPolicy.clearOnStatic(state)) clearBouncerVeil("static=$state")
+        // 系统底部只有 start/end 两槽，第 3 个起必须自绘；与有没有样式世界无关
+        applyExtraPills(layer, state)
+        // 没有样式世界时锁屏不归本层：自绘钟对不上系统按壁纸/通知随时序变化的锁屏钟，
+        // 静止期整层交回，锁屏保持原厂时钟的位置与字号。
+        if (state == SceneState.LOCK && worldSpec() == null) {
+            val special = effectiveEffects().specialId
+            if (special == EffectCatalog.LOCK_SP_BOKEH || special == EffectCatalog.LOCK_SP_DEPTH_3D) {
+                // 景深主体必须压在系统锁屏钟之上：壁纸链不接景深，交回整层会连主体一起消失
+                layer.surface = state
+                layer.bind(null, sceneLayers, playing = false)
+                layer.bindWorld(null, SceneState.AOD, null, 0f, 0f, 0f, false, 0f)
+                layer.bindSelfClock(null)
+                handBackSystemContent(layer)
+                releaseContentLayers(layer)
+                applyEffect(layer, EffectOverlayPolicy.visibilityOf(state), sceneLayers.wallpaperScale)
+                logThrottled("stage-static-bokeh", "锁屏无世界层，保留主体叠层 state=$state")
+                return
+            }
+            layer.surface = state
+            layer.bind(null, null, playing = false)
+            layer.bindEffect(null, 0f)
+            layer.bindWorld(null, SceneState.AOD, null, 0f, 0f, 0f, false, 0f)
+            handBackSystemContent(layer)
+            releaseContentLayers(layer)
+            logThrottled("stage-static-handback", "锁屏无样式世界，时钟交回系统")
+            return
+        }
+        layer.surface = state
         SystemSceneMotion.sampleStatic(state, sceneLayers)
         enterZoomEdge = null
         enterZoomFrom = 0f
         layer.bind(null, sceneLayers, playing = false)
-        applyWorld(layer, state, null, 0f, sceneLayers.aodAlpha)
+        // 幕布在画同一个照片世界时静态层不再重画：共用渲染器的纹理缓存会被两套输入反复打穿。
+        if (state == SceneState.AOD && v2PhotoCurtainActive()) {
+            logThrottled("stage-static-v2-skip", "V2 幕布在画照片世界，静止层不重画 state=$state")
+        } else {
+            applyWorld(layer, state, null, 0f, sceneLayers.aodAlpha)
+        }
         applyEffect(layer, EffectOverlayPolicy.visibilityOf(state), sceneLayers.wallpaperScale)
         releaseContentLayers(layer, keepClocks = true)
+        if (state == SceneState.AOD && hostSurface(layer) != SceneState.AOD) {
+            hiddenLockPose.set(0f, 1f, 0f, 0f)
+            ContentLayerApply.apply(findLockRoot(layer), SceneState.LOCK, hiddenLockPose)
+            ContentLayerApply.apply(findLockNotifications(layer), SceneState.LOCK, hiddenLockPose)
+        }
         applyStaticClock(layer, state)
+        // 小组件与时钟同属静止期内容：只在边内挂、边末就撤，等于设置里那堆开关白配
+        applyWidgets(layer)
         if (state == SceneState.AOD) {
             armDrift(layer)
+            if (stillWorldAnimating(layer)) startDriftFrames(layer)
             armDisplayWake(layer)
+            prewarmOverlayStage()
         } else {
             disarmDrift(layer)
             disarmDisplayWake(layer)
+            dropPrewarmedOverlay()
         }
+    }
+
+    /**
+     * 息屏静止期先把覆盖窗建好（透明、不上层）。
+     *
+     * 唤醒边只有几百毫秒，临场建窗要等窗口挂载与首帧布局，实测会先闪一两帧桌面；
+     * 窗口在位时改挂只差一层挂载，首帧就跟得上。
+     */
+    private fun prewarmOverlayStage() {
+        val prev = overlayHost
+        if (prev != null && prev.isAttachedToWindow) return
+        val now = SystemClock.uptimeMillis()
+        if (now - prewarmAtMs < PREWARM_RETRY_MS) return
+        prewarmAtMs = now
+        val ctx = stageContext() ?: return
+        val host = ensureOverlayHost(ctx) ?: return
+        host.alpha = 0f
+        if (host !== prev) {
+            Lg.i(TAG, "stage-overlay-prewarm hid=${System.identityHashCode(host)} att=${host.isAttachedToWindow}")
+        }
+    }
+
+    private var prewarmAtMs = 0L
+
+    /**
+     * 预建窗只服务息屏期：离开息屏后必须撤，否则整块全屏窗口会跟着进程常驻。
+     *
+     * 正在承载边的窗口不在这里撤，交给边末 / 换边路径，避免把在画的边连窗摘掉。
+     */
+    private fun dropPrewarmedOverlay() {
+        val host = overlayHost ?: return
+        if (overlayEdge != null || mounted.containsKey(host)) return
+        scheduleOverlayRemoval("aod-idle-exit")
     }
 
     /** 静止态时钟落位：按面取宿主与锚点，息屏叠防烧屏漂移。 */
@@ -845,6 +1415,21 @@ object AodStageHook {
             return
         }
         val surface = surfaceOf(layer)
+        val machine = DesktopClockAnchorBridge.machine
+        syncClockAnchors(machine)
+        DesktopClockAnchorBridge.publishHandoff(null, 0f, state)
+        val anchorState = if (surface == EditSurface.AOD) SceneState.AOD else SceneState.LOCK
+        val anchor = machine.anchorOf(anchorState)
+        val visible = clockVisibility(surface, 1f)
+        val posed = withHandPaintFade(withDrift(anchor, surface), anchorState, null)
+            .let { it.copy(alpha = it.alpha * visible) }
+        // V2 补尾期：静止落位也要沿用边末进场系数，否则泵的下一帧会把钟弹回 1.0。
+        val tailScale = v2ClockTails[layer]?.let { tail ->
+            val elapsed = SystemClock.uptimeMillis() - tail.startMs
+            AodClockEntry.scaleAt(AodClockEntry.tailProgress(elapsed, tail.edgeMs))
+        } ?: 1f
+        val posedTail = if (tailScale == 1f) posed else posed.copy(scale = posed.scale * tailScale)
+        val applied = syncSelfClock(layer, surface, anchorState, posedTail)
         val clock = clockViewOf(stage, surface)
         if (clock == null) {
             logThrottled(
@@ -853,15 +1438,11 @@ object AodStageHook {
             )
             return
         }
-        val machine = DesktopClockAnchorBridge.machine
-        syncClockAnchors(machine)
-        DesktopClockAnchorBridge.publishHandoff(null, 0f, state)
-        val anchorState = if (surface == EditSurface.AOD) SceneState.AOD else SceneState.LOCK
-        val anchor = machine.anchorOf(anchorState)
         ClockAnchorApply.apply(
-            clock, anchorState,
-            withHandPaintFade(withDrift(anchor, surface), anchorState, null), "static",
+            clock, anchorState, applied, "static",
+            rest = clockBases[anchorState] ?: anchor,
         )
+        noteAodClockApplied(clock, anchorState)
     }
 
     private val driftRuns = WeakHashMap<AodTransitionLayer, Runnable>()
@@ -915,6 +1496,14 @@ object AodStageHook {
         if (driftFrames.containsKey(layer)) return
         val callback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
+                if (!frameDue(layer, frameTimeNanos)) {
+                    if (layer.isAttachedToWindow) {
+                        runCatching { Choreographer.getInstance().postFrameCallback(this) }
+                    } else {
+                        driftFrames.remove(layer)
+                    }
+                    return
+                }
                 if (!layer.isAttachedToWindow || !surfaceGate(SceneState.AOD) || staticState(layer) != SceneState.AOD) {
                     driftFrames.remove(layer)
                     return
@@ -955,13 +1544,16 @@ object AodStageHook {
         val e = displayEntry()
         if (!e.allowDynamic) return false
         val s = settingsCached() ?: return false
+        val window = spinWindowSpeed(SystemClock.uptimeMillis())
         val animating = AodSpinGate.stillAnimating(
             e.allowDynamic, spec.lens,
             s.param(EffectParams.AOD_ROTATE_SPEED),
             s.param(EffectParams.AOD_COLOR_MIX),
             s.param(EffectParams.AOD_PHOTO_TILT),
+            spec.photo != null && PhotoStyleMotion.tiltEnabled(spec.photo.id),
+            spinWindowRunning = window > 0f,
         )
-        logSpinGate("still", spec.lens, SceneState.AOD, null, animating)
+        logSpinGate("still", spec.lens, SceneState.AOD, null, animating, win = window)
         return animating
     }
 
@@ -972,23 +1564,33 @@ object AodStageHook {
         state: SceneState,
         edge: TransitionEdge?,
         on: Boolean,
+        ramp: Float = 1f,
+        win: Float = 1f,
     ) {
-        val key = "$isLens|$state|$on"
+        val key = "$phase|$isLens|$state|$on"
         val now = SystemClock.uptimeMillis()
-        // 同帧内静止重推与播放路径交替给出不同判定，只按键判重挡不住，再加一道时间闸
-        if (lastSpinGateKeys[phase] == key && now - lastSpinGateAt < SPIN_GATE_LOG_MS) return
-        lastSpinGateKeys[phase] = key
-        lastSpinGateAt = now
-        Lg.i(TAG, "stage-spin-gate phase=$phase lens=$isLens state=$state edge=$edge on=$on")
+        // 同帧内静止重推与播放路径交替给出不同结论，按结论各自计时才不会每帧刷
+        val last = spinGateAt[key]
+        if (last != null && now - last < SPIN_GATE_LOG_MS) return
+        spinGateAt[key] = now
+        if (spinGateAt.size > 32) spinGateAt.clear()
+        Lg.i(
+            TAG,
+            "stage-spin-gate phase=$phase lens=$isLens state=$state edge=$edge on=$on " +
+                "ramp=${"%.2f".format(ramp)} win=${"%.2f".format(win)}",
+        )
     }
 
-    /** 按 phase 分别记上次判定：同帧内 play/still 交替、edge 在 null 与真实边之间跳动，键里带它们会每帧都判「变了」。 */
-    private val lastSpinGateKeys = HashMap<String, String>()
-    private var lastSpinGateAt = 0L
+    /** 每条结论（phase+样式+态+判定）各自限频，交替结论互不顶掉对方的时间闸。 */
+    private val spinGateAt = HashMap<String, Long>()
 
     /** 逐帧重推静止态世界层输入：自转与混色随时间走，不重算系统分层。 */
     private fun refreshStillWorld(layer: AodTransitionLayer) {
         if (worldSpec() == null) return
+        if (v2PhotoCurtainActive()) {
+            logThrottled("stage-still-v2-skip", "V2 幕布在画照片世界，静止帧循环不重画")
+            return
+        }
         applyWorld(layer, SceneState.AOD, null, 0f, sceneLayers.aodAlpha)
     }
 
@@ -1011,12 +1613,14 @@ object AodStageHook {
                 ContentMotionSource.fill(layers!!, edge, contentGateNow(edge, params.t), contentPoses)
             ContentMotionSource.Source.PARAMS -> ContentLayerMapper.map(params, contentPoses)
         }
-        logContentSource(useLayers, edge)
+        logContentSource(useLayers, edge, params.t)
         val stage = layer.parent as? View
         val aodContainer = if (surfaceOf(layer) == EditSurface.AOD) stage else null
         val lockContainer = findLockRoot(layer)
+        val lockNotifs = findLockNotifications(layer)
         ContentLayerApply.apply(aodContainer, SceneState.AOD, contentPoses.aod)
         ContentLayerApply.apply(lockContainer, SceneState.LOCK, contentPoses.lock)
+        ContentLayerApply.apply(lockNotifs, SceneState.LOCK, contentPoses.lock)
         if (contentPoses.home.identity.not() && !homeLogged) {
             homeLogged = true
             Lg.i(TAG, "stage-content-home: 桌面容器在 Launcher 进程，本进程不写")
@@ -1028,6 +1632,7 @@ object AodStageHook {
         val stage = layer.parent as? View
         ContentLayerApply.restore(stage, SceneState.AOD)
         ContentLayerApply.restore(findLockRoot(layer), SceneState.LOCK)
+        ContentLayerApply.restore(findLockNotifications(layer), SceneState.LOCK)
         if (!keepClocks) {
             restoreClocks(layer)
             DesktopClockAnchorBridge.releaseHandoff("teardown")
@@ -1039,8 +1644,19 @@ object AodStageHook {
     /** 两面时钟各自还原：只撤本件写过的那一面，另一面不受影响。 */
     private fun restoreClocks(layer: AodTransitionLayer) {
         val stage = layer.parent as? ViewGroup ?: return
-        ClockAnchorApply.restore(findAodClock(stage), SceneState.AOD)
+        ClockAnchorApply.restore(aodClockTarget(stage), SceneState.AOD)
+        aodClockBound = null
         ClockAnchorApply.restore(findLockClock(stage), SceneState.LOCK)
+    }
+
+    /** 锁屏通知列表容器：与 keyguard_root_view 同级，息屏期一起隐去避免盖在启航球上。 */
+    private fun findLockNotifications(layer: AodTransitionLayer): View? {
+        val root = layer.rootView as? ViewGroup ?: return null
+        val scrollerId = id("notification_stack_scroller")
+        if (scrollerId != 0) {
+            root.findViewById<View>(scrollerId)?.let { return it }
+        }
+        return findByClassSuffix(root, ".NotificationStackScrollLayout", depth = 0)
     }
 
     /** 锁屏根容器：反编译实证 `ShadeViewProviderModule` 用 `R.id.keyguard_root_view` 取。 */
@@ -1065,9 +1681,29 @@ object AodStageHook {
     }
 
     /** 舞台是 AOD 根布局时静止态即息屏；退到窗口根时按锁屏处理。 */
-    private fun staticState(layer: AodTransitionLayer): SceneState {
-        val stage = layer.parent as? View ?: return SceneState.LOCK
+    /** 宿主舞台的态：门控与收尾都按它判，与「当前画哪一面」分开。 */
+    private fun hostSurface(layer: AodTransitionLayer): SceneState {
+        val stage = layerStage[layer] ?: (layer.parent as? View) ?: return SceneState.LOCK
         return stateOfStage(stage)
+    }
+
+    /** 当前绘制面：换宿主等待期由 [AodTransitionLayer.heldSurface] 钉住；息屏共用锁屏根时落位保持息屏面。 */
+    private fun staticState(layer: AodTransitionLayer): SceneState {
+        // V2 收幕后的落位面以 V2 边终点为准：旧链接管账本不再随边推进，持握面会留在上一态
+        if (com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.gateOpen()) {
+            v2SettledState?.let { return it }
+        }
+        val base = layer.heldSurface ?: hostSurface(layer)
+        return if (base != SceneState.AOD && isDozingOnLockHost(layer)) SceneState.AOD else base
+    }
+
+    /** 息屏与锁屏共用 NotificationShade 宿主：进入息屏边落位后仍按息屏态维持世界层与时钟。 */
+    private fun isDozingOnLockHost(layer: AodTransitionLayer): Boolean {
+        if (hostSurface(layer) == SceneState.AOD) return false
+        if (!screenShow || !displayAllowsAod()) return false
+        val bridge = AodHandoffHook.bridgeOrNull() ?: return false
+        val edge = AodHandoffHook.currentEdgeOrNull() ?: return false
+        return edge.to == SceneState.AOD && bridge.clock.state().t >= 1f
     }
 
     /** 按舞台类名判面：息屏根布局 = AOD，其余 = LOCK。 */
@@ -1086,6 +1722,7 @@ object AodStageHook {
         val special = slot.specialId
         if (!EffectOverlayPolicy.needsBuild(id, special)) {
             layer.bindEffect(null, 0f)
+            AodSubjectOverlay.clear()
             return
         }
         val src = backdropSource()
@@ -1093,12 +1730,50 @@ object AodStageHook {
         AodWorldLayer.ensureWallpaper(onBackdropReady)
         AodWorldLayer.ensureStylePhoto(src.stylePhotoUri, onBackdropReady)
         AodWorldLayer.ensureSceneSky(onBackdropReady)
-        val wall = AodWorldLayer.backdropOrNull(src.useSystemWallpaper)
+        // 光栅 A/B 是特殊效果自己的素材：有 A 就用它当底，B 交给渲染器做倾斜混合。
+        val rasterMedia = if (special == EffectCatalog.LOCK_SP_LENTICULAR) {
+            RasterMediaStore.read(api)
+        } else {
+            null
+        }
+        val mediaA = rasterMedia?.let { RasterMediaStore.bitmap(it.img1, layer.width, layer.height) }
+        val mediaB = rasterMedia?.let { RasterMediaStore.bitmap(it.img2, layer.width, layer.height) }
+        val wall = mediaA ?: AodWorldLayer.backdropOrNull(src.useSystemWallpaper)
+        // 有自定义 A 图时它直接当特殊效果底，普通壁纸效果不参与（与稳定态/预览同一口径）。
+        val drawId = if (mediaA != null) null else id
         logEffectInput(id, special, src.useSystemWallpaper, wall)
-        layer.bindEffect(id, visibility, special, slot.intensity, wall, zoom)
+        // 两个槽位各用各的强度：壁纸效果用 wp 强度，特殊效果用 sp 强度。
+        // 液态效果按面（息屏/锁屏）各自可能被「液态效果减弱」开关打折。
+        val settings = settingsCached()
+        val spIntensity = com.coloros16.liquidglass.engine.effect.GlassWeakPolicy.intensity(
+            staticState(layer),
+            special,
+            slot.spIntensity,
+            settings?.aodGlassWeak == true,
+            settings?.lockGlassWeak == true,
+        )
+        layer.bindEffect(
+            drawId, visibility, special, spIntensity, wall, zoom,
+            rasterB = mediaB, wallIntensity = slot.intensity, wallBlur = slot.wallBlur,
+        )
         if (layer.width <= 0 || layer.height <= 0) return
-        AodEffectOverlay.request(id, special, slot.intensity, wall, layer.width, layer.height) {
+        AodEffectOverlay.request(
+            drawId, special, slot.intensity, wall, layer.width, layer.height, mediaB,
+            specialIntensity = spIntensity, wallBlur = slot.wallBlur,
+        ) {
             layer.postInvalidate()
+        }
+        if (special == EffectCatalog.LOCK_SP_BOKEH || special == EffectCatalog.LOCK_SP_LIQUID ||
+            special == EffectCatalog.LOCK_SP_DEPTH_3D
+        ) {
+            AiunitMattingSource.ensureInstalled(stageContext() ?: Lg.processContext())
+        }
+        if (special == EffectCatalog.LOCK_SP_BOKEH || special == EffectCatalog.LOCK_SP_DEPTH_3D) {
+            AodSubjectOverlay.request(wall, layer.width, layer.height) {
+                layer.postInvalidate()
+            }
+        } else {
+            AodSubjectOverlay.clear()
         }
     }
 
@@ -1231,21 +1906,51 @@ object AodStageHook {
     ) {
         val spec = worldSpec()
         if (spec == null) {
-            layer.bindWorld(null, state, edge, t, 0f, 0f, false, 0f)
+            // 边内缺世界层契约会整帧空画：必须能分辨「没配世界层」还是「换面后取不到」
+            logThrottled("stage-world-nospec", "edge=$edge state=$state surface=${layer.surface}")
+            val id = styleId()
+            layer.bindWorld(
+                null, state, edge, t, 0f, 0f, false, 0f,
+                accent = AodStyleCatalog.find(id).accent,
+                greeting = id == AodStyleCatalog.ID_TEXT,
+            )
             return
         }
         val dynamic = displayEntry().allowDynamic
+        noteAodWindow(state, edge)
+        val moonLandingDue = if (spec.moon) {
+            moonLandingGate.due(edge, t)
+        } else {
+            moonLandingGate.reset()
+            false
+        }
+        if (moonLandingDue) {
+            moonLandingLock = readMoonLanding(Prefs.KEY_MOON_LOCK_LANDING, 0, MoonSceneCamera.LOCK_PHRASES.size)
+            moonLandingHome = readMoonLanding(Prefs.KEY_MOON_HOME_LANDING, 0, MoonSceneCamera.HOME_PHRASES.size)
+            Lg.i(TAG, "stage-moon-landing edge=$edge lock=$moonLandingLock home=$moonLandingHome")
+        }
+        layer.bindMoonLanding(moonLandingLock, moonLandingHome)
+        val boundEdge = if (state == SceneState.AOD && edge != null && edge.to == SceneState.AOD && t >= 1f) {
+            null
+        } else {
+            edge
+        }
         val motion = motionNow(dynamic)
-        val still = edge == null && state == SceneState.AOD
-        val spinOn = AodSpinGate.active(dynamic, spec.lens, state, edge)
-        logSpinGate("play", spec.lens, state, edge, spinOn)
-        val spin = lensSpin(motion, dynamic, spec.lens, state, edge)
+        val still = boundEdge == null && state == SceneState.AOD
+        val spinOn = AodSpinGate.active(dynamic, spec.lens, state, boundEdge)
+        val window = spinWindowSpeed(SystemClock.uptimeMillis())
+        logSpinGate("play", spec.lens, state, boundEdge, spinOn, AodSpinGate.speedFactor(boundEdge, t), window)
+        val spin = lensSpin(motion, dynamic, spec.lens, state, boundEdge, t, window)
         val mix = motion.colorMix
-        val tilt = if (still) motion.photoTiltDeg else 0f
-        val alpha = if (spec.lens) lensAlpha(edge, t, aodAlpha) else 1f
+        val tilt = if (still && spec.photo != null && PhotoStyleMotion.tiltEnabled(spec.photo.id)) {
+            motion.photoTiltDeg
+        } else {
+            0f
+        }
+        val alpha = if (spec.lens) lensAlpha(boundEdge, t, aodAlpha) else 1f
         val src = backdropSource()
         layer.bindWorld(
-            spec, state, edge, t, alpha, spin, dynamic, mix,
+            spec, state, boundEdge, t, alpha, spin, dynamic, mix,
             tiltDeg = tilt,
             wallpaperScale = sceneLayers.wallpaperScale,
             accent = AodStyleCatalog.find(styleId()).accent,
@@ -1260,6 +1965,17 @@ object AodStageHook {
     }
 
     /**
+     * 月球交接落地点：壁纸服务写入框架侧，这里读一次给边内求值。
+     *
+     * 读失败或缺失回落表首；下标夹紧到表内，避免脏值把渲染器打崩。
+     */
+    private fun readMoonLanding(key: String, fallback: Int, count: Int): Int {
+        val a = api ?: return fallback
+        val value = runCatching { Prefs.read(a).getInt(key, fallback) }.getOrDefault(fallback)
+        return value.coerceIn(0, count - 1)
+    }
+
+    /**
      * 镜片自转角：与预览侧同一符号约定（负方向），按门控推进的累计角。
      *
      * 门控走共用判定；不该转的态只冻结不清零，否则每次落位都会跳角。
@@ -1271,6 +1987,8 @@ object AodStageHook {
         isLens: Boolean,
         state: SceneState,
         edge: TransitionEdge?,
+        t: Float,
+        window: Float,
     ): Float {
         val now = SystemClock.uptimeMillis()
         val last = lensSpinAtMs
@@ -1281,7 +1999,7 @@ object AodStageHook {
         val advanced = SailLensMotion.spin(
             lensSpinDeg,
             (now - last) / 1000f,
-            aodSpinSpeed(),
+            aodSpinSpeed() * AodSpinGate.speedFactor(edge, t) * window,
         )
         lensSpinDeg = if (advanced <= -360f) -((-advanced) % 360f) else advanced
         return lensSpinDeg
@@ -1289,6 +2007,31 @@ object AodStageHook {
 
     private var lensSpinDeg = 0f
     private var lensSpinAtMs = 0L
+
+    /** 进入息屏的时刻：起播窗口从这里开始计时，离开息屏清零。 */
+    private var aodEnterAtMs = 0L
+
+    /** 按边/态维护起播窗口起点；进入息屏首帧定起点，离开息屏清零。 */
+    private fun noteAodWindow(state: SceneState, edge: TransitionEdge?) {
+        val now = SystemClock.uptimeMillis()
+        if (edge != null) {
+            when {
+                edge.to == SceneState.AOD ->
+                    if (aodEnterAtMs == 0L || !AodMotionWindow.running(now - aodEnterAtMs)) aodEnterAtMs = now
+                edge.from == SceneState.AOD -> aodEnterAtMs = 0L
+            }
+            return
+        }
+        if (state == SceneState.AOD && aodEnterAtMs == 0L) aodEnterAtMs = now
+    }
+
+    /** 起播窗口速度倍率：一直播放恒满速，其余按进入息屏后的时间线性递减。 */
+    private fun spinWindowSpeed(nowMs: Long): Float {
+        if (settingsCached()?.aodAlwaysPlay == true) return 1f
+        val start = aodEnterAtMs
+        if (start == 0L) return 1f
+        return AodMotionWindow.speed(nowMs - start)
+    }
 
     /** 自转速度倍率：滑杆值除以引擎基准角速度，与预览侧 speed 语义一致。 */
     private fun aodSpinSpeed(): Float {
@@ -1314,16 +2057,21 @@ object AodStageHook {
         return worldFade.contentGate
     }
 
-    /** 内容动效来源诊断：分层真值 vs 求值器兜底，附三层实际写入值。 */
-    private fun logContentSource(hasLayers: Boolean, edge: TransitionEdge?) {
-        logThrottled(
-            "stage-content-src",
-            "src=${if (hasLayers) "layers" else "params"} edge=$edge " +
-                "aod=${"%.3f".format(contentPoses.aod.alpha)} " +
-                "lock=${"%.3f".format(contentPoses.lock.alpha)}/${"%.3f".format(contentPoses.lock.scale)} " +
-                "dy=${"%.1f".format(contentPoses.lock.dy)} " +
-                "home=${"%.3f".format(contentPoses.home.alpha)}/${"%.3f".format(contentPoses.home.scale)}",
-        )
+    /** 内容动效来源诊断：分层真值 vs 求值器兜底，附三层实际写入值与边内进度。 */
+    private fun logContentSource(hasLayers: Boolean, edge: TransitionEdge?, t: Float) {
+        val line = "src=${if (hasLayers) "layers" else "params"} edge=$edge t=${"%.3f".format(t)} " +
+            "aod=${"%.3f".format(contentPoses.aod.alpha)} " +
+            "lock=${"%.3f".format(contentPoses.lock.alpha)}/${"%.3f".format(contentPoses.lock.scale)} " +
+            "dy=${"%.1f".format(contentPoses.lock.dy)} " +
+            "home=${"%.3f".format(contentPoses.home.alpha)}/${"%.3f".format(contentPoses.home.scale)}"
+        // 节流窗会把采样压在边首 t≈0，推移量恒 0 看不出是否起步；每条边补一条后半段样本
+        if (t < 0.5f) contentSrcLateEdge = null
+        if (t >= 0.5f && contentSrcLateEdge != edge) {
+            contentSrcLateEdge = edge
+            Lg.i(TAG, "stage-content-src-late: $line")
+            return
+        }
+        logThrottled("stage-content-src", line)
     }
 
     /** 息屏自转角与混色一次求值：只走引擎 AodMotion，与预览侧同一份真值。 */
@@ -1343,7 +2091,14 @@ object AodStageHook {
     private val worldMotion = AodMotionState()
 
     /** 生效的壁纸效果 / 特殊效果 / 强度；强度归一化到 0..1 供渲染侧直接用。 */
-    private class EffectSlot(val id: String?, val specialId: String?, val intensity: Float)
+    private class EffectSlot(
+        val id: String?,
+        val specialId: String?,
+        val intensity: Float,
+        val spIntensity: Float = intensity,
+        /** 贴图档糊底强度：0 = 普通档，>0 切原版 `.Blur` 参数组。 */
+        val wallBlur: Float = 0f,
+    )
 
     /**
      * 动态参数 TTL 惰性读取：自转、混色、倾斜与帧链判据共用一份。
@@ -1376,6 +2131,7 @@ object AodStageHook {
                 hasGyro = gyroAvailable(),
                 panoramaAodActive = panoramaAodActiveOf(styleId()),
                 photoSceneAvailable = false,
+                scene3dActive = scene3dActive(),
             )
             val resolved = EffectResolver.resolve(settings, caps)
             val wp = resolved.lockWallpaper
@@ -1385,6 +2141,8 @@ object AodStageHook {
                 if (wp.applied && !wp.noop) wp.effectiveId else null,
                 if (sp.applied && !sp.noop) sp.effectiveId else null,
                 (settings.param(EffectParams.LOCK_WP_INTENSITY) / 100f).coerceIn(0f, 1f),
+                (settings.param(EffectParams.LOCK_SP_INTENSITY) / 100f).coerceIn(0f, 1f),
+                (settings.param(EffectParams.LOCK_WP_BLUR) / 100f).coerceIn(0f, 1f),
             )
         } catch (t: Throwable) {
             logThrottled("stage-effect-read", "效果配置读失败 ${t.javaClass.simpleName}")
@@ -1404,12 +2162,13 @@ object AodStageHook {
         spReason: com.coloros16.liquidglass.engine.effect.EffectBlockReason,
         settings: com.coloros16.liquidglass.engine.effect.EffectSettings,
     ) {
-        val key = "$wpReason|$spReason|${caps.hasGyro}|${caps.panoramaAodActive}"
+        val key = "$wpReason|$spReason|${caps.hasGyro}|${caps.panoramaAodActive}|${caps.scene3dActive}"
         if (key == lastEffectGateKey) return
         lastEffectGateKey = key
         Lg.i(
             TAG,
             "stage-effect-gate gyro=${caps.hasGyro} panorama=${caps.panoramaAodActive} " +
+                "scene3d=${caps.scene3dActive} " +
                 "style=${styleId()} wp=${settings.lockWallpaperEffect}/$wpReason " +
                 "sp=${settings.lockSpecialEffect}/$spReason",
         )
@@ -1437,6 +2196,26 @@ object AodStageHook {
         }
         gyroCached = has
         return has
+    }
+
+    /**
+     * 3D/动态壁纸在场判定：贴图类壁纸效果叠不进连续场景。
+     *
+     * 动态壁纸切换不频繁，按 [SCENE3D_TTL_MS] 惰性复查；无定时器无轮询。
+     */
+    private fun scene3dActive(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        scene3dCached?.let { if (now - scene3dReadAt < SCENE3D_TTL_MS) return it }
+        val ctx = Lg.processContext() ?: return scene3dCached ?: false
+        val active = try {
+            android.app.WallpaperManager.getInstance(ctx).wallpaperInfo != null
+        } catch (t: Throwable) {
+            logThrottled("stage-scene3d-err", "动态壁纸判定失败 ${t.javaClass.simpleName}: ${t.message}")
+            scene3dCached ?: false
+        }
+        scene3dCached = active
+        scene3dReadAt = now
+        return active
     }
 
     /**
@@ -1474,6 +2253,10 @@ object AodStageHook {
      * 节能档的空闲时长按「上次交互到现在」算，交互由屏幕广播与解锁事件推。
      */
     private fun displayAllowsAod(): Boolean {
+        if (AodNotificationPulseHook.isPulsing()) {
+            noteDisplay(true, "pulse")
+            return true
+        }
         val e = displayEntry()
         if (e.mode == AodDisplayMode.ALWAYS) {
             noteDisplay(true, "always")
@@ -1487,6 +2270,9 @@ object AodStageHook {
         noteDisplay(decision.visible, decision.reason)
         return decision.visible
     }
+
+    /** 息屏门控当前判定：false = 定时窗外 / 节能超时，息屏面不该显示。 */
+    fun displayVisibleNow(): Boolean = displayVisible
 
     private fun noteDisplay(visible: Boolean, reason: String) {
         if (visible == displayVisible && reason == displayReason) return
@@ -1509,6 +2295,18 @@ object AodStageHook {
         if (!displayAllowsAod()) return
         armDisplayWake(layer)
         layer.postInvalidate()
+    }
+
+    /** 点亮窗口结束：门控重判一次，判否立刻撤效果，判是则重排下次翻转。 */
+    fun notePulseEnded() {
+        val layer = anyLayer() ?: return
+        if (staticState(layer) != SceneState.AOD) return
+        if (!displayAllowsAod()) {
+            releaseForDisplay(layer)
+        } else {
+            armDisplayWake(layer)
+            layer.postInvalidate()
+        }
     }
 
     private val displayWakes = WeakHashMap<AodTransitionLayer, Runnable>()
@@ -1566,14 +2364,43 @@ object AodStageHook {
         layer.bindWorld(null, SceneState.AOD, null, 0f, 0f, 0f, false, 0f)
         releaseContentLayers(layer)
         clockTails.remove(layer)
+        cancelV2ClockTail(layer)
         disarmDrift(layer)
         disarmDisplayWake(layer)
         stopChoreographer(layer)
+        dropPrewarmedOverlay()
+    }
+
+    /** 息屏面是否真的在屏：层挂在息屏根内部时随根一起不可见，无需额外判定。 */
+    private fun aodRootVisible(layer: AodTransitionLayer): Boolean {
+        val stage = layerStage[layer] ?: return true
+        if (layer.parent === stage) return true
+        return stage.isShown
     }
 
     /** 任取一个在位的自绘层（边沿事件触发时舞台可能尚未与宿主关联）。 */
     fun anyLayer(): AodTransitionLayer? =
         mounted.values.firstOrNull { it.isAttachedToWindow }
+
+    /** 在位且真会被画出来的层：宿主 GONE 时 isShown=false，层画了也看不见。 */
+    fun liveLayer(): AodTransitionLayer? =
+        mounted.values.firstOrNull { it.isAttachedToWindow && it.isShown }
+
+    /**
+     * 按边挑层：含息屏的边优先息屏面，锁屏↔桌面优先非息屏面。
+     *
+     * 两面都在时由边的两端决定，避免层账本顺序随机把边播在看不见的那一层。
+     */
+    fun layerForEdge(edge: TransitionEdge?): AodTransitionLayer? {
+        val live = mounted.values.filter { it.isAttachedToWindow && it.isShown }
+        if (live.isEmpty()) return anyLayer()
+        val wantAod = edge != null && (edge.from == SceneState.AOD || edge.to == SceneState.AOD)
+        return if (wantAod) {
+            live.firstOrNull { it.surface == SceneState.AOD } ?: live.first()
+        } else {
+            live.firstOrNull { it.surface != SceneState.AOD } ?: live.first()
+        }
+    }
 
     /**
      * 系统只给状态不给进度的边（锁屏↔桌面）：起内部时间轴。
@@ -1624,7 +2451,10 @@ object AodStageHook {
      * 走与边沿 hook 同一条起播入口，门控与去重都由它统一判。
      */
     fun playSystemEdge(edge: TransitionEdge) {
-        val layer = anyLayer() ?: run {
+        if (postToMainIfNeeded { playSystemEdge(edge) }) return
+        prepareLockStage(edge)
+        markEdgeStart(edge)
+        val layer = layerForEdge(edge) ?: run {
             logThrottled("stage-selftime-nolayer", "自绘层未挂，内部时间轴不接管 edge=$edge")
             return
         }
@@ -1637,8 +2467,19 @@ object AodStageHook {
      * 只在边变化时调一次（事件驱动，非轮询）；边两端门控由帧泵自己判。
      */
     fun noteSystemEdge(edge: TransitionEdge?) {
-        if (edge == null) lazyMountEdge = null else lazyMountLockStage(edge)
-        val layer = anyLayer() ?: run {
+        if (postToMainIfNeeded { noteSystemEdge(edge) }) return
+        releaseOverlayForEdge(edge)
+        if (edge == null) {
+            lazyMountEdge = null
+            clearEdgeStart()
+        } else {
+            prepareLockStage(edge)
+            markEdgeStart(edge)
+            if (LazyMountPolicy.needsLockStage(edge)) {
+                logThrottled("stage-roots-${edge.name}", "边 $edge 窗口根 ${wmRootClasses()}")
+            }
+        }
+        val layer = layerForEdge(edge) ?: run {
             logThrottled(
                 "stage-sysedge-nolayer",
                 "自绘层未挂，系统边不武装 edge=$edge wm=${wmRootClasses()}",
@@ -1655,6 +2496,35 @@ object AodStageHook {
         }
         startChoreographer(layer)
         logThrottled("stage-sysedge", "系统边武装帧回调 edge=$edge")
+    }
+
+    /**
+     * 息屏时钟可见度系数：只有息屏面吃它，锁屏/桌面面恒 1。
+     *
+     * 真机息屏与锁屏各有一颗钟，两端取端值（息屏面隐藏即整条边都不出现），
+     * 不做权重淡出 —— 否则离开息屏时这颗钟会随进度反向淡回来，与另一面的钟叠影。
+     */
+    private fun clockVisibility(surface: EditSurface, aodWeight: Float): Float =
+        if (surface != EditSurface.AOD) 1f else AodClockVisibility.factor(aodClockHidden(), aodWeight)
+
+    /** 是否隐藏息屏时钟：TTL 惰性读，读失败沿上一份。 */
+    private fun aodClockHidden(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val cached = clockHiddenCache
+        if (cached != null && KeyedTtlCache.fresh(cached.readAtMs, now, EFFECT_TTL_MS)) return cached.value
+        val a = api ?: return cached?.value ?: Prefs.DEFAULT_AOD_CLOCK_HIDDEN
+        val next = try {
+            Prefs.read(a).getBoolean(Prefs.KEY_AOD_CLOCK_HIDDEN, Prefs.DEFAULT_AOD_CLOCK_HIDDEN)
+        } catch (t: Throwable) {
+            logThrottled("stage-clockhidden-read", "隐藏时钟键读失败 ${t.javaClass.simpleName}")
+            cached?.value ?: Prefs.DEFAULT_AOD_CLOCK_HIDDEN
+        }
+        clockHiddenCache = BoolEntry(next, now)
+        if (clockHiddenLogged != next) {
+            clockHiddenLogged = next
+            Lg.i(TAG, "stage-clock-hidden: hidden=$next")
+        }
+        return next
     }
 
     /**
@@ -1685,9 +2555,16 @@ object AodStageHook {
      *
      * 与预览侧走同一个 [AodSceneCatalog.durationOf]，避免两侧各算一套导致真机比预览快。
      */
-    /** 本次自播边的实际时长；系统泵驱动的边没有自播记录，回引擎表。 */
-    private fun stageEdgeMs(edge: TransitionEdge): Long =
-        if (edge == playEdge && playEdgeMs > 0L) playEdgeMs else SystemSceneMotion.durationOf(edge)
+    /**
+     * 本次边的归一化时长：自播按样式时长，系统边按系统表。
+     *
+     * 锁屏↔桌面的离场侧已改按墙钟 elapsed 求值（[applyLockExitElapsed]），不吃这份分母；
+     * 这里只服务其余 t 口径通道。
+     */
+    private fun stageEdgeMs(edge: TransitionEdge): Long {
+        if (edge == playEdge && playEdgeMs > 0L) return playEdgeMs
+        return SystemSceneMotion.durationOf(edge)
+    }
 
     private fun edgeDurationMs(edge: TransitionEdge): Long {
         val home = AodHandoffHook.homeTransitionMs(edge)
@@ -1697,23 +2574,59 @@ object AodStageHook {
         }
         val id = styleId()
         val ms = runCatching { AodSceneCatalog.durationOf(id, edge) }.getOrDefault(0L)
+        if (edge == TransitionEdge.LOCK_TO_HOME && id == AodStyleCatalog.ID_SAIL) {
+            return SystemSceneMotion.SYSTEM_UNLOCK_MS
+        }
         if (ms > 0L) return ms
         logThrottled("stage-duration-fallback", "样式时长取不到，回系统时长 style=$id edge=$edge")
         return SystemSceneMotion.durationOf(edge)
     }
 
     /**
+     * V2 幕布时钟入口：与旧链共用状态机与自绘钟，只不驱动系统时钟视图。
+     *
+     * 幕布在独立窗口里，树中没有系统时钟；面按边是否涉息屏选，保证镜片淡入与防烧屏漂移口径一致。
+     */
+    fun applyV2Clock(layer: AodTransitionLayer, edge: TransitionEdge, t: Float, systemScale: Float) {
+        val surface =
+            if (edge.from == SceneState.AOD || edge.to == SceneState.AOD) EditSurface.AOD else EditSurface.LOCK
+        applyClockAnchor(layer, edge, t, systemScale, surfaceOverride = surface, driveSystemClock = false)
+    }
+
+    /**
+     * V2 幕布效果入口：与旧链同口径按边插值可见度，幕布期壁纸效果随边淡入淡出。
+     *
+     * 幕布是独立窗口，静态层被盖住；不在这里绑效果，效果只能在收幕帧整块跳变。
+     */
+    fun applyV2Effect(layer: AodTransitionLayer, edge: TransitionEdge, t: Float, zoom: Float) {
+        val vis = EffectOverlayPolicy.visibilityAt(edge.to, edge, t)
+        val slot = effectiveEffects()
+        logThrottled(
+            "stage-v2-effect-${edge.name}-${(vis * 2f).toInt()}",
+            "V2 幕布效果 edge=$edge t=${"%.3f".format(t)} vis=${"%.2f".format(vis)} " +
+                "id=${slot.id} sp=${slot.specialId} build=${EffectOverlayPolicy.needsBuild(slot.id, slot.specialId)}",
+        )
+        applyEffect(layer, vis, zoom)
+    }
+
+    /**
      * 时钟落位：转场期用状态机两端锚点插值，再乘系统进场缩放。
      *
      * [systemScale] 只对息屏面生效；锁屏面没有息屏进场动画，乘上去会凭空缩小。
+     * [surfaceOverride] 供幕布指定绘制面；[driveSystemClock] 为 false 时只绑自绘钟，不碰系统时钟视图。
      */
     private fun applyClockAnchor(
         layer: AodTransitionLayer,
         edge: TransitionEdge,
         t: Float,
         systemScale: Float,
+        surfaceOverride: EditSurface? = null,
+        driveSystemClock: Boolean = true,
     ) {
-        val stage = layer.parent as? ViewGroup ?: run {
+        val driftWeight = AodClockEntry.weightOf(edge, t, SceneState.AOD)
+        lastDriftWeight = driftWeight
+        val stage = layer.parent as? ViewGroup
+        if (stage == null && driveSystemClock) {
             logThrottled("stage-restage", "父容器非 ViewGroup，本帧不驱动时钟 edge=$edge")
             return
         }
@@ -1738,22 +2651,15 @@ object AodStageHook {
             clockDoneEdge = edge
             Lg.i(TAG, "stage-clock-anchors: $anchorLine")
         }
-        val surface = surfaceOf(layer)
+        val surface = surfaceOverride ?: surfaceOf(layer)
         val host = clockHostOf(surface)
-        val clock = clockViewOf(stage, surface) ?: run {
-            logThrottled(
-                "stage-noclock",
-                "未找到时钟视图 surface=$surface edge=$edge ${clockMissDiag(stage, surface)}",
-            )
-            return
-        }
         val entry = AodClockEntry.entryFor(
             surface == EditSurface.AOD, systemScale, AodClockEntry.weightOf(edge, t, SceneState.AOD),
         )
         val handoffAlpha = handoffAlphaOf(edge, t)
         val base = ClockAnchor(
             pose.centerX, pose.centerY, pose.scale * entry, pose.alpha * handoffAlpha, pose.rotationDeg,
-            pose.stretchX, pose.stretchY,
+            pose.stretchX, pose.stretchY, pose.tiltX, pose.tiltY, pose.perspective,
         )
         val state = clockStateOf(surface, edge)
         if (state != host) {
@@ -1763,15 +2669,188 @@ object AodStageHook {
             )
         }
         val faded = withLensClockFade(
-            withHandPaintFade(withDrift(base, surface), state, edge), surface, edge, t,
+            withHandPaintFade(withDrift(base, surface, driftWeight), state, edge), surface, edge, t,
         )
-        ClockAnchorApply.apply(clock, state, faded, "stage")
+        val visible = clockVisibility(surface, 1f)
+        val applied = faded.copy(alpha = faded.alpha * visible)
+        // 自绘钟先绑：独立窗口舞台上没有系统时钟视图，晚绑会把这一整条边的钟丢掉
+        val systemAnchor = syncSelfClock(
+            layer, surface, state, applied, edge, t, driveSystemViews = driveSystemClock,
+        )
+        if (!driveSystemClock) return
+        val stageView = stage ?: return
+        val clock = clockViewOf(stageView, surface) ?: run {
+            logThrottled(
+                "stage-noclock",
+                "未找到时钟视图 surface=$surface edge=$edge ${clockMissDiag(stageView, surface)}",
+            )
+            return
+        }
+        ClockAnchorApply.apply(
+            clock, state, systemAnchor, "stage", driftWeight,
+            rest = clockBases[host] ?: machine.anchorOf(host),
+        )
+        noteAodClockApplied(clock, state)
         logThrottled(
             "stage-clock-curve",
             "edge=$edge t=${"%.3f".format(t)} curve=${clockCurveName(edge)} " +
                 "cx=${"%.3f".format(base.centerX)} cy=${"%.3f".format(base.centerY)} " +
                 "scale=${"%.3f".format(base.scale)} a=${"%.3f".format(faded.alpha)}",
         )
+    }
+
+    /**
+     * 时钟交给本层自绘：绑定这一帧的姿态与字型，并让系统时钟让位。
+     *
+     * 息屏面与锁屏面都接管：预览里三态只有一颗钟，真机也只留一颗——
+     * 自绘钟在场时系统锁屏钟压零，交回时按记账还原。
+     */
+    private fun syncSelfClock(
+        layer: AodTransitionLayer,
+        surface: EditSurface,
+        state: SceneState,
+        pose: ClockAnchor,
+        edge: TransitionEdge? = null,
+        t: Float = 0f,
+        driveSystemViews: Boolean = true,
+    ): ClockAnchor {
+        if (!SELF_DRAW_CLOCK) {
+            layer.bindSelfClock(null)
+            if (driveSystemViews) {
+                syncSystemAodContent(layer, active = false)
+                syncLockClockHidden(layer, active = false)
+            }
+            return pose
+        }
+        val clock = selfClockOf(pose, state, edge, t)
+        settingsCached()?.let {
+            layer.bindInfoSwitches(it.aodInfoBattery, it.aodInfoNotificationIcon, it.aodSceneInfo)
+        }
+        layer.bindSelfClock(clock)
+        // 锁屏静止帧：通知区顶部作为时钟安全线，自绘钟底边不得越过（系统按同一值排通知）。
+        val safeTop = if (state == SceneState.LOCK && edge == null && driveSystemViews) {
+            lockNotifSafeTop(layer)
+        } else {
+            0f
+        }
+        layer.bindNotifSafeTop(safeTop)
+        if (driveSystemViews) {
+            syncSystemAodContent(layer, active = clock != null && surface == EditSurface.AOD)
+            val allowHide = !TransitionSignalBus.gateOpen() || surface == EditSurface.AOD
+            syncLockClockHidden(layer, active = clock != null, allowHide = allowHide)
+        }
+        // 像素由本层画：系统时钟 alpha 归零防重影
+        return if (clock != null) pose.copy(alpha = 0f) else pose
+    }
+
+    /**
+     * 锁屏通知区顶部（本层画布坐标）。
+     *
+     * 系统通知堆叠顶部由 `getStyleClockBottomPositionForNotification()`（时钟底边 + 边距）
+     * 决定；这里直接读通知容器在屏幕上的位置，换算到本层坐标作为时钟安全线。
+     */
+    private fun lockNotifSafeTop(layer: AodTransitionLayer): Float {
+        val notif = findLockNotifications(layer) ?: return 0f
+        if (notif.height <= 0) return 0f
+        val notifLoc = IntArray(2)
+        val layerLoc = IntArray(2)
+        notif.getLocationOnScreen(notifLoc)
+        layer.getLocationOnScreen(layerLoc)
+        val top = (notifLoc[1] + notif.paddingTop - layerLoc[1]).toFloat()
+        val safe = if (top > 0f) top else 0f
+        logThrottled(
+            "stage-notif-safe",
+            "lock-notif-safe top=${"%.0f".format(safe)} notifY=${notifLoc[1]} " +
+                "layerY=${layerLoc[1]} pad=${notif.paddingTop}",
+        )
+        return safe
+    }
+
+    /** 自绘时钟一帧输入：姿态取锚点，文字/字型取编辑配置，颜色按所在态取。 */
+    private fun selfClockOf(
+        pose: ClockAnchor,
+        state: SceneState,
+        edge: TransitionEdge? = null,
+        t: Float = 0f,
+    ): SelfDrawnClock? {
+        val ctx = clockDrawContext() ?: run {
+            logThrottled("stage-selfclock-nocontext", "自绘时钟取不到上下文，本帧交回系统时钟")
+            return null
+        }
+        val style = layoutFor(EditSurface.AOD).clock
+        // 玻璃字按开关开：三态自绘时钟共用同一份底图取样，不再只限息屏面
+        val glassOn = aodGlassEnabled()
+        val glassBackdrop = if (glassOn) {
+            AodWorldLayer.backdropOrNull(backdropSource().useSystemWallpaper)
+        } else {
+            null
+        }
+        return SelfDrawnClock(
+            centerX = pose.centerX,
+            centerY = pose.centerY,
+            scale = pose.scale,
+            alpha = pose.alpha,
+            rotationDeg = pose.rotationDeg,
+            stretchX = pose.stretchX,
+            stretchY = pose.stretchY,
+            tiltX = pose.tiltX,
+            tiltY = pose.tiltY,
+            perspective = pose.perspective,
+            color = selfClockColor(style, state, edge, t),
+            letterSpacing = style.letterSpacing,
+            info = style.info,
+            timeTypeface = ClockTypefaces.timeOf(ctx, style),
+            dateTypeface = ClockTypefaces.date(),
+            glassBackdrop = glassBackdrop,
+            glassTint = glassOn && style.glassTint,
+        )
+    }
+
+    /** 息屏玻璃开关 TTL 惰性读取；读失败保持上一份，不排定时器。 */
+    private fun aodGlassEnabled(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (glassReadAt != 0L && now - glassReadAt < EFFECT_TTL_MS) return glassEnabled
+        glassReadAt = now
+        val a = api ?: return glassEnabled
+        glassEnabled = runCatching {
+            Prefs.read(a).getBoolean(Prefs.KEY_ALIVE_AOD_GLASS, Prefs.DEFAULT_ALIVE_AOD_GLASS)
+        }.getOrDefault(glassEnabled)
+        return glassEnabled
+    }
+
+    @Volatile private var glassEnabled = false
+    @Volatile private var glassReadAt = 0L
+
+    /**
+     * 自绘时钟文字色：配置里换过色就用配置色，否则按所在态取默认色。
+     *
+     * 边内按时钟位移曲线在两态之间插值，跨态交接不会一次跳色。
+     */
+    private fun selfClockColor(
+        style: ClockStyle,
+        state: SceneState,
+        edge: TransitionEdge?,
+        t: Float,
+    ): Int {
+        if (style.colorArgb != ClockStyle.WHITE) return style.colorArgb
+        val from = clockColorOf(if (edge != null) edge.from else state)
+        if (edge == null) return from
+        val to = clockColorOf(edge.to)
+        if (from == to) return from
+        return SceneSkyMath.lerpColor(from, to, SystemSceneMotion.clockCurve(edge).map(t.coerceIn(0f, 1f)))
+    }
+
+    private fun clockColorOf(state: SceneState): Int = when (state) {
+        SceneState.AOD -> ClockLayout.AOD_CLOCK_COLOR
+        SceneState.LOCK -> ClockLayout.LOCK_CLOCK_COLOR
+        SceneState.HOME -> ClockLayout.HOME_CLOCK_COLOR
+    }
+
+    /** 包一层 assets 源：字型文件在模块包里，不在宿主 APK。 */
+    private fun clockDrawContext(): Context? {
+        val ctx = Lg.processContext() ?: return null
+        val a = api ?: return ctx
+        return runCatching { HookAssetSource.wrap(ctx, a) }.getOrDefault(ctx)
     }
 
     /**
@@ -1815,6 +2894,9 @@ object AodStageHook {
 
     private val anchorKeys = HashMap<SceneState, AnchorKey>()
 
+    /** 各态样式基线锚点：编辑增量与缩放都以它为静止参照。 */
+    private val clockBases = HashMap<SceneState, ClockAnchor>()
+
     /** 无样式锚点的标记值（不参与数值比较，只判两侧是否都有锚点）。 */
     private const val NO_BASE = -1f
 
@@ -1842,6 +2924,7 @@ object AodStageHook {
             val surface = if (state == SceneState.AOD) EditSurface.AOD else EditSurface.LOCK
             val layout = layoutFor(surface)
             val base = spec?.clockAnchors?.get(state)
+            clockBases[state] = base ?: ClockAnchorCompose.baseOf(surface)
             val key = AnchorKey(
                 layout.clockX, layout.clockY, layout.clockScale,
                 layout.clockStretchX, layout.clockStretchY,
@@ -1852,12 +2935,18 @@ object AodStageHook {
             anchorKeys[state] = key
             val anchor = ClockAnchorCompose.compose(base, layout)
             machine.setAnchor(state, anchor, SystemClock.uptimeMillis(), follow = false)
+            val baseText = if (base != null) {
+                "(${"%.3f".format(base.centerX)},${"%.3f".format(base.centerY)})"
+            } else {
+                "-"
+            }
             logThrottled(
                 "stage-anchor-sync",
                 "state=$state x=${"%.3f".format(anchor.centerX)} y=${"%.3f".format(anchor.centerY)} " +
                     "scale=${"%.3f".format(anchor.scale)} " +
                     "sx=${"%.3f".format(anchor.stretchX)} sy=${"%.3f".format(anchor.stretchY)} " +
-                    "style=${if (base != null) styleId() else "-"}",
+                    "style=${if (base != null) styleId() else "-"} " +
+                    "base=$baseText",
             )
         }
         syncHomeAnchor(machine)
@@ -1891,6 +2980,21 @@ object AodStageHook {
 
     private val clockTails = WeakHashMap<AodTransitionLayer, ClockTail>()
 
+    /** 每层同一条边只补一次尾；不记账时落位后每帧重起补尾，OnPreDraw 会被拖成自激满帧。 */
+    private val clockTailDone = WeakHashMap<AodTransitionLayer, TransitionEdge>()
+
+    /** V2 收幕后接续的时钟补尾：幕布撤掉后静态钟继续从边末系数长到 1。 */
+    private val v2ClockTails = WeakHashMap<AodTransitionLayer, ClockTail>()
+
+    private var v2TailChoreographer: Choreographer? = null
+
+    private var v2TailPosted = false
+
+    private val v2TailFrameCallback = Choreographer.FrameCallback { stepV2ClockTails() }
+
+    /** V2 收幕后的静态落位面：旧链持握面会把绘制面钉在上一态，收幕必须按边终点交回。 */
+    private var v2SettledState: SceneState? = null
+
     /** 边结束时登记补尾起点；只有终点为息屏且时钟时长超出边长才需要补。 */
     private fun noteClockTail(layer: AodTransitionLayer, edge: TransitionEdge) {
         if (!AodClockEntry.entering(edge)) {
@@ -1903,6 +3007,7 @@ object AodStageHook {
             clockTails.remove(layer)
             return
         }
+        if (clockTailDone[layer] == edge) return
         if (clockTails.containsKey(layer)) return
         clockTails[layer] = ClockTail(edge, SystemClock.uptimeMillis(), edgeMs)
         logThrottled("stage-clock-tail", "时钟补尾起 edge=$edge tail=${AodClockEntry.tailMs(edgeMs)}ms")
@@ -1915,6 +3020,7 @@ object AodStageHook {
         val elapsed = SystemClock.uptimeMillis() - tail.startMs
         if (AodClockEntry.tailDone(elapsed, edgeMs)) {
             clockTails.remove(layer)
+            clockTailDone[layer] = tail.edge
             applyStatic(layer)
             logThrottled("stage-clock-tail-done", "时钟补尾走完 elapsed=${elapsed}ms")
             return false
@@ -1932,12 +3038,83 @@ object AodStageHook {
         }
         val surface = surfaceOf(layer)
         if (surface != EditSurface.AOD) return
-        val clock = findAodClock(stage) ?: return
         val machine = DesktopClockAnchorBridge.machine
         syncClockAnchors(machine)
         val anchor = machine.anchorOf(SceneState.AOD)
-        val scaled = anchor.copy(scale = anchor.scale * scale)
-        ClockAnchorApply.apply(clock, SceneState.AOD, withDrift(scaled, surface), "clock-tail")
+        val visible = clockVisibility(surface, 1f)
+        val scaled = anchor.copy(scale = anchor.scale * scale, alpha = anchor.alpha * visible)
+        val posed = withDrift(scaled, surface)
+        val applied = syncSelfClock(layer, surface, SceneState.AOD, posed)
+        val clock = findAodClock(stage) ?: run {
+            logThrottled("stage-tail-noclock", "补尾缩放未找到息屏时钟")
+            return
+        }
+        ClockAnchorApply.apply(
+            clock, SceneState.AOD, applied, "clock-tail",
+            rest = clockBases[SceneState.AOD] ?: anchor,
+        )
+        noteAodClockApplied(clock, SceneState.AOD)
+    }
+
+    /** V2 收幕后的补尾起点：接幕布边末系数，避免静态钟从 1.0 突然出现。 */
+    private fun startV2ClockTail(layer: AodTransitionLayer, edge: TransitionEdge, edgeMs: Long) {
+        if (staticState(layer) != SceneState.AOD) return
+        val tailMs = AodClockEntry.tailMs(edgeMs)
+        if (tailMs <= 0L) return
+        v2ClockTails[layer] = ClockTail(edge, SystemClock.uptimeMillis(), edgeMs)
+        applyClockTailScale(layer, AodClockEntry.scaleAt(AodClockEntry.tailProgress(0L, edgeMs)))
+        armV2ClockTailFrames()
+        logThrottled("stage-v2-clock-tail", "时钟补尾起 edge=$edge tail=${tailMs}ms")
+    }
+
+    /** 补尾只在动画期挂帧回调，走完即撤；不参与停留期。 */
+    private fun armV2ClockTailFrames() {
+        if (v2TailPosted) return
+        val choreo = v2TailChoreographer ?: runCatching { Choreographer.getInstance() }.getOrNull() ?: run {
+            logThrottled("stage-v2-clock-tail-nochoreo", "无 Choreographer，补尾停在起手帧")
+            return
+        }
+        v2TailChoreographer = choreo
+        v2TailPosted = true
+        choreo.postFrameCallback(v2TailFrameCallback)
+    }
+
+    private fun stepV2ClockTails() {
+        v2TailPosted = false
+        if (v2ClockTails.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        var pending = false
+        for (layer in v2ClockTails.keys.toList()) {
+            val tail = v2ClockTails[layer] ?: continue
+            if (!layer.isAttachedToWindow || staticState(layer) != SceneState.AOD) {
+                v2ClockTails.remove(layer)
+                continue
+            }
+            val elapsed = now - tail.startMs
+            if (AodClockEntry.tailDone(elapsed, tail.edgeMs)) {
+                v2ClockTails.remove(layer)
+                applyStatic(layer)
+                logThrottled(
+                    "stage-v2-clock-tail-done",
+                    "时钟补尾走完 edge=${tail.edge} elapsed=${elapsed}ms",
+                )
+                continue
+            }
+            applyClockTailScale(
+                layer,
+                AodClockEntry.scaleAt(AodClockEntry.tailProgress(elapsed, tail.edgeMs)),
+            )
+            pending = true
+        }
+        if (pending) armV2ClockTailFrames()
+    }
+
+    private fun cancelV2ClockTail(layer: AodTransitionLayer) {
+        v2ClockTails.remove(layer)
+    }
+
+    private fun cancelAllV2ClockTails() {
+        v2ClockTails.clear()
     }
 
     /** 息屏防烧屏：纵向叠漂移；转场期不叠（避免与转场位移打架）。 */
@@ -1978,10 +3155,21 @@ object AodStageHook {
         return anchor.copy(alpha = anchor.alpha * a)
     }
 
-    private fun withDrift(anchor: ClockAnchor, surface: EditSurface): ClockAnchor {
+    /** 息屏防烧屏：纵向叠漂移，按息屏端占比在转场期连续介入/退出。 */
+    private fun withDrift(anchor: ClockAnchor, surface: EditSurface, weight: Float = 1f): ClockAnchor {
         if (surface != EditSurface.AOD) return anchor
-        val dy = AodDrift.offsetY(SystemClock.uptimeMillis())
+        val w = weight.coerceIn(0f, 1f)
+        if (w <= 0f) return anchor
+        val dy = AodDrift.offsetY(SystemClock.uptimeMillis()) * w
         if (kotlin.math.abs(dy) < 0.00001f) return anchor
+        if (w < 1f) {
+            logThrottled("stage-drift", "w=${"%.3f".format(w)} dy=${"%.5f".format(dy)}")
+        } else {
+            logThrottled(
+                "stage-drift-dy",
+                "静止态漂移 dy=${"%.5f".format(dy)} cy=${"%.4f".format(anchor.centerY)}",
+            )
+        }
         return anchor.copy(centerY = (anchor.centerY + dy).coerceIn(0f, 1f))
     }
 
@@ -2009,14 +3197,15 @@ object AodStageHook {
     }
 
     /**
-     * 小组件自绘层：挂进锁屏根容器，按锁屏编辑配置画。
+     * 小组件自绘层：挂进锁屏根容器，按当前面的编辑配置画。
      *
      * 小组件是本模块能力，系统锁屏无对应容器，故自绘不去找系统容器。
      */
     private fun applyWidgets(layer: AodTransitionLayer) {
+        val surface = surfaceOf(layer)
         val mount = LockOnlyLayerPolicy.shouldMount(
             LockOnlyLayerPolicy.Kind.WIDGETS,
-            surfaceOf(layer),
+            surface,
             lockGate = surfaceGate(SceneState.LOCK),
             aodGate = surfaceGate(SceneState.AOD),
         )
@@ -2027,7 +3216,7 @@ object AodStageHook {
                     mounted = widgetLayer != null,
                     lockGate = surfaceGate(SceneState.LOCK),
                     aodGate = surfaceGate(SceneState.AOD),
-                    current = surfaceOf(layer),
+                    current = surface,
                 )
             ) releaseWidgets()
             return
@@ -2043,8 +3232,12 @@ object AodStageHook {
             if (orphan > 0) Lg.i(TAG, "stage-orphan-swept kind=widgets n=$orphan")
             val created = LockWidgetLayer(host.context)
             created.tag = WIDGET_LAYER_TAG
+            created.id = View.generateViewId()
+            created.alpha = if (bouncerVisible) 0f else 1f
+            // 插在密码盘容器之前：解锁界面的键盘永远画在小组件之上
             host.addView(
                 created,
+                widgetInsertIndex(host),
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2054,7 +3247,16 @@ object AodStageHook {
             created
         }
         widgetLayer = target
-        target.bind(layoutFor(EditSurface.LOCK)) { typeId -> widgetName(host, typeId) }
+        target.alpha = if (bouncerVisible) 0f else 1f
+        // 息屏面用息屏配置、锁屏面用锁屏配置：两者各有一套摆放，混用会让息屏照搬锁屏位置
+        val layout = layoutFor(surface)
+        target.bind(layout) { typeId -> widgetName(host, typeId) }
+        logThrottled(
+            "stage-widget-bind",
+            "surface=$surface n=${layout.widgets().count { it.enabled }} " +
+                "size=${target.width}x${target.height} vis=${target.visibility} a=${target.alpha} " +
+                "parent=${target.parent?.javaClass?.simpleName ?: "null"}",
+        )
     }
 
     private fun findWidgetLayer(host: ViewGroup): LockWidgetLayer? {
@@ -2065,18 +3267,65 @@ object AodStageHook {
         return null
     }
 
-    /** 小组件名称：宿主资源里查模块文案键，查不到回退类型 id（结果缓存）。 */
+    /** 小组件层插入位：密码盘容器之前；找不到就追加到末尾（旧行为）。 */
+    private fun widgetInsertIndex(host: ViewGroup): Int {
+        val id = id(ID_KEYGUARD_BOUNCER)
+        if (id != 0) {
+            val bouncer = host.findViewById<View>(id)
+            if (bouncer != null && bouncer.parent === host) return host.indexOfChild(bouncer)
+        }
+        return host.childCount
+    }
+
+    /**
+     * 解锁界面（密码盘）显隐：自绘钟与锁屏小组件让位，层内铺压暗。
+     *
+     * 事件来自 bouncer 信号（[com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus]），
+     * 不轮询；信号缺失时保持原样（fail-open，不因取不到状态而长期黑屏）。
+     */
+    fun onBouncerChanged(visible: Boolean) {
+        if (bouncerVisible == visible) return
+        bouncerVisible = visible
+        val task = {
+            var layers = 0
+            for (layer in mounted.values.toList()) {
+                layer.bindBouncerVeil(visible)
+                layers++
+            }
+            widgetLayer?.alpha = if (visible) 0f else 1f
+            extraPillLayer?.alpha = if (visible) 0f else 1f
+            Lg.i(
+                TAG,
+                "stage-bouncer visible=$visible layers=$layers " +
+                    "widget=${widgetLayer != null} wa=${widgetLayer?.alpha} " +
+                    "pill=${extraPillLayer != null} pa=${extraPillLayer?.alpha}",
+            )
+        }
+        if (!postToMainIfNeeded(task)) task()
+    }
+
+    /** 兜底撤压暗：解锁界面已离开（边起播/面切换）而隐藏信号没到。 */
+    private fun clearBouncerVeil(reason: String) {
+        if (!bouncerVisible) return
+        Lg.i(TAG, "stage-bouncer-clear reason=$reason")
+        onBouncerChanged(false)
+    }
+
+    /** 小组件名称：模块资源取文案，取不到回退目录兜底名（结果缓存）。 */
     private fun widgetName(host: View, typeId: String): String {
         widgetNames[typeId]?.let { return it }
-        val key = WidgetCatalog.find(typeId)?.nameKey ?: return typeId
-        val id = runCatching {
-            host.resources.getIdentifier(key, "string", host.context.packageName)
-        }.getOrDefault(0)
-        val name = if (id != 0) {
-            runCatching { host.resources.getString(id) }.getOrDefault(typeId)
+        val def = WidgetCatalog.find(typeId) ?: return typeId
+        val res = runCatching {
+            host.context.createPackageContext(PKG_MODULE, 0).resources
+        }.getOrNull()
+        val id = res?.let {
+            runCatching { it.getIdentifier(def.nameKey, "string", PKG_MODULE) }.getOrDefault(0)
+        } ?: 0
+        val name = if (id != 0 && res != null) {
+            runCatching { res.getString(id) }.getOrDefault(def.fallbackName)
         } else {
-            logThrottled("stage-widget-name-$typeId", "文案键 $key 在宿主资源里查不到，回退 id")
-            typeId
+            logThrottled("stage-widget-name-$typeId", "文案键 ${def.nameKey} 取不到，回退兜底名")
+            def.fallbackName
         }
         widgetNames[typeId] = name
         return name
@@ -2090,11 +3339,85 @@ object AodStageHook {
         widgetLayer = null
     }
 
-    /** 舞台归属面：AOD 根布局 = 息屏，其余按锁屏。 */
-    private fun surfaceOf(layer: AodTransitionLayer): EditSurface {
-        val stage = layer.parent as? View ?: return EditSurface.LOCK
-        return if (AodStageAnchors.isAodRoot(stage.javaClass.name)) EditSurface.AOD else EditSurface.LOCK
+    /**
+     * 大丸自绘层：只属锁屏面，系统 start/end 之外的槽由本层画并接管点击。
+     *
+     * 与有没有样式世界无关（无世界时锁屏仍要能用到新增的大丸）；
+     * 配置只有 2 个时整层不挂，保持现状零开销。
+     */
+    private fun applyExtraPills(layer: AodTransitionLayer, state: SceneState) {
+        val lockGate = surfaceGate(SceneState.LOCK)
+        val mount = state == SceneState.LOCK && lockGate
+        if (!mount) {
+            if (extraPillLayer != null &&
+                LockOnlyLayerPolicy.shouldRelease(
+                    LockOnlyLayerPolicy.Kind.PILLS,
+                    mounted = true,
+                    lockGate = lockGate,
+                    aodGate = surfaceGate(SceneState.AOD),
+                    current = surfaceOf(layer),
+                )
+            ) releaseExtraPills()
+            return
+        }
+        val settings = layoutFor(EditSurface.LOCK)
+        if (ExtraPillMath.extras(settings.pills()).isEmpty()) {
+            releaseExtraPills()
+            return
+        }
+        val host = findLockRoot(layer) as? ViewGroup
+        if (host == null) {
+            logThrottled("stage-pill-nohost", "锁屏根未就绪，自绘大丸层不挂")
+            return
+        }
+        val target = findExtraPillLayer(host) ?: run {
+            val orphan = sweepTagged(host.rootView ?: host, EXTRA_PILL_LAYER_TAG)
+            if (orphan > 0) Lg.i(TAG, "stage-orphan-swept kind=pills n=$orphan")
+            val created = ExtraPillLayer(host.context)
+            created.tag = EXTRA_PILL_LAYER_TAG
+            created.id = View.generateViewId()
+            created.alpha = if (bouncerVisible) 0f else 1f
+            host.addView(
+                created,
+                widgetInsertIndex(host),
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            Lg.i(TAG, "stage-pills-mounted host=${host.javaClass.simpleName}")
+            created
+        }
+        extraPillLayer = target
+        target.alpha = if (bouncerVisible) 0f else 1f
+        target.bind(settings) { typeId -> settings.pillContent(typeId) }
+        target.onTap = { pill -> ExtraPillActions.perform(host.context, settings.pillContent(pill.typeId)) }
+        logThrottled(
+            "stage-pill-bind",
+            "n=${ExtraPillMath.extras(settings.pills()).size} " +
+                "size=${target.width}x${target.height} a=${target.alpha}",
+        )
     }
+
+    private fun findExtraPillLayer(host: ViewGroup): ExtraPillLayer? {
+        for (i in 0 until host.childCount) {
+            val child = host.getChildAt(i)
+            if (child is ExtraPillLayer && child.tag == EXTRA_PILL_LAYER_TAG) return child
+        }
+        return null
+    }
+
+    /** 撤自绘大丸层：清空内容并从宿主摘除。 */
+    private fun releaseExtraPills() {
+        val target = extraPillLayer ?: return
+        target.release()
+        (target.parent as? ViewGroup)?.removeView(target)
+        extraPillLayer = null
+    }
+
+    /** 舞台归属面：AOD 根布局 = 息屏，其余按锁屏。 */
+    private fun surfaceOf(layer: AodTransitionLayer): EditSurface =
+        if (staticState(layer) == SceneState.AOD) EditSurface.AOD else EditSurface.LOCK
 
     /** 编辑配置 TTL 惰性读取，按面各自计时；读失败回该面默认（等于不改锚点）。 */
     private fun layoutFor(surface: EditSurface): LockLayoutSettings {
@@ -2120,14 +3443,38 @@ object AodStageHook {
      */
     private fun findAodClock(stage: ViewGroup): View? {
         val root = (stage.rootView as? ViewGroup) ?: stage
+        var zeroSized: View? = null
+        var zeroName: String? = null
         for (name in AodStageAnchors.AOD_CLOCK_IDS) {
             val rid = id(name)
             if (rid == 0) continue
-            val byId = runCatching { root.findViewById<View>(rid) }.getOrNull()
-            if (byId != null && byId.width > 0 && byId.height > 0) {
+            val byId = runCatching { root.findViewById<View>(rid) }.getOrNull() ?: continue
+            if (byId.width > 0 && byId.height > 0) {
                 noteClockSource("id:$name", byId)
                 return byId
             }
+            if (zeroSized == null) {
+                zeroSized = byId
+                zeroName = name
+            }
+        }
+        // 息屏与锁屏共用同一个 OplusKeyguardStyleClock 宿主，系统按态重排其内部容器。
+        // 优先取它：id 表命中的可能是还没布局的息屏专用容器，落在零尺寸视图上什么也写不进去。
+        // 息屏态该宿主是整屏容器：时钟位置由系统自己摆（系统改子树 translationY），
+        // 我们只落透明度 —— 写平移会覆盖系统定位，把时钟拉回布局原点。
+        val sharedId = id(ID_LOCK_CLOCK)
+        if (sharedId != 0) {
+            val shared = runCatching { root.findViewById<View>(sharedId) }.getOrNull()
+            if (shared != null && shared.isShown && shared.width > 0 && shared.height > 0) {
+                noteClockSource("shared:$ID_LOCK_CLOCK", shared)
+                return shared
+            }
+        }
+        // 尺寸为 0 只可能是刚 inflate 未布局或宿主不可见；仍按同一优先级返回，
+        // 免得 apply 与 restore 在不同时刻拿到不同层级的视图而撤不掉变换
+        if (zeroSized != null) {
+            noteClockSource("id:$zeroName(size0)", zeroSized)
+            return zeroSized
         }
         val byClass = findByClassSuffix(root, CLASS_AOD_CLOCK_SUFFIX, depth = 0)
         if (byClass != null) {
@@ -2144,18 +3491,52 @@ object AodStageHook {
 
     /** 惰性挂载记录：同一条边只试一次，失败不重试刷屏。 */
     private var lazyMountEdge: TransitionEdge? = null
-
     /** 强制舞台：惰性挂载锁屏面时跳过「优先找息屏根」，直接挂窗口根。 */
     private var forceStage: View? = null
+
+    /** 锁屏→桌面独立舞台窗口：宿主是自有 FrameLayout，面板窗口销毁不影响它。 */
+    private var overlayHost: FrameLayout? = null
+    private var overlayEdge: TransitionEdge? = null
+    private var overlayRemovePosted = false
+    private var overlayReleaseToken = 0
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * 视图与窗口操作只许在主线程：边通知来自 SystemUIBg 工作线程，
+     * 在那里 addView 会因线程没有 Looper 直接抛 RuntimeException。
+     */
+    private fun postToMainIfNeeded(task: () -> Unit): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return false
+        mainHandler.post(task)
+        return true
+    }
 
     /**
      * 锁屏↔桌面两条边在息屏根摘掉后没有舞台，这里按需挂一次。
      *
-     * 事件驱动单飞：只在边开始且无层时试一次；失败只记一条。
+     * 事件驱动单飞：只在边开始且没有「看得见的非息屏层」时试一次；失败只记一条。
+     * 两条边通知入口（系统边 / 锁屏边沿）都会调它，先到先挂、后到直接复用。
+     * 入息屏边同样要预挂：息屏根建出来之前主线程被占住，等根再挂会丢掉边的前段。
      */
-    private fun lazyMountLockStage(edge: TransitionEdge) {
-        if (!LazyMountPolicy.needsLockStage(edge)) return
-        if (anyLayer() != null) return
+    fun prepareLockStage(edge: TransitionEdge) {
+        if (postToMainIfNeeded { prepareLockStage(edge) }) return
+        // 旧链接管这条边：静态落位面回到宿主推导，不再沿用 V2 收幕时的目标态
+        v2SettledState = null
+        // 换边即清接管账本：同一条边的下一次唤醒还要能再接管一次
+        if (aodExitMountEdge != null && aodExitMountEdge != edge) aodExitMountEdge = null
+        if (aodExitOverlayEdge != null && aodExitOverlayEdge != edge) aodExitOverlayEdge = null
+        val lockEdge = LazyMountPolicy.needsLockStage(edge)
+        val aodEntry = !lockEdge && LazyMountPolicy.needsAodPreMount(edge) &&
+            refreshGate() && screenShow && displayAllowsAod()
+        if (!lockEdge && !aodEntry) return
+        // 锁屏→桌面：锁屏面板这条边会被系统整窗销毁，已挂在面板上的层要先搬走
+        if (edge == TransitionEdge.LOCK_TO_HOME && overlayEdge != edge && migrateToOverlayStage(edge)) return
+        val liveLock = mounted.values.firstOrNull {
+            it.isAttachedToWindow && it.isShown && it.surface != SceneState.AOD
+        }
+        if (liveLock != null) return
+        if (aodEntry && mounted.values.any { it.isAttachedToWindow && it.surface == SceneState.AOD }) return
         if (lazyMountEdge == edge) return
         lazyMountEdge = edge
         val root = shadeRootOrNull()
@@ -2173,23 +3554,381 @@ object AodStageHook {
             return
         }
         val stageRoot = root as? ViewGroup
-        val before = stageRoot?.childCount ?: 0
-        val layerBefore = anyLayer()
-        forceStage = root
-        onAttach(root)
-        forceStage = null
-        if (stageRoot != null) {
-            // add/reuse 由层对象是否新建判定：窗口根重建后重挂是 add，同根复用是 reuse
-            val layer = mounted[root]
-            val action = if (layer != null && layer !== layerBefore) "add" else "reuse"
-            val stageClass = layer?.let { layerStage[it] }?.javaClass?.simpleName
-            Lg.i(
-                TAG,
-                "stage-lazy-mount edge=$edge action=$action host=${root.javaClass.simpleName} " +
-                    "stage=$stageClass idx=${bouncerIndex(stageRoot)} forced=true " +
-                    "childCount=$before→${stageRoot.childCount}",
-            )
+        if (stageRoot == null) {
+            logThrottled("stage-lazy-notgroup", "锁屏根不是 ViewGroup ${root.javaClass.simpleName}")
+            return
         }
+        if (edge == TransitionEdge.LOCK_TO_HOME && mountOverlayStage(edge, root.context)) return
+        val before = stageRoot.childCount
+        val existingLayer = findLayer(stageRoot)
+        try {
+            forceStage = root
+            onAttach(root)
+        } catch (t: Throwable) {
+            // 挂载只是旁路：抛出去会连带把这条边的播放一起丢掉
+            logThrottled("stage-lazy-err", "锁屏面挂载异常 ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            forceStage = null
+        }
+        val layer = mounted[root]
+        if (layer == null) {
+            // onAttach 可能被门控/尺寸/异常挡下：没挂成层就不许打挂载成功日志，否则判分器会误判舞台
+            logThrottled("stage-lazy-nomount", "锁屏根上没挂成层 edge=$edge host=${root.javaClass.simpleName} before=$before")
+            return
+        }
+        // add/reuse 由该舞台此前是否已有层判定：窗口根重建后重挂是 add，同根复用是 reuse
+        val action = if (existingLayer == null) "add" else "reuse"
+        val stageClass = layerStage[layer]?.javaClass?.simpleName
+        Lg.i(
+            TAG,
+            "stage-lazy-mount edge=$edge action=$action host=${root.javaClass.simpleName} " +
+                "hid=${System.identityHashCode(root)} size=${root.width}x${root.height} " +
+                "stage=$stageClass idx=${bouncerIndex(stageRoot)} forced=true " +
+                "mount=${mountPointOf(stageRoot).index} " +
+                "childCount=$before→${stageRoot.childCount}",
+        )
+    }
+
+    private var aodExitMountEdge: TransitionEdge? = null
+    private var aodExitOverlayEdge: TransitionEdge? = null
+
+    /**
+     * 息屏根撤层那一刻改挂独立窗口：目标是桌面时本进程没有落点舞台。
+     *
+     * 息屏根已隐藏、桌面在别的进程，只有自建覆盖窗口能承载整条边；
+     * 每条边只试一次，失败记一条。
+     */
+    private fun mountOverlayStageForAodExit(edge: TransitionEdge): Boolean {
+        if (aodExitOverlayEdge == edge) return false
+        aodExitOverlayEdge = edge
+        if (!refreshGate()) {
+            logThrottled("stage-aod-exit-ov-gate", "门控关闭，不接管 edge=$edge")
+            return false
+        }
+        val ctx = stageContext()
+        if (ctx == null) {
+            logThrottled("stage-aod-exit-ov-noctx", "取不到 SystemUI context edge=$edge")
+            return false
+        }
+        if (!mountOverlayStage(edge, ctx)) {
+            logThrottled("stage-aod-exit-ov-nomount", "独立窗口上没挂成层 edge=$edge")
+            return false
+        }
+        val host = overlayHost
+        val layer = host?.let { mounted[it] }
+        val stage = layer?.let { layerStage[it] }
+        if (host != null && layer != null && stage != null) {
+            // 唤醒边只有几百毫秒：post 排队会整条边错过，pre-draw 里直接挂
+            runCatching { mountLayerNow(layer, host, stage) }
+            startChoreographer(layer)
+        }
+        Lg.i(
+            TAG,
+            "stage-aod-exit-ov-mount edge=$edge hid=${System.identityHashCode(overlayHost)} " +
+                "lid=${System.identityHashCode(mounted[overlayHost])}",
+        )
+        return true
+    }
+
+    /**
+     * 把已挂在锁屏面板上的层搬到独立窗口：面板这条边会被系统整窗销毁。
+     *
+     * 息屏面的层不动（它挂在息屏根上，息屏根有自己的生命周期）。
+     */
+    private fun migrateToOverlayStage(edge: TransitionEdge): Boolean {
+        val ctx = stageContext() ?: return false
+        val hosts = mounted.keys.filter { mounted[it]?.surface != SceneState.AOD }
+        if (hosts.isNotEmpty()) {
+            for (host in hosts) onDetach(host)
+            Lg.i(TAG, "stage-overlay-migrate edge=$edge hosts=${hosts.size}")
+        }
+        return mountOverlayStage(edge, ctx)
+    }
+
+    /** 取一个 SystemUI 侧 context：优先在位的层，其次锁屏根/任一窗口根。 */
+    private fun stageContext(): Context? =
+        mounted.values.firstOrNull { it.isAttachedToWindow }?.context
+            ?: shadeRootOrNull()?.context
+            ?: windowRoots().firstOrNull { it.isAttachedToWindow }?.context
+
+    /**
+     * 锁屏→桌面改挂独立窗口：锁屏面板在解锁瞬间整窗销毁（`mHasSurface=false`），
+     * 挂在上面的层跟着不可见；自建状态栏子面板窗口（base 181000）高于面板，全程可见。
+     */
+    private fun mountOverlayStage(edge: TransitionEdge, ctx: Context): Boolean {
+        if (overlayEdge != null && overlayEdge != edge) removeOverlayStage("edge-switch")
+        val host = ensureOverlayHost(ctx)
+        if (host == null) {
+            logThrottled("stage-overlay-unavailable", "独立舞台窗口不可用，回落锁屏根 edge=$edge")
+            return false
+        }
+        // 同一条边重复进：窗口与层都已经在，直接复用，别再新建一层
+        if (overlayEdge == edge && mounted[host] != null) return true
+        overlayEdge = edge
+        overlayRemovePosted = false
+        overlayReleaseToken++
+        host.alpha = 1f
+        forceStage = host
+        try {
+            onAttach(host)
+        } catch (t: Throwable) {
+            logThrottled("stage-overlay-err", "独立舞台挂载异常 ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            forceStage = null
+        }
+        if (mounted[host] == null) {
+            logThrottled("stage-overlay-nomount", "独立窗口上没挂成层 edge=$edge")
+            overlayEdge = null
+            return false
+        }
+        Lg.i(TAG, "stage-overlay-mount edge=$edge size=${host.width}x${host.height} alpha=${host.alpha} hid=${System.identityHashCode(host)} lid=${System.identityHashCode(mounted[host])}")
+        return true
+    }
+
+    /** 覆盖窗口只建一次，复用同一个宿主；被系统移除后再重建。 */
+    private fun ensureOverlayHost(ctx: Context): FrameLayout? {
+        overlayHost?.let { return it }
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return null
+        val host = FrameLayout(ctx)
+        host.tag = OVERLAY_TAG
+        // 系统摘窗后宿主已无 surface：必须就地清账本，否则下次会往死窗口里挂层
+        host.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                logThrottled("stage-overlay-attach", "独立窗口已上屏 hid=${System.identityHashCode(v)}")
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                if (overlayHost !== v) return
+                overlayHost = null
+                overlayEdge = null
+                overlayRemovePosted = false
+                if (mounted.containsKey(v)) onDetach(v)
+                Lg.i(TAG, "stage-overlay-detached hid=${System.identityHashCode(v)}")
+            }
+        })
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            OVERLAY_WINDOW_TYPE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            title = "LiquidGlassAodStage"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setFitInsetsTypes(0)
+                setFitInsetsSides(0)
+            }
+        }
+        return try {
+            wm.addView(host, lp)
+            overlayHost = host
+            host
+        } catch (t: Throwable) {
+            logThrottled("stage-overlay-add", "独立舞台窗口加不上 ${t.javaClass.simpleName}: ${t.message}")
+            null
+        }
+    }
+
+    /** 帧循环里不能直接摘层：推到下一轮消息，当前帧先把末帧画完。 */
+    private fun scheduleOverlayRemoval(reason: String) {
+        if (overlayRemovePosted) return
+        val host = overlayHost ?: return
+        overlayRemovePosted = true
+        if (!host.post { removeOverlayStage(reason) }) removeOverlayStage(reason)
+    }
+
+    private fun removeOverlayStage(reason: String) {
+        if (postToMainIfNeeded { removeOverlayStage(reason) }) return
+        val host = overlayHost ?: return
+        overlayHost = null
+        overlayEdge = null
+        overlayRemovePosted = false
+        if (mounted.containsKey(host)) onDetach(host)
+        val removed = runCatching {
+            (host.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(host)
+        }
+        if (removed.isFailure) {
+            logThrottled("stage-overlay-remove-fail", "撤窗失败 ${removed.exceptionOrNull()?.javaClass?.simpleName}: ${removed.exceptionOrNull()?.message}")
+        }
+        lazyMountEdge = null
+        Lg.i(TAG, "stage-overlay-remove reason=$reason hid=${System.identityHashCode(host)}")
+    }
+
+    /**
+     * 覆盖窗口只服务挂载时那条边：边清空或换边都要撤。
+     *
+     * 不撤的话解锁被取消/中途熄屏时整窗留在屏幕上盖住锁屏，帧回调也再没人叫停。
+     */
+    private fun releaseOverlayForEdge(current: TransitionEdge?) {
+        val mountedEdge = overlayEdge ?: return
+        when (StageOverlayReleasePolicy.onEdge(current, mountedEdge)) {
+            StageOverlayReleasePolicy.Action.NONE -> return
+            StageOverlayReleasePolicy.Action.NOW -> removeOverlayStage("edge-switch")
+            StageOverlayReleasePolicy.Action.AFTER_GRACE -> releaseOverlayAfterClear()
+        }
+    }
+
+    /** 边清空走一次延时复核：同态子步骤会把边瞬时清成 null，立即撤会切断仍在跑的边。 */
+    private fun releaseOverlayAfterClear() {
+        val host = overlayHost ?: return
+        val token = ++overlayReleaseToken
+        val check = Runnable {
+            if (token != overlayReleaseToken) return@Runnable
+            val mountedEdge = overlayEdge ?: return@Runnable
+            when (StageOverlayReleasePolicy.onEdge(AodHandoffHook.currentEdgeOrNull(), mountedEdge)) {
+                StageOverlayReleasePolicy.Action.NONE -> Unit
+                StageOverlayReleasePolicy.Action.NOW -> removeOverlayStage("edge-switch")
+                StageOverlayReleasePolicy.Action.AFTER_GRACE -> removeOverlayStage("edge-clear")
+            }
+        }
+        if (!host.postDelayed(check, OVERLAY_CLEAR_GRACE_MS)) removeOverlayStage("edge-clear")
+    }
+
+    /**
+     * 息屏根撤层那一刻改挂锁屏面：系统在唤醒后仍会跑完整的息屏→锁屏进度。
+     *
+     * 与 [prepareLockStage] 的区别：不在边首帧挂（那时息屏层还在，挂了会双画），
+     * 只在息屏根不可见、旧层即将让位时接管；每条边只试一次，失败记一条。
+     */
+    private fun mountLockStageForAodExit(edge: TransitionEdge): Boolean {
+        if (aodExitMountEdge == edge) return false
+        aodExitMountEdge = edge
+        val root = shadeRootOrNull()
+        if (root == null || !root.isAttachedToWindow) {
+            logThrottled("stage-aod-exit-noroot", "锁屏根不可达 edge=$edge")
+            return false
+        }
+        if (!refreshGate() || !lockShow) {
+            logThrottled("stage-aod-exit-gate", "门控关闭，不接管 edge=$edge")
+            return false
+        }
+        val stageRoot = root as? ViewGroup
+        if (stageRoot == null) {
+            logThrottled("stage-aod-exit-notgroup", "锁屏根不是 ViewGroup ${root.javaClass.simpleName}")
+            return false
+        }
+        val existingLayer = findLayer(stageRoot)
+        try {
+            forceStage = root
+            onAttach(root)
+        } catch (t: Throwable) {
+            logThrottled("stage-aod-exit-err", "锁屏面接管异常 ${t.javaClass.simpleName}: ${t.message}")
+            return false
+        } finally {
+            forceStage = null
+        }
+        val layer = mounted[root]
+        if (layer == null) {
+            logThrottled("stage-aod-exit-nomount", "锁屏根上没挂成层 edge=$edge")
+            return false
+        }
+        val action = if (existingLayer == null) "add" else "reuse"
+        Lg.i(
+            TAG,
+            "stage-aod-exit-mount edge=$edge action=$action host=${root.javaClass.simpleName} " +
+                "hid=${System.identityHashCode(root)} size=${root.width}x${root.height} " +
+                "stage=${layerStage[layer]?.javaClass?.simpleName} idx=${bouncerIndex(stageRoot)}",
+        )
+        return true
+    }
+
+    /** 换宿主等待期已跑过的帧数：只用于给等待封顶，不是周期任务。 */
+    private val holdFrames = WeakHashMap<AodTransitionLayer, Int>()
+
+    /** 持握边是否已起播：起播后不再冻结，改按息屏面逐帧画到边末。 */
+    private val holdDrawing = WeakHashMap<AodTransitionLayer, Boolean>()
+
+    /**
+     * 改挂到锁屏根之后钉住息屏面：新边由系统进度泵推上来之前，屏幕必须一直是息屏画面。
+     *
+     * 系统唤醒时先摘息屏根、再跑 AOD→锁屏进度，两者间隔实测 70~250ms；
+     * 这期间若撤层或改按锁屏面收尾，屏幕会黑一段或先闪一帧锁屏静止态。
+     */
+    private fun holdAodSurface(layer: AodTransitionLayer, edge: TransitionEdge) {
+        layer.heldSurface = SceneState.AOD
+        layer.heldEdge = edge
+        layer.surface = SceneState.AOD
+        holdFrames[layer] = 0
+        logThrottled(
+            "stage-aod-hold",
+            "改挂后钉住息屏面等新边 edge=$edge host=${layerStage[layer]?.javaClass?.simpleName}",
+        )
+    }
+
+    /** 新边起播：绘制面交回宿主舞台，收尾才落得到锁屏静止态。 */
+    private fun clearHeldSurface(layer: AodTransitionLayer) {
+        layer.heldSurface = null
+        layer.heldEdge = null
+        layer.surface = hostSurface(layer)
+        holdFrames.remove(layer)
+        holdDrawing.remove(layer)
+        logThrottled("stage-aod-hold-end", "新边起播，绘制面交回 ${layer.surface}")
+    }
+
+    /**
+     * 等待期的一帧：只有目标边真的起播才交回正常路径，其余情况原样维持最后一帧息屏画面。
+     *
+     * 这里刻意不重推静止态：锁屏内容透明度正由系统从 0 拉起，
+     * 走 applyStatic 会把内容层还原成 1，等于在转场开始前先闪一帧锁屏。
+     *
+     * 返回 true 表示本帧到此为止（帧回调继续跑），false 表示交回调用方继续。
+     */
+    private fun holdUntilNewEdge(layer: AodTransitionLayer): Boolean {
+        if (!surfaceGate(SceneState.AOD)) {
+            clearHeldSurface(layer)
+            return false
+        }
+        val target = layer.heldEdge
+        val bridge = AodHandoffHook.bridgeOrNull()
+        if (target != null && bridge != null) {
+            bridge.advance()
+            val p = bridge.evaluateNow()
+            val sameEdge = p.edge == target
+            if (p.active && sameEdge) {
+                // 桌面边在本进程没有落点舞台：整条边按息屏面画，边末由撤窗收场
+                if (!LazyMountPolicy.keepsSourceSurface(target)) {
+                    clearHeldSurface(layer)
+                    return false
+                }
+                holdDrawing[layer] = true
+                return false
+            }
+            if (holdDrawing[layer] == true) {
+                // 起播后必须逐帧画到底：系统泵的 active 会中途翻假，冻帧会让覆盖窗不再重绘
+                if (!sameEdge || p.t >= 1f) clearHeldSurface(layer)
+                return false
+            }
+        }
+        return holdWaiting(layer)
+    }
+
+    /**
+     * 等待期是否继续跑帧回调：有上限，超时就放手让宿主舞台收尾。
+     *
+     * 正常情况几帧内新边就到；封顶只防「边一直不来」把息屏画面永久留在锁屏上。
+     */
+    private fun holdWaiting(layer: AodTransitionLayer): Boolean {
+        if (layer.heldSurface == null) return false
+        val n = (holdFrames[layer] ?: 0) + 1
+        if (n > HOLD_MAX_FRAMES) {
+            val overlayHeld = LazyMountPolicy.keepsSourceSurface(layer.heldEdge)
+            logThrottled("stage-aod-hold-timeout", "等待新边超时 n=$n overlay=$overlayHeld")
+            clearHeldSurface(layer)
+            // 桌面边等不到起播：撤窗收场，别把锁屏静止态落到桌面上
+            if (overlayHeld) scheduleOverlayRemoval("aod-hold-timeout")
+            return false
+        }
+        holdFrames[layer] = n
+        return true
     }
 
     /** 窗口根实例：只读反射，取不到返回 null。 */
@@ -2215,6 +3954,55 @@ object AodStageHook {
             if (v != null && v.parent === stage) return stage.indexOfChild(v)
         }
         return stage.childCount
+    }
+
+    /**
+     * 选挂载点：息屏根画在面板之后时，层会整片压住面板里的系统时钟。
+     *
+     * 此时改挂到面板前一位（仍在息屏背景之上、时钟之下），其余版本沿用息屏根首子位。
+     */
+    private fun mountPointOf(stage: ViewGroup): MountPoint {
+        if (stateOfStage(stage) != SceneState.AOD) return lockMountPoint(stage)
+        val parent = stage.parent as? ViewGroup ?: run {
+            logThrottled("stage-mount-noparent", "息屏根无父容器，回退息屏根首子位")
+            return MountPoint(stage, 0)
+        }
+        val pagerId = id(ID_PANEL_PAGER)
+        if (pagerId == 0) {
+            logThrottled("stage-mount-nopagerid", "解析不到面板 pager 的 id，回退息屏根首子位")
+            return MountPoint(stage, 0)
+        }
+        val pager = parent.findViewById<View>(pagerId) ?: run {
+            logThrottled("stage-mount-nopager", "面板 pager 不在树上，回退息屏根首子位")
+            return MountPoint(stage, 0)
+        }
+        if (pager.parent !== parent) {
+            logThrottled("stage-mount-pagerparent", "面板 pager 与息屏根不同父，回退息屏根首子位")
+            return MountPoint(stage, 0)
+        }
+        val stageIdx = parent.indexOfChild(stage)
+        val pagerIdx = parent.indexOfChild(pager)
+        if (stageIdx <= pagerIdx) return MountPoint(stage, 0)
+        return MountPoint(parent, pagerIdx)
+    }
+
+    /**
+     * 锁屏舞台挂载点：压在锁屏内容根（面板 pager）之下。
+     *
+     * 内容（时钟 / 通知）在 pager 里，层挂到 bouncer 前一位会盖住它们；密码盘容器仍在层之上，
+     * 安全输入不受影响。pager 不可达时退回首子位（同样在内容之下）。
+     */
+    private fun lockMountPoint(stage: ViewGroup): MountPoint {
+        val pagerId = id(ID_PANEL_PAGER)
+        if (pagerId != 0) {
+            val pager = stage.findViewById<View>(pagerId)
+            if (pager != null && pager.parent === stage) {
+                val idx = stage.indexOfChild(pager)
+                if (idx > 0) return MountPoint(stage, idx)
+            }
+        }
+        logThrottled("stage-mount-nopager-lock", "锁屏内容根不可达，回退首子位（压在内容之下）")
+        return MountPoint(stage, 0)
     }
 
     /**
@@ -2249,6 +4037,30 @@ object AodStageHook {
     @Volatile private var clockSource = ""
     @Volatile private var clockSourceClass = ""
 
+    /**
+     * 上次施加 AOD 锚点的时钟视图。
+     *
+     * 息屏时钟候选按当下可见性挑选，收尾时系统可能已把共用宿主藏起来；
+     * 还原与清账必须落回施加时那一个，否则变换会留在宿主上。
+     */
+    @Volatile private var aodClockBound: WeakReference<View>? = null
+
+    private fun noteAodClockApplied(view: View, state: SceneState) {
+        if (state == SceneState.AOD) aodClockBound = WeakReference(view)
+    }
+
+    /** 还原/清账目标：优先用施加时记下的视图，没有记账才按当下树重新挑。 */
+    private fun aodClockTarget(stage: ViewGroup): View? {
+        val bound = aodClockBound?.get()
+        if (bound != null) {
+            if (!bound.isShown) {
+                logThrottled("stage-clock-bound", "还原目标已不可见，仍按施加时视图还原")
+            }
+            return bound
+        }
+        return findAodClock(stage)
+    }
+
     /** 锁屏时钟：优先稳定 id，取不到退类名（宿主是 FrameLayout 子类，插件加载前后类名不变）。 */
     private fun findLockClock(stage: ViewGroup): View? {
         val root = (stage.rootView as? ViewGroup) ?: stage
@@ -2274,6 +4086,248 @@ object AodStageHook {
     }
 
     /**
+     * 系统息屏内容让位：完全自绘时把息屏根的子视图整片隐掉，只留根自身背景。
+     *
+     * 本层是息屏根的同级兄弟（挂窗口根），不在被隐子树里；若某版本把本层挂进根内则按 tag 跳过。
+     * 只在系统根不可见或撤层时还原，避免退场动画期系统内容突然回显。
+     */
+    private fun syncSystemAodContent(
+        layer: AodTransitionLayer,
+        active: Boolean,
+        forceRestore: Boolean = false,
+    ) {
+        if (!HIDE_SYSTEM_AOD_CONTENT) return
+        if (!active) {
+            val prev = systemAodRoots[layer] ?: return
+            for (r in prev) {
+                if (forceRestore || !r.isShown || r.visibility != View.VISIBLE) restoreSystemAodChildren(r)
+            }
+            if (forceRestore) systemAodRoots.remove(layer)
+            return
+        }
+        var roots = systemAodRoots[layer]
+        if (roots == null || roots.none { it.isShown && it.isAttachedToWindow }) {
+            val fresh = findSystemAodRoots(layer)
+            if (fresh.isEmpty()) {
+                logThrottled("stage-aodcontent-miss", "树里没有息屏根，系统残留照旧")
+                return
+            }
+            if (roots != null) {
+                for (r in roots) if (r !in fresh) restoreSystemAodChildren(r)
+                logThrottled("stage-aodcontent-stale", "息屏根已换实例，重新查找")
+            }
+            roots = fresh
+            systemAodRoots[layer] = fresh
+        }
+        for (r in roots) hideSystemAodChildren(r, layer)
+    }
+
+    /**
+     * 撤层前把系统内容交回：本层压过锁屏钟与息屏子树，门控一关不还原会把锁屏停在无时钟状态。
+     */
+    private fun handBackSystemContent(layer: AodTransitionLayer) {
+        layer.bindSelfClock(null)
+        removeLockClockGuard(layer)
+        syncSystemAodContent(layer, active = false, forceRestore = true)
+        syncLockClockHidden(layer, active = false, forceRestore = true)
+        restoreHiddenLockClocks()
+    }
+
+    /**
+     * 息屏静止期压掉系统锁屏时钟：AOD 面由本层自绘时钟，锁屏钟留在屏上就是两颗钟。
+     *
+     * 只在自绘钟在场时压；息屏边一开（`surface` 回到 LOCK）立即还原，
+     * 转场期仍由系统玻璃钟参与形变，不受影响。
+     * [allowHide] 为 false 时只做还原：V2 幕布期锁屏面没有本链舞台，压掉就再没人画。
+     */
+    private fun syncLockClockHidden(
+        layer: AodTransitionLayer,
+        active: Boolean,
+        forceRestore: Boolean = false,
+        allowHide: Boolean = true,
+    ) {
+        val stage = layer.parent as? ViewGroup ?: return
+        if (active && allowHide) {
+            findLockClock(stage)?.let { hideLockClock(it) }
+            installLockClockGuard(layer, stage)
+            return
+        }
+        removeLockClockGuard(layer)
+        val clock = findLockClock(stage)
+        if (clock == null) {
+            if (forceRestore) restoreHiddenLockClocks()
+            return
+        }
+        val origin = hiddenLockClocks.remove(clock) ?: return
+        if (clock.alpha == 0f) clock.alpha = origin
+        Lg.i(TAG, "stage-lockclock-restore origin=$origin")
+    }
+
+    /**
+     * V2 收幕后把锁屏钟交回系统：幕布期压掉的 alpha 与每帧守卫在这里强制还原。
+     *
+     * 只还原锁屏钟；息屏内容由既有静态链按显示状态自己收。
+     */
+    fun restoreSystemClocksForV2(reason: String) {
+        var restored = 0
+        for (layer in mounted.values.toList()) {
+            val stage = layer.parent as? ViewGroup ?: continue
+            removeLockClockGuard(layer)
+            val clock = findLockClock(stage) ?: continue
+            val origin = hiddenLockClocks.remove(clock) ?: continue
+            if (clock.alpha == 0f) {
+                clock.alpha = origin
+                restored++
+            }
+        }
+        restored += restoreHiddenLockClocks()
+        Lg.i(TAG, "stage-v2-restore reason=$reason clocks=$restored")
+    }
+
+    /**
+     * V2 收幕：清静止判重并按面补一帧静态世界。
+     *
+     * 幕布期照片世界由幕布独画（见 [v2PhotoCurtainActive]），静态层可能停在边前状态；
+     * 不补这一帧，幕布撤掉后会露出旧画面。
+     */
+    fun onV2CurtainHidden(reason: String, edge: TransitionEdge? = null, edgeMs: Long = 0L) {
+        var redrawn = 0
+        cancelAllV2ClockTails()
+        if (edge != null) {
+            v2SettledState = if (edge.to == SceneState.AOD) SceneState.AOD else SceneState.LOCK
+        }
+        for (layer in mounted.values.toList()) {
+            settledLayers.remove(layer)
+            doneEdges.remove(layer)
+            // 旧链的换宿主持握面只在等旧泵起播时有意义；V2 收幕必须按边终点交回，否则静态层一直画上一态
+            val wasHeld = layer.heldSurface != null
+            if (wasHeld) clearHeldSurface(layer)
+            if (reason == "bouncer") continue
+            if (!wasHeld && staticState(layer) != SceneState.AOD) continue
+            applyStatic(layer)
+            redrawn++
+            if (edge != null && edgeMs > 0L && AodClockEntry.entering(edge)) {
+                startV2ClockTail(layer, edge, edgeMs)
+            }
+        }
+        Lg.i(TAG, "stage-v2-restage reason=$reason layers=$redrawn")
+    }
+
+    /** V2 幕布正在画照片世界：静态链不得再用不同输入重画同一个渲染器。 */
+    private fun v2PhotoCurtainActive(): Boolean =
+        worldSpec()?.photo != null &&
+            com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.curtainShowing()
+
+    /** 按记账还原全部被压的锁屏钟再清账：当前视图找不到时也不能把 alpha 留在 0。 */
+    private fun restoreHiddenLockClocks(): Int {
+        var restored = 0
+        for ((clock, origin) in hiddenLockClocks) {
+            if (clock.alpha == 0f) {
+                clock.alpha = origin
+                restored++
+            }
+        }
+        hiddenLockClocks.clear()
+        return restored
+    }
+
+    private fun hideLockClock(clock: View): Boolean {
+        if (clock.alpha == 0f) return false
+        hiddenLockClocks.putIfAbsent(clock, clock.alpha)
+        clock.alpha = 0f
+        // 系统每帧把锁屏钟淡回可见，这里每帧重压；日志必须节流
+        logThrottled("stage-lockclock-hidden", "origin=${hiddenLockClocks[clock]}")
+        return true
+    }
+
+    /**
+     * 系统进 AOD 定态会把锁屏钟重新淡回可见（原厂 AOD 的钟就是这颗）。
+     * 挂在绘制前回调上就地压回：只在树真要绘制时才跑，系统一露头即清零，
+     * 不占常驻线程也不起定时器；换实例时按 id 重新取。
+     */
+    private fun installLockClockGuard(layer: AodTransitionLayer, stage: ViewGroup) {
+        if (lockClockGuards.containsKey(layer)) return
+        val observer = stage.viewTreeObserver
+        var target: View? = null
+        val listener = ViewTreeObserver.OnPreDrawListener {
+            val host = layer.parent as? ViewGroup
+            // 自绘钟已撤的同一趟绘制里必须放行：分发中的监听删了也会被调，
+            // 不按在场判断就会多压一帧，交回系统时闪一下空屏。
+            if (host != null && layer.selfClockBound) {
+                val clock = target?.takeIf { it.isAttachedToWindow } ?: findLockClock(host)
+                if (clock != null) {
+                    target = clock
+                    hideLockClock(clock)
+                }
+            }
+            true
+        }
+        observer.addOnPreDrawListener(listener)
+        lockClockGuards[layer] = LockClockGuard(observer, listener)
+    }
+
+    private fun removeLockClockGuard(layer: AodTransitionLayer) {
+        val guard = lockClockGuards.remove(layer) ?: return
+        runCatching { guard.observer.removeOnPreDrawListener(guard.listener) }
+    }
+
+    private class LockClockGuard(
+        val observer: ViewTreeObserver,
+        val listener: ViewTreeObserver.OnPreDrawListener,
+    )
+
+    /** 息屏根只按 id 取：类名在 C15/C16 间可能换包，id 是两边都有的锚点。 */
+    private fun findSystemAodRoots(layer: AodTransitionLayer): List<ViewGroup> {
+        val rootId = id(ID_AOD_ROOT)
+        if (rootId == 0) return emptyList()
+        val tree = layer.rootView ?: (layer.parent as? View) ?: return emptyList()
+        val out = ArrayList<ViewGroup>(2)
+        collectViewsWithId(tree, rootId, out, 0)
+        return out
+    }
+
+    private fun collectViewsWithId(view: View, rootId: Int, out: MutableList<ViewGroup>, depth: Int) {
+        if (depth > MAX_CLOCK_DEPTH) return
+        if (view is ViewGroup) {
+            if (view.id == rootId) out.add(view)
+            for (i in 0 until view.childCount) {
+                val child = view.getChildAt(i) ?: continue
+                collectViewsWithId(child, rootId, out, depth + 1)
+            }
+        }
+    }
+
+    /** 隐系统内容用 alpha 归零而非 INVISIBLE：子视图仍会失效，息屏根的屏幕状态请求才不断。 */
+    private fun hideSystemAodChildren(root: ViewGroup, layer: View) {
+        var hidden = 0
+        for (i in 0 until root.childCount) {
+            val child = root.getChildAt(i) ?: continue
+            if (child === layer || child.tag == LAYER_TAG) continue
+            if (child.alpha == 0f) continue
+            systemAodAlpha.putIfAbsent(child, child.alpha)
+            child.alpha = 0f
+            hidden++
+        }
+        // 系统每帧都会把内容 alpha 复位，这里每帧重压一次；日志必须节流，否则静止期刷屏
+        if (hidden > 0) {
+            logThrottled("stage-aod-content-hidden", "n=$hidden total=${root.childCount}")
+        }
+    }
+
+    private fun restoreSystemAodChildren(root: ViewGroup) {
+        var restored = 0
+        for (i in 0 until root.childCount) {
+            val child = root.getChildAt(i) ?: continue
+            val origin = systemAodAlpha.remove(child) ?: continue
+            if (child.alpha != origin) child.alpha = origin
+            restored++
+        }
+        if (restored > 0) {
+            Lg.i(TAG, "stage-aod-content-restored n=$restored total=${root.childCount}")
+        }
+    }
+
+    /**
      * 时钟 miss 的可裁决诊断：扫全树（不限深度）报候选 id 是否存在、时钟类名是否出现、树规模。
      *
      * 只在 miss 时按需算一次并由调用方节流，不进逐帧热路径。
@@ -2284,7 +4338,7 @@ object AodStageHook {
         scan.walk(root, 0)
         val idHits = StringBuilder()
         for (name in AodStageAnchors.AOD_CLOCK_IDS) {
-            val rid = ids[name] ?: 0
+            val rid = id(name)
             if (rid == 0) continue
             val v = runCatching { root.findViewById<View>(rid) }.getOrNull() ?: continue
             idHits.append(name).append('=').append(v.width).append('x').append(v.height)
@@ -2293,7 +4347,8 @@ object AodStageHook {
         return "root=${root.javaClass.simpleName} nodes=${scan.nodes} maxDepth=${scan.maxDepth} " +
             "clockClassHits=${scan.clockHits} anyClockHits=${scan.anyClockHits} " +
             "deepClockHits=${scan.deepClockHits} " +
-            "idPresent=[${idHits.toString().trim()}] surface=$surface"
+            "idPresent=[${idHits.toString().trim()}] " +
+            "clockClasses=[${scan.clockClassSummary()}] surface=$surface"
     }
 
     /** 一次性全树扫描：统计规模、时钟类名命中与深度，供 miss 诊断裁决三种可能。 */
@@ -2304,6 +4359,7 @@ object AodStageHook {
         var anyClockHits = 0
         var deepClockHits = 0
         private val depths = HashMap<Int, Int>()
+        private val clockClasses = LinkedHashMap<String, ClockClassHit>()
 
         fun walk(group: ViewGroup, depth: Int) {
             if (depth > SCAN_MAX_DEPTH) return
@@ -2313,7 +4369,18 @@ object AodStageHook {
                 nodes++
                 depths[System.identityHashCode(child)] = depth + 1
                 val name = child.javaClass.name
-                if (name.contains("Clock") || name.contains("clock")) anyClockHits++
+                if (name.contains("Clock") || name.contains("clock")) {
+                    anyClockHits++
+                    val key = child.javaClass.simpleName
+                    val hit = clockClasses[key]
+                    if (hit == null) {
+                        clockClasses[key] = ClockClassHit(
+                            1, depth + 1, child.width, child.height, child.isShown,
+                        )
+                    } else {
+                        hit.count++
+                    }
+                }
                 if (name.endsWith(CLASS_AOD_CLOCK_SUFFIX) ||
                     name.endsWith(AodStageAnchors.SUFFIX_AOD_CLOCK_INNER)
                 ) {
@@ -2324,17 +4391,94 @@ object AodStageHook {
             }
         }
 
+        /** 类名直方图：条数多的在前，带首次命中的深度与尺寸，用于辨认真正的时钟视图。 */
+        fun clockClassSummary(limit: Int = 8): String =
+            clockClasses.entries
+                .sortedByDescending { it.value.count }
+                .take(limit)
+                .joinToString(" ") { (name, hit) ->
+                    "$name x${hit.count} d${hit.depth} ${hit.w}x${hit.h} ${if (hit.shown) "shown" else "hidden"}"
+                }
+
         fun depthOf(view: View): Int = depths[System.identityHashCode(view)] ?: -1
+
+        private class ClockClassHit(
+            var count: Int,
+            val depth: Int,
+            val w: Int,
+            val h: Int,
+            val shown: Boolean,
+        )
     }
 
-    /** 安全门：密码键盘 / 生物识别提示可见时不做任何效果，避免盖住安全界面。 */
-    private fun secureInputVisible(layer: AodTransitionLayer): Boolean {
+    /**
+     * 安全门：只有会被本层盖住的安全界面（密码键盘 / 生物识别提示）才撤效果。
+     *
+     * 锁屏舞台挂在 bouncer 容器的插入位（层在 bouncer 之下），此时密码盘画在层之上，
+     * 我们盖不住它，没有理由把整条转场撤掉；AOD 舞台或层级不可比时才按老逻辑撤。
+     */
+    private fun secureInputUnderLayer(layer: AodTransitionLayer): Boolean {
         val root = (layer.rootView as? ViewGroup) ?: return false
         for (suffix in SECURE_SUFFIXES) {
             val v = findByClassSuffix(root, suffix, depth = 0) ?: continue
-            if (v.isShown && v.alpha > 0.01f && AodStageAnchors.isSecureInput(v.javaClass.name)) return true
+            if (!v.isShown || v.alpha <= 0.01f) continue
+            if (!AodStageAnchors.isSecureInput(v.javaClass.name)) continue
+            val above = drawsAbove(v, layer)
+            logThrottled(
+                "stage-secure-z",
+                "安全界面 ${v.javaClass.simpleName} above=$above layerAtt=${layer.isAttachedToWindow} " +
+                    "layerParent=${layer.parent?.javaClass?.simpleName} root=${layer.rootView?.javaClass?.simpleName} " +
+                    "hint=${zOrderHint(v, layer)}",
+            )
+            if (above) continue
+            return true
         }
         return false
+    }
+
+    /** 同一窗口内按「高度 Z → 子序号」判 a 是否画在 b 之上；不同窗口或同节点一律返回 false。 */
+    private fun drawsAbove(a: View, b: View): Boolean {
+        if (a === b) return false
+        val pa = ancestorsOf(a)
+        val pb = ancestorsOf(b)
+        if (pa.isEmpty() || pb.isEmpty() || pa.first() !== pb.first()) return false
+        var i = 0
+        while (i < pa.size && i < pb.size && pa[i] === pb[i]) i++
+        if (i >= pa.size || i >= pb.size) return false
+        val parent = pa[i].parent as? ViewGroup ?: return false
+        val za = pa[i].elevation + pa[i].translationZ
+        val zb = pb[i].elevation + pb[i].translationZ
+        if (za != zb) return za > zb
+        return parent.indexOfChild(pa[i]) > parent.indexOfChild(pb[i])
+    }
+
+    /** 层级判定的取证摘要：分歧处两侧的类名、子序号与高度 Z。 */
+    private fun zOrderHint(a: View, b: View): String {
+        val pa = ancestorsOf(a)
+        val pb = ancestorsOf(b)
+        if (pa.isEmpty() || pb.isEmpty()) return "chain-empty"
+        if (pa.first() !== pb.first()) {
+            return "root=${pa.first()?.javaClass?.simpleName}/${pb.first()?.javaClass?.simpleName}"
+        }
+        var i = 0
+        while (i < pa.size && i < pb.size && pa[i] === pb[i]) i++
+        if (i >= pa.size || i >= pb.size) return "nested"
+        val p = pa[i].parent as? ViewGroup ?: return "noparent"
+        return "a=${pa[i].javaClass.simpleName}#${p.indexOfChild(pa[i])}z=${pa[i].elevation + pa[i].translationZ} " +
+            "b=${pb[i].javaClass.simpleName}#${p.indexOfChild(pb[i])}z=${pb[i].elevation + pb[i].translationZ} " +
+            "p=${p.javaClass.simpleName} n=${p.childCount}"
+    }
+
+    /** 从根的子节点到该视图的祖先链（含自身）；根不可达时返回空。 */
+    private fun ancestorsOf(v: View): List<View> {
+        val out = ArrayList<View>(8)
+        var cur: View? = v
+        while (cur != null) {
+            out.add(cur)
+            cur = cur.parent as? View
+        }
+        out.reverse()
+        return out
     }
 
     private fun id(name: String): Int {
@@ -2384,5 +4528,5 @@ object AodStageHook {
     }
 
     /** 自绘层所属面：息屏根布局 = AOD，其余（窗口根）= LOCK。 */
-    private fun surfaceStateOf(layer: AodTransitionLayer): SceneState = staticState(layer)
+    private fun surfaceStateOf(layer: AodTransitionLayer): SceneState = hostSurface(layer)
 }

@@ -11,18 +11,16 @@ object SeedlingSymbolCoverage {
         "PLAY", "PAUSE", "SKIP_NEXT", "SKIP_PREV", "HEART", "MIC", "TIMER",
         "BATTERY", "HEADSET", "PHONE", "PHONE_END", "SPEAKER", "CLOSE",
         "LOCK_OPEN", "MESSAGE", "NAVIGATION", "MUSIC",
+        "RESET", "FLAG", "STOP", "CHECK", "INFO",
     )
 
     /** 通知动作词表可能产出的全部符号。 */
-    fun actionSymbols(): Set<String> = setOf(
-        "PHONE", "PHONE_END", "SPEAKER", "PAUSE", "CLOSE", "PLAY", "TIMER", "MESSAGE", "INFO",
-    )
+    fun actionSymbols(): Set<String> = SeedlingNotifPolicy.ActionSemantic.entries.map(SeedlingNotifPolicy::symbolFor).toSet()
 
     /** kind 胶囊左符号可能产出的全部符号。 */
     fun kindSymbols(): Set<String> = setOf(
         "PHONE", "TIMER", "MIC", "MESSAGE", "LOCK_OPEN", "NAVIGATION", "MUSIC", "BATTERY", "HEADSET", "INFO",
     )
 
-    /** 是否有专属绘制（INFO 是有意兜底圆点，不算缺口）。 */
-    fun hasDistinctGlyph(name: String): Boolean = name in DRAWN_SYMBOLS || name == "INFO"
+    fun hasDistinctGlyph(name: String): Boolean = name in DRAWN_SYMBOLS
 }

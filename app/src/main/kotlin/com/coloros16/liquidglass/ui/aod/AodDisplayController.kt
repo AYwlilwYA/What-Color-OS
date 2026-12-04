@@ -1,13 +1,18 @@
 package com.coloros16.liquidglass.ui.aod
 
+import android.Manifest
+import android.app.Activity
 import android.app.WallpaperManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Choreographer
 import android.view.Gravity
@@ -26,6 +31,7 @@ import com.coloros16.liquidglass.engine.SceneTimeline
 import com.coloros16.liquidglass.engine.SystemSceneMotion
 import com.coloros16.liquidglass.engine.TransitionClock
 import com.coloros16.liquidglass.engine.TransitionEdge
+import com.coloros16.liquidglass.engine.WallpaperAccessPolicy
 import com.coloros16.liquidglass.engine.effect.EffectSettings
 import com.coloros16.liquidglass.engine.from
 import com.coloros16.liquidglass.engine.to
@@ -34,6 +40,9 @@ import com.coloros16.liquidglass.log.Lg
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import kotlin.math.roundToInt
+
+/** 预览读取系统壁纸的图片权限请求码。 */
+const val REQ_WALLPAPER_MEDIA = 4101
 
 /** 显示设置：引擎驱动预览、六边直连、长按逐帧、样式草稿与三钮抽屉。 */
 class AodDisplayController(
@@ -50,6 +59,7 @@ class AodDisplayController(
     private val readLayout: (com.coloros16.liquidglass.engine.edit.EditSurface) -> com.coloros16.liquidglass.engine.edit.LockLayoutSettings,
     private val writeLayout: (com.coloros16.liquidglass.engine.edit.EditSurface, com.coloros16.liquidglass.engine.edit.LockLayoutSettings) -> Unit,
     private val pickPhoto: ((frame: Boolean) -> Unit)? = null,
+    private val pickWallpaper: ((SceneState) -> Unit)? = null,
     /** 面板内跳独立页（编辑画布）：先关面板再压屏，null 时只记日志不跳。 */
     private val openScreen: ((String) -> Unit)? = null,
 ) : AodStateBar.Listener {
@@ -83,6 +93,10 @@ class AodDisplayController(
     private var editPanel: AodInlineEditPanel? = null
     private var scene3dActive = false
     private var scene3dCheckedAt = 0L
+    private val gyroPresent: Boolean by lazy {
+        context.getSystemService(android.hardware.SensorManager::class.java)
+            ?.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE) != null
+    }
     private var current = SceneState.AOD
     private var draftId = Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
     private var appliedId = Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
@@ -90,11 +104,17 @@ class AodDisplayController(
     private var appliedConfigId: String? = null
     private var appliedEnabled = false
     private var wallpaperLoaded = false
+    private var loadedLockId = Int.MIN_VALUE
+    private var loadedHomeId = Int.MIN_VALUE
+    private var wallpaperAccessRequested = false
+    private var wallpaperUnreadableNotified = false
     private var playing = false
     private var scrub = false
     private var frameScheduled = false
     private var scrubP = 0f
     private var settling = false
+    private var queuedTarget: SceneState? = null
+    private var heldEdge: TransitionEdge? = null
     private var settleFrom = 0f
     private var settleTo = 0f
     private var settleStartMs = 0L
@@ -111,7 +131,7 @@ class AodDisplayController(
             val eased = 1f - (1f - k) * (1f - k)
             val p = settleFrom + (settleTo - settleFrom) * eased
             scrubP = p
-            preview.renderScrub(p)
+            renderScrubPosition(p)
             bar.setScrubT(p)
             if (k >= 1f) {
                 settling = false
@@ -136,9 +156,13 @@ class AodDisplayController(
                 Choreographer.getInstance().postFrameCallback(this)
             } else {
                 playing = false
+                bar.interruptDragEnabled = false
                 bar.setInteractive(true)
                 bar.setActive(indexOf(current))
                 preview.render(current, null, 0f)
+                val next = queuedTarget
+                queuedTarget = null
+                if (next != null) onTap(indexOf(next))
             }
         }
     }
@@ -197,6 +221,9 @@ class AodDisplayController(
             override fun onViewAttachedToWindow(v: View) = Unit
             override fun onViewDetachedFromWindow(v: View) {
                 settling = false
+                bar.interruptDragEnabled = false
+                heldEdge = null
+                queuedTarget = null
                 if (settleScheduled) {
                     Choreographer.getInstance().removeFrameCallback(settleCallback)
                     settleScheduled = false
@@ -234,56 +261,109 @@ class AodDisplayController(
     }
 
     override fun onTap(index: Int) {
-        if (playing || scrub || settling) {
-            Lg.i(TAG, "tap ignored playing=$playing scrub=$scrub settling=$settling")
+        val target = SceneState.values().getOrNull(index) ?: return
+        if (settling) {
+            settleFrom = scrubP
+            val endpoint = scrubLanding(target, scrubP)
+            queuedTarget = target.takeIf { it != endpoint }
+            settleTo = SceneTimeline.anchor(endpoint)
+            settleStartMs = System.nanoTime() / 1_000_000L
+            Lg.i(TAG, "scrub-interrupt target=$target p=$scrubP")
             return
         }
-        val target = SceneState.values().getOrNull(index)
-        if (target == null) {
-            Lg.w(TAG, "tap ignored invalid index=$index")
+        if (scrub) return
+        if (playing) {
+            val active = clock.state()
+            val edge = active.edge ?: return
+            val endpoint = when (target) {
+                edge.from, edge.to -> target
+                else -> if (active.t < 0.5f) edge.from else edge.to
+            }
+            queuedTarget = target.takeIf { it != endpoint }
+            val end = if (endpoint == edge.to) 1f else 0f
+            Lg.i(TAG, "play-interrupt edge=$edge t=${active.t} to=$end target=$target")
+            startPlayback(edge, endpoint, active.t, end, 0L)
             return
         }
-        val edge = transitionEdgeOf(current, target)
-        if (edge == null) {
-            Lg.i(TAG, "tap same state=$target no animation")
-            return
-        }
-        val fromAod = current == SceneState.AOD
+        val edge = transitionEdgeOf(current, target) ?: return
+        val delay = if (current == SceneState.AOD) AOD_OPEN_DELAY_MS else 0L
+        startPlayback(edge, target, 0f, 1f, delay)
+    }
+
+    private fun startPlayback(edge: TransitionEdge, target: SceneState, from: Float, to: Float, delay: Long) {
         current = target
-        bar.setActive(index)
+        bar.setActive(indexOf(target))
         rebuildDock()
         playing = true
-        bar.setInteractive(false)
-        val startDelay = if (fromAod) AOD_OPEN_DELAY_MS else 0L
+        bar.interruptDragEnabled = true
         val effects = EffectSettings.parse(readString(Prefs.KEY_EFFECT_CONFIG, ""))
-        val edgeMs = AodSceneCatalog.durationOf(draftId, edge, effects)
+        val edgeMs = AodSceneCatalog.previewDurationOf(draftId, edge, effects)
         preview.playbackEdgeMs = edgeMs
-        clock.play(edge, edgeMs, 0f, ClockSource.PREVIEW, startDelay)
+        preview.playbackStartMs = SystemClock.uptimeMillis()
+        clock.play(edge, edgeMs, from, ClockSource.PREVIEW, delay, to)
         scheduleFrame()
-        Lg.i(TAG, "play edge=$edge target=$target delay=$startDelay dur=$edgeMs")
+        Lg.i(TAG, "play edge=$edge target=$target delay=$delay dur=$edgeMs from=$from to=$to")
     }
 
     override fun onScrubStart() {
-        if (playing) {
-            Lg.i(TAG, "scrub ignored playing=true")
-            return
+        val resuming = settling
+        if (resuming) {
+            queuedTarget = null
+            settling = false
+            Choreographer.getInstance().removeFrameCallback(settleCallback)
+            settleScheduled = false
+        }
+        val active = if (playing) clock.state() else null
+        val activeEdge = active?.edge
+        if (active != null && activeEdge != null) {
+            playing = false
+            queuedTarget = null
+            Choreographer.getInstance().removeFrameCallback(frameCallback)
+            frameScheduled = false
+            clock.pause()
+            heldEdge = activeEdge
+            // 拖动接管后按 t 求值；留着起播时刻会让离场侧继续吃墙钟、手指拖动无效
+            preview.playbackStartMs = 0L
+            scrubP = SceneTimeline.uOf(activeEdge, active.t, current, com.coloros16.liquidglass.engine.Easing.LINEAR)
+            Lg.i(TAG, "scrub-interrupt edge=$activeEdge t=${active.t} p=$scrubP")
+        } else if (!resuming) {
+            heldEdge = null
+            preview.playbackEdgeMs = 0L
+            preview.playbackStartMs = 0L
+            scrubP = SceneTimeline.anchor(current)
+            preview.beginScrub(scrubP)
         }
         scrub = true
-        // 播放边长是「本次播放」的账本，拖动时边由 scrubP 决定、可能换成另一条
-        // ⇒ 不清零就会拿上一条边的边长去归一化，曲线被按错的绝对时长拉伸。
-        preview.playbackEdgeMs = 0L
-        scrubP = SceneTimeline.anchor(current)
         bar.setScrub(true, scrubP)
+        if (activeEdge != null || resuming) bar.keepScrubPositionAtTouch()
         badge.visibility = View.VISIBLE
         badge.text = scrubLabel(scrubP)
         hint.text = context.getString(R.string.settings_aod_scrub_hint)
         Lg.i(TAG, "scrub start p=$scrubP")
     }
 
+    private fun renderScrubPosition(p: Float) {
+        val held = heldEdge
+        if (held != null) {
+            val from = SceneTimeline.anchor(held.from)
+            val to = SceneTimeline.anchor(held.to)
+            val t = (p - from) / (to - from)
+            if (t in 0f..1f) {
+                preview.render(held.to, held, t)
+                return
+            }
+            heldEdge = null
+            preview.playbackEdgeMs = 0L
+            preview.playbackStartMs = 0L
+            preview.beginScrub(if (t < 0f) from else to)
+        }
+        preview.renderScrub(p)
+    }
+
     override fun onScrubMove(p: Float) {
         if (!scrub || settling) return
         scrubP = p.coerceIn(0f, 1f)
-        preview.renderScrub(scrubP)
+        renderScrubPosition(scrubP)
         bar.setScrubT(scrubP)
         bar.setActive(indexOf(nearestState(scrubP)))
         badge.text = scrubLabel(scrubP)
@@ -291,7 +371,7 @@ class AodDisplayController(
 
     override fun onScrubEnd(p: Float) {
         if (!scrub) return
-        val target = nearestState(p)
+        val target = scrubLanding(nearestState(p), p)
         val targetP = SceneTimeline.anchor(target)
         if (kotlin.math.abs(targetP - p) < 0.002f) {
             scrub = false
@@ -300,6 +380,7 @@ class AodDisplayController(
             return
         }
         settling = true
+        bar.interruptDragEnabled = true
         settleFrom = p
         settleTo = targetP
         settleStartMs = System.nanoTime() / 1_000_000L
@@ -315,6 +396,8 @@ class AodDisplayController(
         val target = nearestState(targetP)
         scrub = false
         settling = false
+        heldEdge = null
+        bar.interruptDragEnabled = false
         current = target
         rebuildDock()
         preview.render(target, null, 0f)
@@ -323,6 +406,17 @@ class AodDisplayController(
         badge.visibility = View.GONE
         hint.text = defaultHint
         Lg.i(TAG, "scrub end p=$targetP state=$target")
+        val next = queuedTarget
+        queuedTarget = null
+        if (next != null) onTap(indexOf(next))
+    }
+
+    private fun scrubLanding(requested: SceneState, progress: Float): SceneState {
+        val held = heldEdge ?: return requested
+        if (requested == held.from || requested == held.to) return requested
+        val from = SceneTimeline.anchor(held.from)
+        val to = SceneTimeline.anchor(held.to)
+        return if (kotlin.math.abs(from - progress) <= kotlin.math.abs(to - progress)) held.from else held.to
     }
 
     /** 整轨最近锚点：0.25 / 0.75 为分界，松手吸附。 */
@@ -346,6 +440,7 @@ class AodDisplayController(
     }
 
     private fun updateUi() {
+        refreshWallpapersIfChanged()
         val style = styleOf(draftId)
         preview.style = style
         preview.useSystemWallpaper = readBoolean(
@@ -353,10 +448,27 @@ class AodDisplayController(
             Prefs.DEFAULT_ALIVE_AOD_WALLPAPER,
         )
         val effects = EffectSettings.parse(readString(Prefs.KEY_EFFECT_CONFIG, ""))
-        preview.lockWallpaperEffect = effects.lockWallpaperEffect
-        preview.lockSpecialEffect = effects.lockSpecialEffect
+        val resolved = com.coloros16.liquidglass.engine.effect.EffectResolver.resolve(
+            effects,
+            com.coloros16.liquidglass.engine.effect.EffectCapabilities(
+                hasGyro = gyroPresent,
+                panoramaAodActive = com.coloros16.liquidglass.engine.effect.panoramaAodActiveOf(draftId),
+                photoSceneAvailable = false,
+                scene3dActive = scene3dNow(),
+            ),
+        )
+        preview.lockWallpaperEffect = resolved.lockWallpaper.effectiveId
+        preview.lockSpecialEffect = resolved.lockSpecial.effectiveId
         preview.lockWallpaperIntensity =
             effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.LOCK_WP_INTENSITY) / 100f
+        preview.lockWallpaperBlur =
+            effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.LOCK_WP_BLUR) / 100f
+        preview.lockSpecialIntensity =
+            effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.LOCK_SP_INTENSITY) / 100f
+        preview.aodGlassWeak = effects.aodGlassWeak
+        preview.lockGlassWeak = effects.lockGlassWeak
+        preview.lockSpecialGyroGain =
+            effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.LOCK_SP_GYRO_GAIN) / 100f
         preview.framePair = effects.aodFramePair
         preview.frameCropX = effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.AOD_FRAME_X) / 100f
         preview.frameCropY = effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.AOD_FRAME_Y) / 100f
@@ -365,18 +477,22 @@ class AodDisplayController(
         preview.allowAodDynamic = readBoolean(
             Prefs.KEY_EFFECT_ALLOW_AOD_DYNAMIC,
             Prefs.DEFAULT_EFFECT_ALLOW_AOD_DYNAMIC,
-        ) || effects.aodAlwaysPlay
+        )
+        preview.aodAlwaysPlay = effects.aodAlwaysPlay
+        preview.aodInfoBattery = effects.aodInfoBattery
+        preview.aodClockHidden = readBoolean(
+            Prefs.KEY_AOD_CLOCK_HIDDEN,
+            Prefs.DEFAULT_AOD_CLOCK_HIDDEN,
+        )
         preview.aodColorMix = effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.AOD_COLOR_MIX)
         preview.aodRotateSpeed = effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.AOD_ROTATE_SPEED)
         preview.aodPhotoTilt = effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.AOD_PHOTO_TILT)
-        preview.homeTransition = effects.homeTransition
+        preview.homeTransition = resolved.homeTransition.effectiveId
         preview.homeTransitionDurationMs =
             effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.HOME_TRANSITION_DURATION)
-        preview.homeIconEffect = effects.homeIconEffect
+        preview.homeIconEffect = resolved.homeIcon.effectiveId
         preview.homeIconDurationMs =
             effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.HOME_ICON_DURATION)
-        preview.homeIconStaggerMs =
-            effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.HOME_ICON_STAGGER)
         preview.homeIconTravelPercent =
             effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.HOME_ICON_TRAVEL)
         loadFramePhoto(effects.aodFramePhoto)
@@ -661,6 +777,7 @@ class AodDisplayController(
                 }
             },
             pickPhoto = pickPhoto,
+            pickWallpaper = pickWallpaper,
         )
         controller.bind()
         settingsSheet = dialog
@@ -729,25 +846,170 @@ class AodDisplayController(
         if (wallpaperLoaded) return
         wallpaperLoaded = true
         Thread {
-            val bitmap = try {
-                val drawable = WallpaperManager.getInstance(context).getDrawable() ?: return@Thread
-                val sourceW = drawable.intrinsicWidth.takeIf { it > 0 } ?: 1080
-                val sourceH = drawable.intrinsicHeight.takeIf { it > 0 } ?: 2400
-                val targetW = 1080
-                val targetH = (sourceH.toFloat() * targetW / sourceW).toInt().coerceAtLeast(1)
-                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888).also { target ->
-                    val canvas = Canvas(target)
-                    drawable.setBounds(0, 0, targetW, targetH)
-                    drawable.draw(canvas)
-                }
-            } catch (t: Throwable) {
-                Lg.w(TAG, "wallpaper load failed ${t.javaClass.simpleName}: ${t.message}")
-                null
-            }
-            if (bitmap != null) {
-                preview.post { preview.setWallpaper(bitmap) }
+            val set = readWallpapers()
+            loadedLockId = set.lockId
+            loadedHomeId = set.homeId
+            if (set.lock != null || set.home != null) {
+                Lg.i(
+                    TAG,
+                    "wallpaper loaded lockId=${set.lockId} homeId=${set.homeId} " +
+                        "lock=${set.lock?.width}x${set.lock?.height} home=${set.home?.width}x${set.home?.height} " +
+                        "lockSig=${wallpaperSig(set.lock)} homeSig=${wallpaperSig(set.home)}",
+                )
+                preview.post { preview.setWallpapers(set.lock, set.home) }
+            } else {
+                preview.post { obtainWallpaperAccess() }
             }
         }.apply { name = "aod-wallpaper"; isDaemon = true }.start()
+    }
+
+    private class WallpaperSet(
+        val lock: Bitmap?,
+        val home: Bitmap?,
+        val lockId: Int,
+        val homeId: Int,
+    )
+
+    /** 锁屏侧与桌面侧各取一张：息屏/锁屏跟锁屏壁纸，未分设锁屏壁纸时回退桌面壁纸。 */
+    private fun readWallpapers(): WallpaperSet {
+        val wm = runCatching { WallpaperManager.getInstance(context) }.getOrNull()
+            ?: return WallpaperSet(null, null, -1, -1)
+        val homeId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
+        val lockId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) }.getOrDefault(-1)
+        val home = readWallpaperDrawable(wm, WallpaperManager.FLAG_SYSTEM)
+        val lock = if (lockId > 0) readWallpaperDrawable(wm, WallpaperManager.FLAG_LOCK) ?: home else home
+        return WallpaperSet(lock, home, lockId, homeId)
+    }
+
+    /** 8×8 降采样均值签名：诊断两张壁纸是不是同一张，不参与渲染。 */
+    private fun wallpaperSig(bmp: Bitmap?): String {
+        if (bmp == null) return "-"
+        val stepX = (bmp.width / 8).coerceAtLeast(1)
+        val stepY = (bmp.height / 8).coerceAtLeast(1)
+        var r = 0L
+        var g = 0L
+        var b = 0L
+        var n = 0
+        var y = 0
+        while (y < bmp.height) {
+            var x = 0
+            while (x < bmp.width) {
+                val c = bmp.getPixel(x, y)
+                r += (c shr 16) and 0xFF
+                g += (c shr 8) and 0xFF
+                b += c and 0xFF
+                n++
+                x += stepX
+            }
+            y += stepY
+        }
+        return "%02x%02x%02x".format(r / n, g / n, b / n)
+    }
+
+    /** 读指定壁纸并铺成 1080 宽；失败只记日志，由调用方决定补权限或提示。 */
+    private fun readWallpaperDrawable(wm: WallpaperManager, which: Int): Bitmap? = try {
+        val drawable = wm.getDrawable(which)
+        if (drawable == null) {
+            null
+        } else {
+            val sourceW = drawable.intrinsicWidth.takeIf { it > 0 } ?: 1080
+            val sourceH = drawable.intrinsicHeight.takeIf { it > 0 } ?: 2400
+            val targetW = 1080
+            val targetH = (sourceH.toFloat() * targetW / sourceW).toInt().coerceAtLeast(1)
+            Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888).also { target ->
+                val canvas = Canvas(target)
+                drawable.setBounds(0, 0, targetW, targetH)
+                drawable.draw(canvas)
+            }
+        }
+    } catch (t: Throwable) {
+        Lg.w(TAG, "wallpaper load failed flag=$which ${t.javaClass.simpleName}: ${t.message}")
+        null
+    }
+
+    /** 壁纸 id 变了才重读；换样式/回页时核对，不轮询。 */
+    private fun refreshWallpapersIfChanged() {
+        if (!bound || !wallpaperLoaded) return
+        val wm = runCatching { WallpaperManager.getInstance(context) }.getOrNull() ?: return
+        val homeId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
+        val lockId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) }.getOrDefault(-1)
+        if (homeId == loadedHomeId && lockId == loadedLockId) return
+        Lg.i(TAG, "wallpaper changed lock=$loadedLockId->$lockId home=$loadedHomeId->$homeId")
+        reloadWallpaper()
+    }
+
+    /**
+     * 系统壁纸读取同时校验旧存储权限与图片权限。
+     * 旧存储权限在新系统上无法由界面授予，用 root 补授；图片权限走系统弹窗。
+     */
+    private fun obtainWallpaperAccess() {
+        if (!WallpaperAccessPolicy.shouldRequest(wallpaperAccessRequested)) {
+            notifyWallpaperUnreadable()
+            return
+        }
+        wallpaperAccessRequested = true
+        Thread {
+            val granted = if (
+                context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                true
+            } else {
+                runRoot("pm grant ${context.packageName} ${Manifest.permission.READ_EXTERNAL_STORAGE}")
+            }
+            Lg.i(TAG, "wallpaper legacy permission granted=$granted")
+            if (!granted) {
+                notifyWallpaperUnreadable()
+                return@Thread
+            }
+            val needMedia = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) !=
+                PackageManager.PERMISSION_GRANTED
+            val activity = context as? Activity
+            Lg.i(TAG, "wallpaper media need=$needMedia activity=${activity != null}")
+            if (needMedia && activity != null) {
+                activity.runOnUiThread {
+                    activity.requestPermissions(
+                        arrayOf(Manifest.permission.READ_MEDIA_IMAGES),
+                        REQ_WALLPAPER_MEDIA,
+                    )
+                }
+            } else if (needMedia) {
+                notifyWallpaperUnreadable()
+            } else {
+                reloadWallpaper()
+            }
+        }.apply { name = "aod-wallpaper-grant"; isDaemon = true }.start()
+    }
+
+    /** 图片权限结果：授权后重读，拒绝则提示并保持内置背景。 */
+    fun onWallpaperMediaResult(granted: Boolean) {
+        Lg.i(TAG, "wallpaper media permission granted=$granted")
+        if (granted) reloadWallpaper() else notifyWallpaperUnreadable()
+    }
+
+    private fun reloadWallpaper() {
+        wallpaperLoaded = false
+        loadWallpaper()
+    }
+
+    private fun notifyWallpaperUnreadable() {
+        if (!WallpaperAccessPolicy.shouldNotify(wallpaperUnreadableNotified)) return
+        wallpaperUnreadableNotified = true
+        Lg.i(TAG, "wallpaper unreadable notice shown")
+        preview.post {
+            Toast.makeText(context, R.string.settings_aod_wallpaper_unreadable, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** root 执行单条命令，返回是否成功。 */
+    private fun runRoot(command: String): Boolean = try {
+        val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
+        process.inputStream.readBytes()
+        process.waitFor() == 0
+    } catch (t: Throwable) {
+        Lg.w(TAG, "root command failed ${t.javaClass.simpleName}: ${t.message}")
+        false
     }
 
     private fun buildSheet(title: String, desc: String): Pair<BottomSheetDialog, LinearLayout> {

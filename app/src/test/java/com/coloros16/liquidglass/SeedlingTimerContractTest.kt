@@ -1,5 +1,8 @@
 package com.coloros16.liquidglass
 
+import com.coloros16.liquidglass.engine.SeedlingActivity
+import com.coloros16.liquidglass.engine.SeedlingExpanded
+import com.coloros16.liquidglass.engine.SeedlingKind
 import com.coloros16.liquidglass.engine.SeedlingTimerText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,6 +12,18 @@ import org.junit.Test
 
 /** 计时文案契约：格式/钳位/到点/未配置，含阳性对照。 */
 class SeedlingTimerContractTest {
+
+    @Test
+    fun pausedStopwatchDoesNotAdvanceBetweenNotifications() {
+        val digits = SeedlingTimerText.snapshot("04:41  已暂停", "秒表")
+        val activity = SeedlingActivity(
+            id = "stopwatch", source = "clock", kind = SeedlingKind.TIMER,
+            expanded = SeedlingExpanded(timerSnapshot = digits),
+        )
+        assertEquals("04:41", SeedlingTimerText.display(activity, 10_000L).digits)
+        assertEquals(SeedlingTimerText.Display("04:41", false), SeedlingTimerText.display(activity, 20_000L))
+        assertEquals("1:04:41", SeedlingTimerText.snapshot("已暂停 1：04：41"))
+    }
 
     @Test
     fun formatMmSs() {

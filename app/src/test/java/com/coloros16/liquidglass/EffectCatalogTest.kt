@@ -34,11 +34,12 @@ class EffectCatalogTest {
     }
 
     @Test
-    fun depth3dIsNotImplemented() {
+    fun depth3dIsImplementedOnStaticWallpaper() {
         val def = EffectCatalog.find(EffectCatalog.LOCK_SP_DEPTH_3D)
         assertNotNull(def)
-        assertFalse(def!!.implemented)
-        assertTrue(def.requiresPhotoScene)
+        assertTrue(def!!.implemented)
+        assertTrue(def.textureBased)
+        assertFalse(def.requiresPhotoScene)
     }
 
     @Test

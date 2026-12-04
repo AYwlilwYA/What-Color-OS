@@ -47,6 +47,9 @@ object PageGlassEngine {
 
     private const val SCAN_MIN_INTERVAL_MS = 500L
 
+    /** 锚类出现补扫合并窗口：布局动画里尺寸逐帧变也只补扫一次。 */
+    private const val ANCHOR_SCAN_MIN_INTERVAL_MS = 250L
+
     private const val MAX_SCAN_DEPTH = 40
 
     private const val MAX_SCAN_NODES = 3000
@@ -107,6 +110,10 @@ object PageGlassEngine {
     @Volatile
     private var lastScanAtMs = 0L
 
+    private var anchorScanAtMs = 0L
+
+    private var anchorScanPending = false
+
     private var hooksMounted = false
 
     /** 填充抑制桥：已玻璃化宿主 set（同线程顺序调用，onDraw 返回即清）。 */
@@ -122,17 +129,44 @@ object PageGlassEngine {
         var applied = false
         var compileFailed = false
         var logged = false
-        var lastW = 0
-        var lastH = 0
+        var lastShape: GlassShape? = null
         var instance: AppGlassBackdropShader.Instance? = null
+        /** 被清掉的宿主不透明底（原 drawable），开关关/元素退役时还原。 */
+        var clearedBg: Drawable? = null
+        var bgCleared = false
         val listener = ViewTreeObserver.OnPreDrawListener {
             viewRef.get()?.let { syncPageGlass(it) }
             true
         }
     }
 
+    /**
+     * 玻璃形状相对节点的几何：节点尺寸 + 形状尺寸 + 形状中心偏移。
+     * 容器里居中的胶囊（节点有左右留白）或宿主背景自带的圆形，都要用形状而不是整个节点。
+     */
+    internal class GlassShape(
+        val nodeW: Int,
+        val nodeH: Int,
+        val w: Int,
+        val h: Int,
+        val ox: Float,
+        val oy: Float,
+    ) {
+        fun sameAs(o: GlassShape?): Boolean = o != null &&
+            nodeW == o.nodeW && nodeH == o.nodeH && w == o.w && h == o.h &&
+            kotlin.math.abs(ox - o.ox) < 1f && kotlin.math.abs(oy - o.oy) < 1f
+
+        override fun toString(): String = "node=${nodeW}x$nodeH shape=${w}x$h off=${ox.toInt()},${oy.toInt()}"
+    }
+
     /** 已挂载/在同步的控件（全主线程访问：扫描 / preDraw / setBackground 均 UI 线程）。 */
     private val states = WeakHashMap<View, PageGlassState>()
+
+    /** 宿主模糊层（hideHost 条目）：原 alpha 记档，玻璃关/条目失效时还原。 */
+    private val hiddenHosts = WeakHashMap<View, Float>()
+
+    /** hideHost 逐帧复位监听：宿主会把 alpha 动画改回来，绘制前再压回 0。 */
+    private val hiddenHostListeners = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener>()
 
     /** 近期扫描过的窗口根（rescanNow 热挂目标）。 */
     private val knownRoots = ArrayList<WeakReference<View>>()
@@ -154,6 +188,7 @@ object PageGlassEngine {
         Lg.i(TAG, "installing page glass engine into $packageName (compat switch=$compatSwitchKey)")
         EngineLog.log("PageGlass", "install pkg=$packageName compatSwitch=$compatSwitchKey")
         mountResumeScanHook(api)
+        mountAnchorAppearHooks(api)
         precompileSelfCheck()
         ensureRuntimeHooks()
     }
@@ -360,6 +395,87 @@ object PageGlassEngine {
         }
     }
 
+    /** 锚类视图出现信号（挂窗 / 首次量到尺寸）：元素晚于进页扫描创建时补扫，事件驱动零轮询。 */
+    private fun mountAnchorAppearHooks(api: XposedInterface) {
+        try {
+            val onSizeChanged = View::class.java.getDeclaredMethod(
+                "onSizeChanged",
+                Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE,
+            )
+            api.hook(onSizeChanged)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    try {
+                        (chain.getThisObject() as? View)?.let { onAnchorViewAppeared(it) }
+                    } catch (_: Throwable) {
+                    }
+                    result
+                }
+            Lg.i(TAG, "mounted appear trigger: android.view.View#onSizeChanged")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "View#onSizeChanged hook FAILED", t)
+        }
+        try {
+            val onAttached = View::class.java.getDeclaredMethod("onAttachedToWindow")
+            api.hook(onAttached)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    try {
+                        (chain.getThisObject() as? View)?.let { onAnchorViewAppeared(it) }
+                    } catch (_: Throwable) {
+                    }
+                    result
+                }
+            Lg.i(TAG, "mounted appear trigger: android.view.View#onAttachedToWindow")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "View#onAttachedToWindow hook FAILED", t)
+        }
+    }
+
+    /** 锚类视图出现：只对未挂载且命中固化表的视图补扫（已在册的交给 preDraw 热更）。 */
+    private fun onAnchorViewAppeared(view: View) {
+        if (api == null || !pageGlassEnabled()) return
+        if (view.width <= 1 || view.height <= 1) return
+        if (states[view] != null) return
+        if (GlassElementRegistry.matchAnchor(view) == null) return
+        scheduleAnchorScan(view.rootView)
+    }
+
+    /** 锚类补扫：250ms 合并窗口，窗口内多次出现只补一次（单飞，防布局动画逐帧扫描）。 */
+    private fun scheduleAnchorScan(root: View) {
+        noteRoot(root)
+        val now = SystemClock.uptimeMillis()
+        val wait = ANCHOR_SCAN_MIN_INTERVAL_MS - (now - anchorScanAtMs)
+        if (wait <= 0L) {
+            anchorScanAtMs = now
+            postIdleScan(root)
+            return
+        }
+        if (anchorScanPending) return
+        anchorScanPending = true
+        root.postDelayed({
+            anchorScanPending = false
+            anchorScanAtMs = SystemClock.uptimeMillis()
+            postIdleScan(root)
+        }, wait)
+    }
+
+    private fun postIdleScan(root: View) {
+        root.post {
+            Looper.myQueue().addIdleHandler {
+                try {
+                    if (root.isAttachedToWindow) scan(root)
+                } catch (t: Throwable) {
+                    Lg.w(TAG, "scan error", t)
+                }
+                false
+            }
+            true
+        }
+    }
+
     /** 背景变更信号（AppGlassHook 的 setBackground 拦截转发）：候选出现即调度扫描。 */
     internal fun onHostBackgroundSet(view: View) {
         if (api == null) {
@@ -403,17 +519,7 @@ object PageGlassEngine {
             return
         }
         lastScanAtMs = now
-        root.post {
-            Looper.myQueue().addIdleHandler {
-                try {
-                    if (root.isAttachedToWindow) scan(root)
-                } catch (t: Throwable) {
-                    Lg.w(TAG, "scan error", t)
-                }
-                false
-            }
-            true
-        }
+        postIdleScan(root)
     }
 
     private fun noteRoot(root: View) {
@@ -426,10 +532,12 @@ object PageGlassEngine {
     private fun scan(root: View) {
         if (!pageGlassEnabled()) {
             logGuard("guard:scan-off", "scan aborted: switch off (root=${root.javaClass.simpleName})")
+            restoreHiddenHosts()
             return
         }
         noteRoot(root)
         ensureRuntimeHooks()
+        restoreStaleHiddenHosts()
         var hits = 0
         fun walk(view: View, depth: Int) {
             if (depth > MAX_SCAN_DEPTH || hits > MAX_SCAN_NODES) {
@@ -439,9 +547,26 @@ object PageGlassEngine {
             // root 是 decorView：窗口背景不参与匹配，只递归子节点
             if (view !== root) {
                 val entry = GlassElementRegistry.matchAnchor(view)
-                if (entry != null) {
+                val hideHost = entry != null && (entry.overrides["hideHost"] ?: 0f) >= 0.5f
+                val swallowHostEffect = entry != null && (entry.overrides["swallowHostEffect"] ?: 0f) >= 0.5f
+                if (hideHost) {
+                    hits++
+                    applyHideHost(view, entry!!)
+                } else if (swallowHostEffect) {
+                    // 子项不单独挂玻璃：只由 A 族吞掉宿主材质，玻璃由容器统一铺
+                } else if (entry != null &&
+                    (entry.overrides["pageGlassSkip"] ?: 0f) < 0.5f
+                ) {
                     hits++
                     ensurePageState(view, entry)
+                } else if (entry != null) {
+                    // 面板背景由 B 族接管：独立窗口内 A 族采不到背板，挂上反而把背景变透明
+                    AppGlassHook.onPanelBackdropHit(view)
+                    logGuard(
+                        "guard:page-skip:${entry.label}",
+                        "page glass skipped by pageGlassSkip entry=${entry.label}",
+                        fullDetail = true,
+                    )
                 } else {
                     maybeLogCandidate(view)
                 }
@@ -497,6 +622,12 @@ object PageGlassEngine {
         return cur
     }
 
+    private fun viewIdName(view: View): String = try {
+        if (view.id == View.NO_ID) "-" else view.resources.getResourceEntryName(view.id)
+    } catch (_: Throwable) {
+        "-"
+    }
+
     private fun ensurePageState(view: View, entry: GlassElementEntry) {
         val existing = states[view]
         if (existing != null) {
@@ -521,6 +652,75 @@ object PageGlassEngine {
         }
         Lg.i(TAG, "page element matched [${entry.mountType}] view=${view.javaClass.name} label=${entry.label}")
         EngineLog.log("PageGlass", "matched [${entry.mountType}] view=${view.javaClass.name} label=${entry.label}")
+    }
+
+    /** hideHost 条目：宿主自身是模糊层，隐藏后玻璃才能采到清晰背板（不挂 effect，只改 alpha）。 */
+    private fun applyHideHost(view: View, entry: GlassElementEntry) {
+        if (hiddenHosts.containsKey(view)) {
+            if (view.alpha != 0f) view.alpha = 0f
+            return
+        }
+        hiddenHosts[view] = view.alpha
+        try {
+            view.alpha = 0f
+            val listener = ViewTreeObserver.OnPreDrawListener {
+                try {
+                    if (view.alpha != 0f) view.alpha = 0f
+                } catch (_: Throwable) {
+                }
+                true
+            }
+            hiddenHostListeners[view] = listener
+            view.viewTreeObserver.addOnPreDrawListener(listener)
+            logPageDiag(
+                "page-hide-host:${view.javaClass.name}",
+                "host blur hidden view=${view.javaClass.name} label=${entry.label}",
+                5000L,
+            )
+        } catch (t: Throwable) {
+            hiddenHosts.remove(view)
+            Lg.w(TAG, "hide host failed view=${view.javaClass.name}", t)
+        }
+    }
+
+    /** 摘掉 hideHost 的逐帧复位监听（还原前必须摘，否则会立刻再压回 0）。 */
+    private fun detachHiddenHostListener(view: View) {
+        val l = hiddenHostListeners.remove(view) ?: return
+        try {
+            view.viewTreeObserver.removeOnPreDrawListener(l)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 条目删除/禁用/失配的隐藏层还原（扫描时逐窗复查）。 */
+    private fun restoreStaleHiddenHosts() {
+        if (hiddenHosts.isEmpty()) return
+        val it = hiddenHosts.keys.iterator()
+        while (it.hasNext()) {
+            val v = it.next()
+            val e = GlassElementRegistry.matchAnchor(v)
+            if (e == null || (e.overrides["hideHost"] ?: 0f) < 0.5f) {
+                val a = hiddenHosts[v] ?: 1f
+                detachHiddenHostListener(v)
+                try {
+                    v.alpha = a
+                } catch (_: Throwable) {
+                }
+                it.remove()
+            }
+        }
+    }
+
+    private fun restoreHiddenHosts() {
+        if (hiddenHosts.isEmpty()) return
+        for ((v, a) in hiddenHosts) {
+            detachHiddenHostListener(v)
+            try {
+                v.alpha = a
+            } catch (_: Throwable) {
+            }
+        }
+        hiddenHosts.clear()
     }
 
     /** preDraw 同步：开关关 / 条目失配还原；开且尺寸就绪挂载；已挂且 bounds 变走 uniform 热更。 */
@@ -559,20 +759,31 @@ object PageGlassEngine {
             return
         }
         if (state.applied) {
-            if (view.width != state.lastW || view.height != state.lastH) {
-                val (corner, _) = resolveCorner(view, state.entry)
-                val updated = state.instance?.update(view.width, view.height, corner) == true
-                state.lastW = view.width
-                state.lastH = view.height
+            val cur = try {
+                view.background
+            } catch (_: Throwable) {
+                null
+            }
+            if (cur != null) {
+                state.bgCleared = false
+                clearOpaqueBg(view, state)
+            }
+            val shape = resolveShape(view, state.entry)
+            if (!shape.sameAs(state.lastShape)) {
+                val (corner, _) = resolveCorner(view, state.entry, shape)
+                val updated = state.instance?.update(
+                    shape.nodeW, shape.nodeH, shape.w, shape.h, shape.ox, shape.oy, corner,
+                ) == true
+                state.lastShape = shape
                 if (updated) {
                     logPageDiag(
                         "page-uniform:${view.javaClass.name}",
-                        "page glass uniform-update ${view.width}x${view.height} corner=$corner",
+                        "page glass uniform-update $shape corner=$corner",
                         2000L,
                     )
                     EngineLog.log(
                         "PageGlass",
-                        "uniform-update view=${view.javaClass.name} ${view.width}x${view.height}",
+                        "uniform-update view=${view.javaClass.name} $shape",
                     )
                 }
             }
@@ -586,11 +797,26 @@ object PageGlassEngine {
             logGuard("guard:setbg-null", "apply skipped: A-family mount point unresolved view=${view.javaClass.name}")
             return
         }
-        val (corner, cornerSource) = resolveCorner(view, state.entry)
+        val shape = resolveShape(view, state.entry)
+        if ((state.entry.overrides["shapeFitChildren"] ?: 0f) >= 0.5f && view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val c = view.getChildAt(i) ?: continue
+                logPageDiag(
+                    "page-child:${view.javaClass.name}:$i",
+                    "page child[$i] ${c.javaClass.name} ${c.width}x${c.height} vis=${c.visibility} " +
+                        "bg=${c.background?.javaClass?.name}",
+                    10_000L,
+                )
+            }
+        }
+        val (corner, cornerSource) = resolveCorner(view, state.entry, shape)
         val instance = try {
-            state.instance?.also { it.update(view.width, view.height, corner) }
+            state.instance?.also {
+                it.update(shape.nodeW, shape.nodeH, shape.w, shape.h, shape.ox, shape.oy, corner)
+            }
                 ?: AppGlassBackdropShader.createInstance(
-                    view.width, view.height, corner, cornerIsConic = true,
+                    shape.nodeW, shape.nodeH, shape.w, shape.h, shape.ox, shape.oy, corner,
+                    cornerIsConic = true,
                 )?.also { state.instance = it }
         } catch (t: Throwable) {
             AppGlassHook.noteGlassCompileError(t)
@@ -606,36 +832,154 @@ object PageGlassEngine {
             logGuard("guard:apply-failed:${view.javaClass.name}", "applyGlassEffect failed view=${view.javaClass.name} (detail in AppGlass log)")
             return
         }
+        clearOpaqueBg(view, state)
         state.applied = true
-        state.lastW = view.width
-        state.lastH = view.height
+        state.lastShape = shape
         AppGlassHook.registerElement(view, view.javaClass.name, state.entry.mountType)
-        EngineLog.log("PageGlass", "applied [${state.entry.mountType}] view=${view.javaClass.name} ${view.width}x${view.height} corner=$corner[$cornerSource] label=${state.entry.label}")
+        EngineLog.log("PageGlass", "applied [${state.entry.mountType}] view=${view.javaClass.name} $shape corner=$corner[$cornerSource] label=${state.entry.label}")
         if (!state.logged) {
             state.logged = true
             Lg.i(
                 TAG,
                 "page glass applied [${state.entry.mountType}] view=${view.javaClass.name} " +
-                    "${view.width}x${view.height} corner=$corner[$cornerSource] label=${state.entry.label}",
+                    "id=${viewIdName(view)} $shape corner=$corner[$cornerSource] label=${state.entry.label} " +
+                    "bg=${view.background?.javaClass?.simpleName}",
             )
         }
+    }
+
+    /**
+     * 玻璃形状解析：①条目 shapeFitChildren = 可见子项并集（容器里的胶囊）②shapeFitCircle = 节点中心内接正方形
+     * ③shapeFitOutline = 宿主 outline 矩形 ④shapeFitBackground = 背景 drawable bounds
+     * ⑤shapeScaleRatio = 节点按比例内缩（贴合宿主可见图标）⑥默认整节点。
+     * 形状小于节点时中心偏移进 uniform。
+     */
+    private fun resolveShape(view: View, entry: GlassElementEntry): GlassShape {
+        val nw = view.width
+        val nh = view.height
+        var l = 0
+        var t = 0
+        var r = nw
+        var b = nh
+        var fit = false
+        if ((entry.overrides["shapeFitChildren"] ?: 0f) >= 0.5f && view is ViewGroup) {
+            var cl = Int.MAX_VALUE
+            var ct = Int.MAX_VALUE
+            var cr = Int.MIN_VALUE
+            var cb = Int.MIN_VALUE
+            for (i in 0 until view.childCount) {
+                val c = view.getChildAt(i) ?: continue
+                if (c.visibility != View.VISIBLE || c.width <= 0 || c.height <= 0) continue
+                cl = minOf(cl, c.left)
+                ct = minOf(ct, c.top)
+                cr = maxOf(cr, c.right)
+                cb = maxOf(cb, c.bottom)
+            }
+            if (cr > cl && cb > ct) {
+                l = cl
+                t = ct
+                r = cr
+                b = cb
+                fit = true
+            }
+        }
+        if (!fit && (entry.overrides["shapeFitCircle"] ?: 0f) >= 0.5f) {
+            // 圆形底钮：宿主按固定半径在节点中心画圆，节点变宽时玻璃要跟圆心不跟外框
+            val side = minOf(nw, nh)
+            l = (nw - side) / 2
+            t = (nh - side) / 2
+            r = l + side
+            b = t + side
+            fit = true
+        }
+        if (!fit && (entry.overrides["shapeFitOutline"] ?: 0f) >= 0.5f) {
+            try {
+                val outline = Outline()
+                view.outlineProvider.getOutline(view, outline)
+                val or = android.graphics.Rect()
+                if (outline.getRect(or) && !or.isEmpty &&
+                    (or.width() < nw - 2 || or.height() < nh - 2)
+                ) {
+                    l = or.left
+                    t = or.top
+                    r = or.right
+                    b = or.bottom
+                    fit = true
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (!fit && (entry.overrides["shapeFitBackground"] ?: 0f) >= 0.5f) {
+            val bb = try {
+                view.background?.bounds
+            } catch (_: Throwable) {
+                null
+            }
+            if (bb != null && bb.width() > 1 && bb.height() > 1 &&
+                (bb.width() < nw - 2 || bb.height() < nh - 2)
+            ) {
+                l = bb.left
+                t = bb.top
+                r = bb.right
+                b = bb.bottom
+                fit = true
+            }
+        }
+        if (!fit) {
+            // ⑥ 按节点比例内缩：宿主可见图形（图标）比可点击框小很多时贴合可见图形
+            val scale = entry.overrides["shapeScaleRatio"] ?: 0f
+            if (scale > 0.01f && scale < 1f) {
+                val sw = (nw * scale).toInt().coerceAtLeast(1)
+                val sh = (nh * scale).toInt().coerceAtLeast(1)
+                l = (nw - sw) / 2
+                t = (nh - sh) / 2
+                r = l + sw
+                b = t + sh
+            } else {
+                l = 0
+                t = 0
+                r = nw
+                b = nh
+            }
+        }
+        val w = (r - l).coerceAtLeast(1)
+        val h = (b - t).coerceAtLeast(1)
+        return GlassShape(
+            nodeW = nw,
+            nodeH = nh,
+            w = w,
+            h = h,
+            ox = (l + r) * 0.5f - nw * 0.5f,
+            oy = (t + b) * 0.5f - nh * 0.5f,
+        )
     }
 
     /**
      * 页卡圆角解析链：①条目 overrides ②outline 实测 ③背景 drawable 圆角 ④兜底 28dp。
      * 返回 (值, 来源标记)，来源进挂载日志对照。
      */
-    internal fun resolveCorner(view: View, entry: GlassElementEntry): Pair<Float, String> {
+    internal fun resolveCorner(
+        view: View,
+        entry: GlassElementEntry,
+        shape: GlassShape? = null,
+    ): Pair<Float, String> {
+        val short = minOf(shape?.w ?: view.width, shape?.h ?: view.height).toFloat()
         entry.overrides["cornerRadius"]?.let { return it to "overrides" }
         entry.overrides["cornerRadiusDp"]?.let { return it * view.resources.displayMetrics.density to "overrides" }
+        // 按短边比例取圆角：0.5 = 正圆/胶囊，按钮类形状跟宿主一致
+        entry.overrides["cornerRadiusRatio"]?.let {
+            return it * short to "overrides-ratio"
+        }
         try {
             val outline = Outline()
             view.outlineProvider.getOutline(view, outline)
             val r = outline.radius
-            if (r > 0f && r <= minOf(view.width, view.height)) return r to "outline"
+            if (r > 0f && r <= short) return r to "outline"
         } catch (_: Throwable) {
         }
         drawableCorner(view)?.let { return it to "drawable" }
+        // 按钮类条目（清实底）兜底走钮链：短边≤96px 取胶囊半短边，大元素取短边×0.3（防圆团）
+        if (entry.clearOpaqueBg) return AppGlassHook.resolveButtonCornerRadius(view) to "button-fallback"
         return DEFAULT_CORNER_DP * view.resources.displayMetrics.density to "default"
     }
 
@@ -646,7 +990,21 @@ object PageGlassEngine {
         } catch (_: Throwable) {
             null
         } ?: return null
-        val d = unwrapInset(bg)
+        return drawableCornerOf(unwrapInset(bg))
+    }
+
+    private fun drawableCornerOf(d: Drawable): Float? {
+        if (d is android.graphics.drawable.LayerDrawable) {
+            for (i in 0 until d.numberOfLayers) {
+                val layer = try {
+                    d.getDrawable(i)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                drawableCornerOf(unwrapInset(layer))?.let { return it }
+            }
+            return null
+        }
         if (d is GradientDrawable) {
             val radii = try {
                 d.cornerRadii
@@ -667,13 +1025,55 @@ object PageGlassEngine {
         return null
     }
 
-    /** A 族覆写换回专用：复用该 View 实例按当前尺寸/圆角热更 uniform，返回可换回的 effect。 */
+    /** A 族覆写换回专用：复用该 View 实例按当前形状/圆角热更 uniform，返回可换回的 effect。 */
     internal fun freshGlassEffect(view: View): RenderEffect? {
         val state = states[view] ?: return null
         if (!state.applied) return null
         val instance = state.instance ?: return null
-        instance.update(view.width, view.height, resolveCorner(view, state.entry).first)
+        val shape = resolveShape(view, state.entry)
+        instance.update(
+            shape.nodeW, shape.nodeH, shape.w, shape.h, shape.ox, shape.oy,
+            resolveCorner(view, state.entry, shape).first,
+        )
         return instance.effect
+    }
+
+    /**
+     * 清宿主背景 drawable：有背景的节点在玻璃形状外会渲染成黑底，且实底会盖死玻璃输出。
+     * 暂存原 drawable 后置 null，开关关/退役时还原。
+     */
+    private fun clearOpaqueBg(view: View, state: PageGlassState) {
+        if (state.bgCleared) return
+        val bg = try {
+            view.background
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        state.clearedBg = bg
+        try {
+            view.background = null
+            state.bgCleared = true
+            logPageDiag(
+                "page-bg-clear:${view.javaClass.name}",
+                "page bg cleared view=${view.javaClass.name} bg=${bg.javaClass.simpleName} (glass unblocked)",
+                2000L,
+            )
+        } catch (t: Throwable) {
+            state.clearedBg = null
+            Lg.w(TAG, "page bg clear failed view=${view.javaClass.name}", t)
+        }
+    }
+
+    /** 还原被清的宿主不透明底。 */
+    private fun restoreOpaqueBg(view: View, state: PageGlassState) {
+        if (!state.bgCleared) return
+        try {
+            view.background = state.clearedBg
+        } catch (_: Throwable) {
+        }
+        state.bgCleared = false
+        state.clearedBg = null
+        logPageDiag("page-bg-restore:${view.javaClass.name}", "page bg restored view=${view.javaClass.name}", 2000L)
     }
 
     private fun restorePageGlass(view: View, state: PageGlassState) {
@@ -682,6 +1082,7 @@ object PageGlassEngine {
             return
         }
         AppGlassHook.restoreHostEffect(view)
+        restoreOpaqueBg(view, state)
         state.applied = false
         logOnce(
             "page-restore:${view.javaClass.name}",

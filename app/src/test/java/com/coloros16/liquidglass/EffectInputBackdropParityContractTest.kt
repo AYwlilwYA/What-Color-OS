@@ -72,11 +72,15 @@ class EffectInputBackdropParityContractTest {
     /** bindEffect 与 request 必须喂同一个变量，两处不同源就是纹理压错图。 */
     @Test
     fun bindAndRequestReceiveTheSameBitmap() {
-        val src = body(stage(), "applyEffect")
-        assertTrue("绑定收 wall", src.contains("layer.bindEffect(id, visibility, special, slot.intensity, wall, zoom)"))
+        // 源码树是 CRLF，跨行断言先归一化换行
+        val src = body(stage(), "applyEffect").replace("\r\n", "\n")
+        assertTrue(
+            "绑定收 wall",
+            src.contains("drawId, visibility, special, spIntensity, wall, zoom"),
+        )
         assertTrue(
             "构建收同一个 wall",
-            src.contains("AodEffectOverlay.request(id, special, slot.intensity, wall, layer.width, layer.height)"),
+            src.contains("AodEffectOverlay.request(\n            drawId, special, slot.intensity, wall, layer.width, layer.height"),
         )
         assertEquals("底图只取一次", 1, Regex("val wall = ").findAll(src).count())
     }

@@ -73,8 +73,19 @@ object ClockAnchorMapper {
         )
     }
 
-    /** 两路真机终点都取不到时的兜底：原地淡出。 */
-    val HOME_FALLBACK = ClockAnchor(alpha = 0f)
+    /** 两路真机终点都取不到时的兜底：朝左上状态栏安全位淡出，不往屏心掉。 */
+    val HOME_FALLBACK = ClockAnchor(centerX = 0.13f, centerY = 0.025f, scale = 0.16f, alpha = 0f)
+
+    /**
+     * 锚点测距用屏幕像素尺寸：显示尺寸无效返回 null；竖屏下宽高颠倒时纠正。
+     *
+     * 状态栏时钟的 rootView 只有状态栏高度，不能拿它当屏高。
+     */
+    fun saneScreenSize(widthPx: Int, heightPx: Int, portrait: Boolean): Pair<Int, Int>? {
+        if (widthPx <= 0 || heightPx <= 0) return null
+        if (portrait && heightPx < widthPx) return heightPx to widthPx
+        return widthPx to heightPx
+    }
 
     /** 预览演示用的顶栏终点；真机不走这一路，只在预览无真机锚点时兜底。 */
     val HOME_PREVIEW_DEMO = ClockAnchor(centerX = 0.13f, centerY = 0.021f, scale = 0.16f)

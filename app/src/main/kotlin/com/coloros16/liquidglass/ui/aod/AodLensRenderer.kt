@@ -85,13 +85,13 @@ class AodLensRenderer(context: Context) {
         val shader = program
         val sharp = sharpShader
         if (shader == null || sharp == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            drawFallback(canvas, width, height, pose, pose.angleDeg)
+            drawFallback(canvas, width, height, pose, zoom)
             return
         }
         val coverBitmap = cover ?: return
         runCatching {
             shader.setInputBuffer("uPhoto", sharp)
-            softShader?.let { shader.setInputBuffer("uPhotoSoft", it) }
+            shader.setInputBuffer("uPhotoSoft", softShader ?: sharp)
             val decor = decorShader ?: decorBitmap?.let {
                 decorWidth = it.width
                 decorHeight = it.height
@@ -119,6 +119,7 @@ class AodLensRenderer(context: Context) {
             )
             shader.setFloatUniform("uPhotoSize", coverBitmap.width.toFloat(), coverBitmap.height.toFloat())
             shader.setFloatUniform("uDecorSize", decorWidth.toFloat(), decorHeight.toFloat())
+            logInputs("shader", width, height, pose, zoom, colorMix, decor != null, softShader != null, coverBitmap)
 
             paint.shader = shader
             paint.alpha = 255
@@ -126,12 +127,42 @@ class AodLensRenderer(context: Context) {
             paint.shader = null
         }.onFailure {
             paint.shader = null
-            drawFallback(canvas, width, height, pose, pose.angleDeg)
+            drawFallback(canvas, width, height, pose, zoom)
         }
     }
 
     /** 预模糊底图是否已就绪，供调用方在跳过时记诊断。 */
     fun hasSoftBackdrop(): Boolean = lightSoft != null
+
+    private var lastInputLogAt = 0L
+
+    private fun logInputs(
+        path: String,
+        width: Float,
+        height: Float,
+        pose: SailLensMotion.Pose,
+        zoom: Float,
+        colorMix: Float,
+        hasDecor: Boolean,
+        hasSoft: Boolean,
+        coverBitmap: Bitmap,
+    ) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastInputLogAt < 1000L) return
+        lastInputLogAt = now
+        com.coloros16.liquidglass.log.Lg.i(
+            "LgLensDraw",
+            "lens-draw path=$path decorBmp=${decorBitmap?.width}x${decorBitmap?.height} " +
+                "decorTex=${decorWidth}x${decorHeight} canvas=${"%.0f".format(width)}x${"%.0f".format(height)} " +
+                "cover=${coverBitmap.width}x${coverBitmap.height} " +
+                "cx=${"%.3f".format(pose.centerX)} cy=${"%.3f".format(pose.centerY)} " +
+                "scale=${"%.3f".format(pose.scale)} dist=${"%.2f".format(pose.distortion)} " +
+                "blur=${"%.1f".format(pose.blur)} decorA=${"%.2f".format(pose.decorAlpha)} " +
+                "angle=${"%.1f".format(pose.angleDeg)} decorAng=${"%.1f".format(pose.decorAngleDeg)} " +
+                "zoom=${"%.3f".format(zoom)} colorMix=${"%.2f".format(colorMix)} " +
+                "soft=$hasSoft decor=$hasDecor",
+        )
+    }
 
     /** 以 cover 同框把预模糊壁纸铺满整屏，用于锁屏↔桌面的轻模糊过渡。 */
     fun drawSoftBackdrop(canvas: Canvas, width: Float, height: Float, alpha: Float, zoom: Float) {
@@ -152,14 +183,25 @@ class AodLensRenderer(context: Context) {
         fallback.alpha = 255
     }
 
+    private var lastFallbackLogAt = 0L
+
     private fun drawFallback(
         canvas: Canvas,
         width: Float,
         height: Float,
         pose: SailLensMotion.Pose,
-        angleDeg: Float,
+        zoom: Float,
     ) {
         val bitmap = cover ?: return
+        val nowFb = android.os.SystemClock.uptimeMillis()
+        if (nowFb - lastFallbackLogAt >= 1000L) {
+            lastFallbackLogAt = nowFb
+            com.coloros16.liquidglass.log.Lg.i(
+                "LgLensDraw",
+                "lens-draw path=fallback canvas=${"%.0f".format(width)}x${"%.0f".format(height)} " +
+                    "cover=${bitmap.width}x${bitmap.height}",
+            )
+        }
         val cx = pose.centerX * width
         val cy = pose.centerY * height
         val radius = (pose.scale * width).coerceAtLeast(1f)
@@ -173,8 +215,9 @@ class AodLensRenderer(context: Context) {
         fallback.color = Color.BLACK
         canvas.drawRect(0f, 0f, width, height, fallback)
 
-        val coverScale = max(width / bitmap.width, height / bitmap.height)
-        canvas.rotate(-angleDeg, cx, cy + SailLensMotion.PIVOT_PX * width / SailLensMotion.REFERENCE_WIDTH)
+        val sampleZoom = if (zoom > 0f) zoom else SailLensMotion.lensZoom(pose.scale)
+        val coverScale = max(width / bitmap.width, height / bitmap.height) / (sampleZoom * 2f)
+        canvas.rotate(pose.angleDeg, cx, cy - SailLensMotion.PIVOT_PX * width / SailLensMotion.REFERENCE_WIDTH)
         fallback.colorFilter = if (pose.decorAlpha > 0.001f) fallbackFilter else null
         rect.set(
             cx - bitmap.width * coverScale / 2f,
@@ -235,7 +278,7 @@ vec4 main(vec2 coord) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
     vec2 d = uv - ca;
-    vec2 warped = d * (1.0 - uDistortion * dot(d, d)) * uZoom;
+    vec2 warped = d * (2.0 - uDistortion * dot(d, d)) * uZoom;
     vec2 sn = vec2(ca.x + warped.x, (ca.y + warped.y) * uAspectInv);
 
     vec2 px = sn * uSize - uCenter * uSize;
@@ -264,6 +307,34 @@ vec4 main(vec2 coord) {
         vec4 decor = uDecor.eval(duv * uDecorSize);
         float a = decor.a * uDecorAlpha;
         color = color * (1.0 - a) + decor.rgb * uDecorAlpha;
+    }
+
+    float ball = 1.0 - smoothstep(0.24, 0.42, uLensScale);
+    if (ball > 0.001) {
+        float r = clamp(dist / uLensScale, 0.0, 1.0);
+        float nz = sqrt(max(0.0, 1.0 - r * r));
+        vec2 nxy = d / max(uLensScale, 0.0001);
+        vec3 n = vec3(nxy, nz);
+
+        vec3 lightDir = normalize(vec3(-0.40, -0.52, 0.75));
+        float ndl = clamp(dot(n, lightDir), 0.0, 1.0);
+        color *= mix(1.0, 0.56 + 0.44 * ndl, ball);
+
+        float fres = pow(1.0 - nz, 2.3);
+        color = mix(color, vec3(0.80, 0.87, 1.0), fres * 0.42 * ball);
+
+        float hd = length(nxy - vec2(-0.34, -0.42));
+        float sheen = pow(max(0.0, 1.0 - hd / 0.55), 2.2) * 0.38;
+        float glint = pow(max(0.0, 1.0 - hd / 0.19), 3.0) * 0.55;
+        color = mix(color, vec3(1.0), clamp(sheen + glint, 0.0, 1.0) * ball);
+
+        float bd = length(nxy - vec2(0.42, 0.60));
+        float bounce = pow(max(0.0, 1.0 - bd / 0.62), 2.4) * 0.15;
+        color += vec3(bounce * 0.82, bounce * 0.92, bounce) * ball;
+
+        float ring = smoothstep(0.90, 0.972, r) * (1.0 - smoothstep(0.972, 0.998, r));
+        float side = clamp(0.5 - 0.5 * dot(nxy / max(length(nxy), 0.0001), vec2(-0.55, -0.84)), 0.0, 1.0);
+        color += vec3(0.09 + 0.15 * side) * ring * ball;
     }
     color = mix(color, vec3(0.0), smoothstep(uLensScale - 0.002, uLensScale, dist));
     return vec4(color, 1.0);

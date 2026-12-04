@@ -118,11 +118,18 @@ class TransitionEvaluator(
 
         val profile = profileOf(edge)
         var applied = applyContent(profile.content, progress, screen, srcCapabilities, dstCapabilities, out, direct)
-        applied = applyMask(profile.mask, progress, screen, srcCapabilities, dstCapabilities, out, direct) || applied
+        // 锁屏面只改背景（壁纸），不画遮罩：遮罩只属于与息屏相关的揭开边
+        if (maskAllowed(edge)) {
+            applied = applyMask(profile.mask, progress, screen, srcCapabilities, dstCapabilities, out, direct) || applied
+        }
         applied = applyScene(profile.scene, progress, srcCapabilities, dstCapabilities, out, sceneOut, direct) || applied
 
         if (!applied) hardCut(progress, out)
     }
+
+    /** 遮罩只允许出现在息屏揭开边上；锁屏↔桌面这类非息屏边一律不画。 */
+    fun maskAllowed(edge: TransitionEdge): Boolean =
+        edge.from == SceneState.AOD || edge.to == SceneState.AOD
 
     private fun applyContent(
         config: ContentLayerConfig,

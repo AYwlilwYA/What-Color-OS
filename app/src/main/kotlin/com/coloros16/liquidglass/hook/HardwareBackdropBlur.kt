@@ -21,6 +21,7 @@ internal class HardwareBackdropBlur : AutoCloseable {
 
     fun render(source: Bitmap, width: Int, height: Int, sigma: Float, cancelled: () -> Boolean): Bitmap =
         render(width,height,sigma,cancelled) { canvas ->
+            if (source.isRecycled) throw CancellationException()
             canvas.drawBitmap(source,null,Rect(0,0,width,height),paint)
         }
     /** Recorded on the UI thread while a borrowed vendor bitmap is valid. The display list

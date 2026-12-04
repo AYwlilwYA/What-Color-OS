@@ -32,6 +32,9 @@ class WorldMaskPolicyContractTest {
         return sb.toString()
     }
 
+    /** 绘制路径：onDraw 开内容层，世界层与压暗在 drawContent 里画。 */
+    private fun drawPath(text: String): String = body(text, "onDraw") + body(text, "drawContent")
+
     @Test
     fun everyWorldBranchOwnsDim() {
         for (b in SkyBranchPolicy.Branch.values()) {
@@ -143,14 +146,14 @@ class WorldMaskPolicyContractTest {
 
     @Test
     fun layerRoutesVeilThroughPolicy() {
-        val b = body(layer(), "onDraw")
+        val b = drawPath(layer())
         assertTrue("遮罩判定必须走共用策略", b.contains("WorldMaskPolicy.veilDrawable("))
         assertTrue("整屏压暗判定必须走共用策略", b.contains("WorldMaskPolicy.dimDrawable("))
     }
 
     @Test
     fun layerPassesActualWorldDrawnNotSpecPresence() {
-        val b = body(layer(), "onDraw")
+        val b = drawPath(layer())
         assertTrue(
             "必须传本帧世界层返回值，不是「该样式有世界层」",
             b.contains("val world =") && b.contains("drawWorld(canvas, w, h)"),
@@ -179,8 +182,8 @@ class WorldMaskPolicyContractTest {
 
     @Test
     fun veilStillDrawnForNonSceneStyles() {
-        val b = body(layer(), "onDraw")
-        assertTrue("非场景类仍走遮罩", b.contains("drawMaskVeil(canvas, w, h, p)"))
+        val b = drawPath(layer())
+        assertTrue("非场景类仍走遮罩", b.contains("drawRevealDim(canvas, w, h, p)"))
         assertTrue("色键帧档仍走既有诊断", b.contains("logFrameReveal()"))
     }
 

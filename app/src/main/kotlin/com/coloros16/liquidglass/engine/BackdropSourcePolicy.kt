@@ -19,7 +19,8 @@ object BackdropSourcePolicy {
     }
 
 
-    /** 用户照片是否需要解码：URI 非空才解，空串表示未选。 */
+    /** 用户照片是否需要解码：URI 非空才解，空串表示未选。
+     *  URI 可以是 SAF 内容源，也可以是本模块自有 provider（跨进程通道），两者都按 content 读。 */
     fun needsDecode(uri: String?): Boolean = !uri.isNullOrBlank()
 
     /** URI scheme 白名单：只解本地内容源，拒网络与未知协议。 */

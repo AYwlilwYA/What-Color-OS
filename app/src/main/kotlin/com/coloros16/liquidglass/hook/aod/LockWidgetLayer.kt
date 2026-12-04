@@ -3,20 +3,26 @@ package com.coloros16.liquidglass.hook.aod
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
 import android.view.View
+import android.view.View.MeasureSpec
 import com.coloros16.liquidglass.engine.PaintOccupancy
 import com.coloros16.liquidglass.engine.edit.EditLayoutSolver
 import com.coloros16.liquidglass.engine.edit.LockLayoutSettings
 import com.coloros16.liquidglass.engine.edit.LockWidget
 import com.coloros16.liquidglass.engine.edit.WidgetCatalog
+import com.coloros16.liquidglass.engine.edit.WidgetFace
 import com.coloros16.liquidglass.log.Lg
+import com.coloros16.liquidglass.ui.aod.WidgetPlatePainter
 
 /**
- * 锁屏小组件自绘层：按编辑配置在锁屏上画小组件底板与名称。
+ * 锁屏小组件自绘层：按编辑配置画真实内容（图标 + 主值 + 副行 + 进度）。
  *
- * 小组件是本模块自己的能力（系统锁屏没有可挂的容器），故自绘不去找系统容器。
+ * 卡片排版统一走 `WidgetPlatePainter`（预览与 hook 同一份实现，防漂移）；
+ * 数据走事件驱动真值源（电池广播 / 步数传感器 / 媒体会话 / 天气库）。
  * 不可点击、不拦触摸；配置为空时整层透明。
  */
 class LockWidgetLayer(context: Context) : View(context) {
@@ -24,16 +30,16 @@ class LockWidgetLayer(context: Context) : View(context) {
     private val density = resources.displayMetrics.density
     private val plate = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(56, 255, 255, 255)
     }
+    private val plateGradient = HashMap<Pair<Float, Float>, LinearGradient>()
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1f * density
-        color = Color.argb(90, 255, 255, 255)
+        color = Color.argb(72, 255, 255, 255)
     }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(220, 255, 255, 255)
-        textAlign = Paint.Align.CENTER
+        isSubpixelText = true
     }
 
     private val rect = EditLayoutSolver.Rect()
@@ -41,6 +47,11 @@ class LockWidgetLayer(context: Context) : View(context) {
     private val drawRect = RectF()
     private var widgets: List<LockWidget> = emptyList()
     private var names: Map<String, String> = emptyMap()
+    private var feedsBound = false
+
+    private val onFeedChange: () -> Unit = {
+        if (isAttachedToWindow) invalidate()
+    }
 
     init {
         isClickable = false
@@ -55,14 +66,53 @@ class LockWidgetLayer(context: Context) : View(context) {
         if (next == widgets) return
         widgets = next
         names = next.associate { it.typeId to nameOf(it.typeId) }
+        bindFeeds()
         invalidate()
     }
 
     fun release() {
-        if (widgets.isEmpty()) return
+        if (widgets.isEmpty() && !feedsBound) return
         widgets = emptyList()
         names = emptyMap()
+        unbindFeeds()
         invalidate()
+    }
+
+    private fun bindFeeds() {
+        if (feedsBound) return
+        feedsBound = true
+        AodBatteryState.onChange = onFeedChange
+        if (widgets.any { it.typeId == WidgetCatalog.STEPS }) {
+            AodStepState.onChange = onFeedChange
+            AodStepState.ensure(context)
+        }
+        if (widgets.any { it.typeId == WidgetCatalog.MUSIC }) {
+            AodMediaState.onChange = onFeedChange
+            AodMediaState.ensure(context)
+        }
+        if (widgets.any { it.typeId == WidgetCatalog.WEATHER }) {
+            AodInfoFeed.onWeather = onFeedChange
+            AodInfoFeed.refreshWeather(context)
+        }
+    }
+
+    private fun unbindFeeds() {
+        if (!feedsBound) return
+        feedsBound = false
+        AodBatteryState.onChange = null
+        AodStepState.onChange = null
+        AodStepState.release()
+        AodMediaState.onChange = null
+        AodMediaState.release()
+        AodInfoFeed.onWeather = null
+    }
+
+    /** 按父容器实尺寸自量：宿主是 ConstraintLayout，无约束的 MATCH_PARENT 子项会量成 0 宽。 */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val host = parent as? View
+        val w = host?.width?.takeIf { it > 0 } ?: MeasureSpec.getSize(widthMeasureSpec)
+        val h = host?.height?.takeIf { it > 0 } ?: MeasureSpec.getSize(heightMeasureSpec)
+        setMeasuredDimension(w, h)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -70,7 +120,6 @@ class LockWidgetLayer(context: Context) : View(context) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        val radius = CORNER_DP * density
         val boxes = ArrayList<PaintOccupancy.Box>(widgets.size)
         for (widget in widgets) {
             if (!EditLayoutSolver.widgetRect(widget, w, h, EditLayoutSolver.WIDGET_GRID_TOP, grid, rect)) {
@@ -84,21 +133,45 @@ class LockWidgetLayer(context: Context) : View(context) {
         if (keep.size < widgets.size) {
             Lg.i(TAG, "widget overlap: ${widgets.size - keep.size} dropped, kept=${keep.size}")
         }
+        plate.shader = null
         for (i in keep) {
             val widget = widgets[i]
             val box = boxes[i]
             drawRect.set(box.left, box.top, box.right, box.bottom)
-            canvas.drawRoundRect(drawRect, radius, radius, plate)
-            canvas.drawRoundRect(drawRect, radius, radius, stroke)
-            val name = names[widget.typeId] ?: widget.typeId
-            text.textSize = minOf(TEXT_DP * density, drawRect.width() / (name.length + 1f))
-            canvas.drawText(name, drawRect.centerX(), drawRect.centerY() + text.textSize * 0.35f, text)
+            plate.shader = gradientFor(drawRect)
+            WidgetPlatePainter.draw(
+                canvas, drawRect, names[widget.typeId] ?: widget.typeId, density,
+                plate, stroke, label, faceOf(widget.typeId),
+            )
         }
+    }
+
+    private fun faceOf(typeId: String): WidgetFace = when (typeId) {
+        WidgetCatalog.BATTERY -> WidgetFace.battery(AodBatteryState.percent, AodBatteryState.charging)
+        WidgetCatalog.MUSIC -> WidgetFace.music(AodMediaState.title, AodMediaState.artist, AodMediaState.playing)
+        WidgetCatalog.STEPS -> WidgetFace.steps(AodStepState.steps)
+        WidgetCatalog.WEATHER -> WidgetFace.weather(AodInfoFeed.weather())
+        else -> WidgetFace(typeId, names[typeId] ?: typeId, null, -1f, false, "")
+    }
+
+    /** 每张卡片一根等高渐变（上 0x40 白 → 下 0x26 白），按「高度 + 顶边」缓存复用。 */
+    private fun gradientFor(box: RectF): Shader {
+        val height = box.height()
+        val key = height to box.top
+        plateGradient[key]?.let { return it }
+        if (plateGradient.size > MAX_GRADIENT_CACHE) plateGradient.clear()
+        val made = LinearGradient(
+            0f, box.top, 0f, box.bottom,
+            Color.argb(64, 255, 255, 255),
+            Color.argb(38, 255, 255, 255),
+            Shader.TileMode.CLAMP,
+        )
+        plateGradient[key] = made
+        return made
     }
 
     private companion object {
         const val TAG = "LgLockWidget"
-        const val CORNER_DP = 12f
-        const val TEXT_DP = 10.5f
+        const val MAX_GRADIENT_CACHE = 8
     }
 }

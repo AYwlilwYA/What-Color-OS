@@ -208,7 +208,7 @@ class ClockConfigCurveParityContractTest {
         )
         assertTrue(
             "绘制调用传 scrub",
-            src.contains("clockScale, sceneClockColor(), scrubP >= 0f)"),
+            Regex("clockScale, sceneClockColor\\(\\), scrubP >= 0f").containsMatchIn(src),
         )
     }
 

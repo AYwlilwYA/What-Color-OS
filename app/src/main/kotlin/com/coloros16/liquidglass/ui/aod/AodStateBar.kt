@@ -49,14 +49,20 @@ class AodStateBar @JvmOverloads constructor(
     private var scrub = false
     private var scrubT = 0f
     private var interactive = true
+    var interruptDragEnabled = false
 
     private var pressed = false
     private var moved = false
     private var downX = 0f
+    private var scrubTouchOffset = 0f
+    /** 长按进入拖动但一直没移动：抬手要按点击处理，否则只回落原位、看着像没反应。 */
+    private var holdScrub = false
 
     private val longPress = Runnable {
         if (!pressed || moved || scrub || !interactive) return@Runnable
+        holdScrub = true
         scrub = true
+        scrubTouchOffset = 0f
         invalidate()
         listener?.onScrubStart()
     }
@@ -88,6 +94,10 @@ class AodStateBar @JvmOverloads constructor(
         invalidate()
     }
 
+    fun keepScrubPositionAtTouch() {
+        scrubTouchOffset = scrubT - trackT(downX)
+    }
+
     fun setScrubT(t: Float) {
         scrubT = t.coerceIn(0f, 1f)
         invalidate()
@@ -102,7 +112,7 @@ class AodStateBar @JvmOverloads constructor(
     private fun trackT(x: Float): Float {
         val span = trackSpan()
         if (span <= 0f) return 0f
-        return ((x - trackPad()) / span).coerceIn(0f, 1f)
+        return (x - trackPad()) / span
     }
 
     /** 整轨进度 → 绘制 x。 */
@@ -170,12 +180,18 @@ class AodStateBar @JvmOverloads constructor(
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!pressed) return false
+                if (abs(x - downX) > touchSlop) holdScrub = false
                 if (!scrub && abs(x - downX) > touchSlop) {
                     removeCallbacks(longPress)
                     moved = true
+                    if (interruptDragEnabled) {
+                        scrub = true
+                        scrubTouchOffset = 0f
+                        listener?.onScrubStart()
+                    }
                 }
                 if (scrub) {
-                    val t = trackT(x)
+                    val t = (trackT(x) + scrubTouchOffset).coerceIn(0f, 1f)
                     scrubT = t
                     listener?.onScrubMove(t)
                     invalidate()
@@ -189,9 +205,15 @@ class AodStateBar @JvmOverloads constructor(
                 parent?.requestDisallowInterceptTouchEvent(false)
                 if (scrub) {
                     val t = scrubT
+                    val tapped = holdScrub
+                    holdScrub = false
                     scrub = false
                     listener?.onScrubEnd(t)
                     invalidate()
+                    if (tapped) {
+                        listener?.onTap(indexAt(x))
+                        performClick()
+                    }
                 } else if (!moved) {
                     listener?.onTap(indexAt(x))
                     performClick()
@@ -201,6 +223,7 @@ class AodStateBar @JvmOverloads constructor(
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
                 pressed = false
+                holdScrub = false
                 parent?.requestDisallowInterceptTouchEvent(false)
                 if (scrub) {
                     val t = scrubT

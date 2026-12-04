@@ -7,31 +7,45 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.os.SystemClock
+import com.coloros16.liquidglass.engine.AodClockEntry
 import com.coloros16.liquidglass.engine.AodDrift
 import com.coloros16.liquidglass.engine.BackdropFit
 import com.coloros16.liquidglass.engine.BackdropSourcePolicy
+import com.coloros16.liquidglass.engine.ExitFadeState
+import com.coloros16.liquidglass.engine.FadeSlew
 import com.coloros16.liquidglass.engine.HandPaintGeometry
 import com.coloros16.liquidglass.engine.HandPaintSilk
 import com.coloros16.liquidglass.engine.HandPaintSource
 import com.coloros16.liquidglass.engine.HandPaintTimeline
+import com.coloros16.liquidglass.engine.SystemSceneMotion
+import com.coloros16.liquidglass.engine.LunarDate
+import com.coloros16.liquidglass.engine.MoonSceneCamera
+import com.coloros16.liquidglass.engine.MoonSceneHandoff
+import com.coloros16.liquidglass.engine.MoonSceneLanding
+import com.coloros16.liquidglass.engine.MoonScenePhrase
 import com.coloros16.liquidglass.engine.PhotoRevealPolicy
 import com.coloros16.liquidglass.engine.PhotoStyle
 import com.coloros16.liquidglass.engine.PhotoStyleMotion
+import com.coloros16.liquidglass.engine.PortraitSource
+import com.coloros16.liquidglass.engine.RetryBackoff
 import com.coloros16.liquidglass.engine.SailLensMotion
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.WorldCenterPolicy
-import com.coloros16.liquidglass.hook.DesktopClockAnchorBridge
+import com.coloros16.liquidglass.engine.from
+import com.coloros16.liquidglass.engine.to
 import com.coloros16.liquidglass.hook.DeviceHandPaint
 import com.coloros16.liquidglass.hook.HookAssetSource
 import com.coloros16.liquidglass.hook.RuntimeWorkPolicy
 import com.coloros16.liquidglass.log.Lg
 import com.coloros16.liquidglass.ui.aod.AodLensRenderer
+import com.coloros16.liquidglass.ui.aod.AodMoonRenderer
 import com.coloros16.liquidglass.ui.aod.AodSceneSpec
 import com.coloros16.liquidglass.ui.aod.HandPaintRenderer
 import com.coloros16.liquidglass.ui.aod.PhotoFrameSequence
 import com.coloros16.liquidglass.ui.aod.PhotoSceneRenderer
 import io.github.libxposed.api.XposedInterface
+import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -49,6 +63,18 @@ object AodWorldLayer {
     private const val MAX_DECODE_DIM = 1440
     private const val SCENE_SKY_ASSET = "aod/scene_sky.webp"
 
+    /** 人像画布无底图时的基色，与预览侧同色。 */
+    private const val PORTRAIT_BASE_COLOR = 0xFF02040A.toInt()
+
+    /** 月面夜面环境光，与壁纸月球着色器同值。 */
+    private const val MOON_AMBIENT = 0.055f
+
+    /** 退出淡出追赶状态的闲置复位阈值：隔这么久再画说明是新一圈转场。 */
+    private const val FADE_SLEW_IDLE_MS = 250L
+
+    /** 解码失败后把请求键置成该哨兵：既不是空串（不触发清位图），也不等于原 URI（下次还会重试）。 */
+    private const val RETRY_PENDING = "\u0000retry"
+
     /** 底图绘制后的空回调默认值；具名常量避免默认参里的花括号干扰源码扫描。 */
     private val NOOP: () -> Unit = {}
 
@@ -62,9 +88,26 @@ object AodWorldLayer {
     @Volatile private var wallpaper: Bitmap? = null
     @Volatile private var wallpaperId = -1
 
+    /** 桌面壁纸：锁屏/桌面分设两张图时，边内按目标态可见度交叉叠上来。 */
+    @Volatile private var homeWallpaper: Bitmap? = null
+    @Volatile private var homeWallpaperId = -1
+
+    /** 当前绘制帧的边与进度：底图取源态、目标态图按可见度叠。 */
+    private var frameEdge: TransitionEdge? = null
+    private var frameT = 0f
+    private val crossfadeLayers = SystemSceneMotion.Layers()
+
+    /** 当前底图取的是哪一面壁纸（FLAG_LOCK / FLAG_SYSTEM），与 id 一起判重。 */
+    @Volatile private var wallpaperFlag = 0
+
     @Volatile private var stylePhoto: Bitmap? = null
     @Volatile private var stylePhotoUri = ""
+    /** 用户配置的原始 URI；与受理键分开，失败后受理键变哨兵但这里仍是真值供重试。 */
+    @Volatile private var stylePhotoOrigin = ""
     private val stylePhotoLoading = AtomicBoolean(false)
+    /** 用户照片连续解码失败次数与下次允许重试时刻；提供方（模块 App 进程）没起来时靠它退避重试。 */
+    @Volatile private var stylePhotoFails = 0
+    @Volatile private var stylePhotoRetryAt = 0L
 
     /** 模块场景底图：壁纸与用户照片都不可用时的第三路，与预览侧同一素材。 */
     @Volatile private var sceneSky: Bitmap? = null
@@ -73,9 +116,17 @@ object AodWorldLayer {
 
     @Volatile private var framePhotoBitmap: Bitmap? = null
     @Volatile private var framePhotoUri = ""
+    @Volatile private var framePhotoOrigin = ""
     private val framePhotoLoading = AtomicBoolean(false)
-    @Volatile private var aspect = 0f
+    @Volatile private var framePhotoFails = 0
+    @Volatile private var framePhotoRetryAt = 0L
+    @Volatile private var coverAspect = 0f
     @Volatile private var renderer: AodLensRenderer? = null
+    @Volatile private var moonRenderer: AodMoonRenderer? = null
+    private val moonRot = FloatArray(9)
+    private val moonLight = floatArrayOf(0f, 0f, -1f)
+    private val moonHandoff = MoonSceneHandoff.Sample()
+    private val moonBasePaint = Paint()
     @Volatile private var sourceKey: Bitmap? = null
     @Volatile private var liveWallpaper = false
     @Volatile private var decodeMissLogged = false
@@ -99,6 +150,8 @@ object AodWorldLayer {
     @Volatile private var handPaintSide = 0
     private val handPaintLoading = AtomicBoolean(false)
     private val handPaintPlay = HandPaintTimeline.Play()
+    private var handPaintDoneStyle = -1
+    private var handPaintDoneOrigin = Long.MIN_VALUE
 
     /** 转场期按帧日志：边内 120ms 采样，落位那一帧不受节流，端点才不会被吞。 */
     private fun logLensFrame(edge: TransitionEdge?, t: Float, msg: String) {
@@ -107,6 +160,8 @@ object AodWorldLayer {
             return
         }
         if (t < 1f) {
+            // 新一圈开头放行端点：否则落位帧只在进程内第一次打出来，后续循环拿不到终点
+            if (fastDoneEdge == edge) fastDoneEdge = null
             val now = SystemClock.uptimeMillis()
             val last = fastAt[edge.name]
             if (last != null && now - last < FAST_THROTTLE_MS) return
@@ -117,6 +172,37 @@ object AodWorldLayer {
         if (fastDoneEdge == edge) return
         fastDoneEdge = edge
         Lg.i(TAG, "world-lens: $msg")
+    }
+
+    /**
+     * 照片款转场按帧日志：八条通道与当帧 t 一起取出，供逐帧比对。
+     *
+     * 顺序与 `PhotoStyle.SLOT_*` 一致：模糊/旋转/缩放/内容/位移 x/位移 y/视频微秒/照片透明度。
+     */
+    private fun logPhotoFrame(edge: TransitionEdge?, t: Float, styleId: Int, v: FloatArray) {
+        if (v.size < 8) return
+        val msg = "edge=$edge t=${"%.3f".format(t)} pid=$styleId " +
+            "ph=${"%.2f".format(v[0])}/${"%.2f".format(v[1])}/${"%.2f".format(v[2])}/" +
+            "${"%.2f".format(v[3])}/${"%.2f".format(v[4])}/${"%.2f".format(v[5])}/" +
+            "${"%.2f".format(v[6])}/${"%.3f".format(v[7])}"
+        if (edge == null) {
+            logThrottled("world-photo-ch", msg)
+            return
+        }
+        val key = "photo:" + edge.name
+        if (t < 1f) {
+            // 同上：每圈重新放行端点帧
+            if (fastDoneEdge == edge) fastDoneEdge = null
+            val now = SystemClock.uptimeMillis()
+            val last = fastAt[key]
+            if (last != null && now - last < FAST_THROTTLE_MS) return
+            fastAt[key] = now
+            Lg.i(TAG, "world-photo-ch: $msg")
+            return
+        }
+        if (fastDoneEdge == edge) return
+        fastDoneEdge = edge
+        Lg.i(TAG, "world-photo-ch: $msg")
     }
 
     private fun logThrottled(key: String, msg: String) {
@@ -133,8 +219,17 @@ object AodWorldLayer {
         this.api = api
     }
 
-    /** 已解码的静态壁纸；动态壁纸或尚未解码时为 null，调用方据此降级。 */
-    fun wallpaperOrNull(): Bitmap? = wallpaper?.takeIf { !it.isRecycled && !liveWallpaper }
+    /** 已解码的锁屏静态壁纸；独立锁屏图有效，跟随桌面的旧图在换动态壁纸后作废。 */
+    fun wallpaperOrNull(): Bitmap? {
+        if (liveWallpaper && wallpaperFlag == WallpaperManager.FLAG_SYSTEM) return null
+        return wallpaper?.takeIf { !it.isRecycled }
+    }
+
+    /** 已解码的桌面静态壁纸；桌面为动态壁纸时为 null。 */
+    fun homeWallpaperOrNull(): Bitmap? {
+        if (liveWallpaper) return null
+        return homeWallpaper?.takeIf { !it.isRecycled }
+    }
 
     /** 已解码的用户照片；未选或尚未解码时为 null。 */
     fun stylePhotoOrNull(): Bitmap? = stylePhoto?.takeIf { !it.isRecycled }
@@ -151,7 +246,12 @@ object AodWorldLayer {
      * 与预览侧共用 [BackdropSourcePolicy] 的优先级，四路逐路对齐、两侧不各写一套。
      */
     fun backdropOrNull(useSystemWallpaper: Boolean): Bitmap? {
-        val wall = wallpaperOrNull()
+        // 边内底图取源态那张：桌面起手用桌面图，其余（息屏/锁屏）用锁屏图。
+        val wall = if (frameEdge?.from == SceneState.HOME) {
+            homeWallpaperOrNull() ?: wallpaperOrNull()
+        } else {
+            wallpaperOrNull() ?: homeWallpaperOrNull()
+        }
         return when (
             BackdropSourcePolicy.backdropKind(
                 stylePhotoOrNull() != null, useSystemWallpaper, wall != null, sceneSkyOrNull() != null,
@@ -175,6 +275,7 @@ object AodWorldLayer {
             bmp === stylePhotoOrNull() -> "photo"
             bmp === sceneSkyOrNull() -> "sky"
             bmp === wallpaperOrNull() -> "wall"
+            bmp === homeWallpaperOrNull() -> "wall-home"
             else -> "other"
         }
     }
@@ -265,33 +366,56 @@ object AodWorldLayer {
             WallpaperManager.getInstance(ctx)
         }.getOrNull() ?: return
         val info = runCatching { wm.wallpaperInfo }.getOrNull()
+        // 桌面动态壁纸只挡桌面静态图：独立静态锁屏图仍要解出来（锁屏/息屏用它）。
+        liveWallpaper = info != null
+        val lockId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) }.getOrDefault(-1)
+        val homeId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
+        // 切到动态壁纸后旧静态槽必须作废：getter 已有兜底，这里清槽避免后续误用。
+        if (info != null && lockId <= 0) {
+            wallpaper = null
+            wallpaperId = -1
+            wallpaperFlag = 0
+        }
         if (info != null) {
-            if (!liveWallpaper) {
-                liveWallpaper = true
-                wallpaper = null
-                Lg.i(TAG, "world-wallpaper live wallpaper, static source unavailable")
-            }
-            return
+            homeWallpaper = null
+            homeWallpaperId = -1
         }
-        liveWallpaper = false
-        val id = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
-        if (id <= 0) {
-            logThrottled("world-wallpaper-noid", "壁纸 id 取不到 id=$id")
-            return
-        }
-        if (id == wallpaperId && wallpaper != null) return
+        val lockFlag = if (lockId > 0) WallpaperManager.FLAG_LOCK else WallpaperManager.FLAG_SYSTEM
+        val lockKey = if (lockId > 0) lockId else homeId
+        // 桌面动态壁纸时只有「独立静态锁屏图」可解；未分设锁屏图就没有静态源。
+        val needLock = lockKey > 0 && (info == null || lockId > 0) &&
+            (lockKey != wallpaperId || wallpaper == null)
+        val needHome = info == null && homeId > 0 && (homeId != homeWallpaperId || homeWallpaper == null)
+        if (!needLock && !needHome) return
         if (!decoding.compareAndSet(false, true)) return
         runCatching {
             worker.execute {
                 try {
-                    val bmp = decode(wm)
-                    if (bmp != null) {
-                        wallpaper = bmp
-                        wallpaperId = id
-                        Lg.i(TAG, "world-wallpaper decoded ${bmp.width}x${bmp.height} id=$id")
-                    } else if (!decodeMissLogged) {
-                        decodeMissLogged = true
-                        Lg.i(TAG, "world-wallpaper decode failed id=$id")
+                    var homeBmp: Bitmap? = null
+                    if (needHome) {
+                        homeBmp = decode(wm, WallpaperManager.FLAG_SYSTEM)
+                        if (homeBmp != null) {
+                            homeWallpaper = homeBmp
+                            homeWallpaperId = homeId
+                            Lg.i(TAG, "world-home-wallpaper decoded ${homeBmp.width}x${homeBmp.height} id=$homeId")
+                        }
+                    }
+                    if (needLock) {
+                        // 未分设锁屏壁纸时锁屏跟随桌面：复用同一张，不重复解码。
+                        val bmp = if (lockFlag == WallpaperManager.FLAG_SYSTEM && homeBmp != null) {
+                            homeBmp
+                        } else {
+                            decode(wm, lockFlag)
+                        }
+                        if (bmp != null) {
+                            wallpaper = bmp
+                            wallpaperId = lockKey
+                            wallpaperFlag = lockFlag
+                            Lg.i(TAG, "world-wallpaper decoded ${bmp.width}x${bmp.height} id=$lockKey flag=$lockFlag")
+                        } else if (!decodeMissLogged) {
+                            decodeMissLogged = true
+                            Lg.i(TAG, "world-wallpaper decode failed id=$lockKey")
+                        }
                     }
                 } catch (t: Throwable) {
                     Lg.w(TAG, "world-wallpaper decode error ${t.javaClass.simpleName}")
@@ -306,9 +430,9 @@ object AodWorldLayer {
         }
     }
 
-    private fun decode(wm: WallpaperManager): Bitmap? {
-        val pfd = runCatching { wm.getWallpaperFile(WallpaperManager.FLAG_SYSTEM) }.getOrNull()
-        if (pfd == null) return decodeDrawable(wm)
+    private fun decode(wm: WallpaperManager, flag: Int = WallpaperManager.FLAG_SYSTEM): Bitmap? {
+        val pfd = runCatching { wm.getWallpaperFile(flag) }.getOrNull()
+        if (pfd == null) return decodeDrawable(wm, flag)
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             pfd.dup().use { BitmapFactory.decodeFileDescriptor(it.fileDescriptor, null, bounds) }
@@ -322,7 +446,7 @@ object AodWorldLayer {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             pfd.dup().use { BitmapFactory.decodeFileDescriptor(it.fileDescriptor, null, opts) }
-                ?: decodeDrawable(wm)
+                ?: decodeDrawable(wm, flag)
         } finally {
             runCatching { pfd.close() }
         }
@@ -334,8 +458,8 @@ object AodWorldLayer {
      * ColorOS 默认壁纸走 ImageWallpaper 且 `wallpaperFile=` 为空，
      * `getWallpaperFile` 返回 null，只有 Drawable 通道拿得到像素（与预览侧同一取法）。
      */
-    private fun decodeDrawable(wm: WallpaperManager): Bitmap? {
-        val drawable = runCatching { wm.drawable }.getOrNull() ?: run {
+    private fun decodeDrawable(wm: WallpaperManager, flag: Int = WallpaperManager.FLAG_SYSTEM): Bitmap? {
+        val drawable = runCatching { wm.getDrawable(flag) }.getOrNull() ?: run {
             logThrottled("world-wallpaper-nodrawable", "壁纸文件与 Drawable 都取不到")
             return null
         }
@@ -355,10 +479,21 @@ object AodWorldLayer {
     /**
      * 用户照片按需解码：URI 变了才解，后台单飞，完成回调重绘。
      *
-     * 空 URI 立即清位图（取消选照片要马上生效）；解码失败保持上一张并记诊断。
+     * 空 URI 立即清位图（取消选照片要马上生效）；解码失败按退避重试而不是锁死 ——
+     * 提供方是模块 App 进程，App 被强停时读不到，等它起来后应能自行恢复。
      */
     fun ensureStylePhoto(uri: String, onReady: () -> Unit) {
         if (uri == stylePhotoUri) return
+        if (uri != stylePhotoOrigin) {
+            stylePhotoOrigin = uri
+            stylePhotoFails = 0
+            stylePhotoRetryAt = 0L
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now < stylePhotoRetryAt) {
+            logThrottled("world-stylephoto-wait", "用户照片解码退避中，剩余 ${stylePhotoRetryAt - now}ms（已失败 ${stylePhotoFails} 次）")
+            return
+        }
         stylePhotoUri = uri
         if (!BackdropSourcePolicy.needsDecode(uri)) {
             releaseStylePhoto()
@@ -366,15 +501,33 @@ object AodWorldLayer {
             runCatching { onReady() }
             return
         }
-        decodeUserPhoto(uri, "stylephoto", stylePhotoLoading, onReady) { bmp ->
+        decodeUserPhoto(uri, "stylephoto", stylePhotoLoading, onReady, { bmp ->
             releaseStylePhoto()
             stylePhoto = bmp
+            stylePhotoFails = 0
+            stylePhotoRetryAt = 0L
+        }) {
+            stylePhotoFails += 1
+            val wait = RetryBackoff.delayMs(stylePhotoFails)
+            stylePhotoRetryAt = SystemClock.uptimeMillis() + wait
+            stylePhotoUri = RETRY_PENDING
+            logThrottled("world-stylephoto-retry", "用户照片解码失败 ${stylePhotoFails} 次，${wait}ms 后重试")
         }
     }
 
     /** 相框前景照片按需解码：与用户照片同一解码件，各自单飞互不阻塞。 */
     fun ensureFramePhoto(uri: String, onReady: () -> Unit) {
         if (uri == framePhotoUri) return
+        if (uri != framePhotoOrigin) {
+            framePhotoOrigin = uri
+            framePhotoFails = 0
+            framePhotoRetryAt = 0L
+        }
+        val nowFrame = SystemClock.uptimeMillis()
+        if (nowFrame < framePhotoRetryAt) {
+            logThrottled("world-framephoto-wait", "相框照片解码退避中，剩余 ${framePhotoRetryAt - nowFrame}ms（已失败 ${framePhotoFails} 次）")
+            return
+        }
         framePhotoUri = uri
         if (!BackdropSourcePolicy.needsDecode(uri)) {
             releaseFramePhoto()
@@ -382,16 +535,24 @@ object AodWorldLayer {
             runCatching { onReady() }
             return
         }
-        decodeUserPhoto(uri, "framephoto", framePhotoLoading, onReady) { bmp ->
+        decodeUserPhoto(uri, "framephoto", framePhotoLoading, onReady, { bmp ->
             releaseFramePhoto()
             framePhotoBitmap = bmp
+            framePhotoFails = 0
+            framePhotoRetryAt = 0L
+        }) {
+            framePhotoFails += 1
+            val wait = RetryBackoff.delayMs(framePhotoFails)
+            framePhotoRetryAt = SystemClock.uptimeMillis() + wait
+            framePhotoUri = RETRY_PENDING
+            logThrottled("world-framephoto-retry", "相框照片解码失败 ${framePhotoFails} 次，${wait}ms 后重试")
         }
     }
 
     /**
      * SAF 内容 URI 解码：scheme 白名单 → 边界探测 → 采样解码，全程后台。
      *
-     * 宿主进程读用户授予的持久 URI 权限；读不到只记诊断，不重试不轮询。
+     * 宿主进程读用户授予的持久 URI 权限；读不到交 [onFail] 由调用方退避重试。
      */
     private fun decodeUserPhoto(
         uri: String,
@@ -399,6 +560,7 @@ object AodWorldLayer {
         loading: AtomicBoolean,
         onReady: () -> Unit,
         accept: (Bitmap) -> Unit,
+        onFail: () -> Unit = NOOP,
     ) {
         if (!loading.compareAndSet(false, true)) return
         val ctx = Lg.processContext() ?: run {
@@ -413,9 +575,12 @@ object AodWorldLayer {
                     if (bmp != null) {
                         accept(bmp)
                         Lg.i(TAG, "world-$label decoded ${bmp.width}x${bmp.height}")
+                    } else {
+                        onFail()
                     }
                 } catch (t: Throwable) {
                     logThrottled("world-$label-fail", "解码失败 ${t.javaClass.simpleName}")
+                    onFail()
                 } finally {
                     loading.set(false)
                     runCatching { onReady() }
@@ -465,6 +630,75 @@ object AodWorldLayer {
     }
 
     /**
+     * 画息屏月球：黑底 + 贴图球，机位/光照与壁纸 AOD 帧同源。
+     *
+     * 贴图在模块 assets 里，宿主 context 取不到，构造时换模块 assets。
+     */
+    fun drawMoon(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        aodAlpha: Float,
+        dim: Float,
+        state: SceneState = SceneState.AOD,
+        edge: TransitionEdge? = null,
+        t: Float = 0f,
+        lockIndex: Int = 0,
+        homeIndex: Int = 0,
+    ): Boolean {
+        if (width <= 0f || height <= 0f) return false
+        if (edge == null && state != SceneState.AOD) return false
+        val a = aodAlpha.coerceIn(0f, 1f)
+        if (a <= 0.002f) return false
+        val ctx = Lg.processContext() ?: run {
+            logThrottled("moon-noctx", "进程 context 为空，月球世界层不画")
+            return false
+        }
+        val r = moonRenderer ?: runCatching { AodMoonRenderer(assetContext(ctx)) }
+            .getOrNull()?.also { moonRenderer = it }
+        if (r == null) {
+            logThrottled("moon-norenderer", "月球渲染器创建失败")
+            return false
+        }
+        if (!r.hasTexture()) {
+            logThrottled("moon-notexture", "月球贴图缺失")
+            return false
+        }
+        MoonScenePhrase.phaseLightDirection(LunarDate.dayOf(LocalDate.now()), moonLight)
+        val center: FloatArray
+        val fov: Float
+        val light: FloatArray
+        if (edge != null) {
+            if (!MoonSceneHandoff.sample(edge, t, lockIndex, homeIndex, moonLight, moonHandoff)) {
+                return false
+            }
+            MoonSceneLanding.moonRotation(moonHandoff.pose.euler, moonRot)
+            center = moonHandoff.pose.pos
+            fov = moonHandoff.fovDeg
+            light = moonHandoff.pose.light
+        } else {
+            MoonSceneLanding.moonRotation(MoonSceneCamera.START_MOON_EULER, moonRot)
+            center = floatArrayOf(0f, MoonSceneCamera.MOON_AOD_Y[MoonSceneCamera.AOD_REST_PHASE], MoonSceneCamera.MOON_Z)
+            fov = MoonSceneCamera.FOV_AOD
+            light = moonLight
+        }
+        moonBasePaint.style = Paint.Style.FILL
+        moonBasePaint.shader = null
+        moonBasePaint.color = Color.argb((a * 255f).toInt(), 0, 0, 0)
+        canvas.drawRect(0f, 0f, width, height, moonBasePaint)
+        r.draw(
+            canvas, width, height, center, MoonSceneCamera.MOON_RADIUS,
+            fov, moonRot, light, MOON_AMBIENT, a,
+        )
+        val d = dim.coerceIn(0f, 1f)
+        if (d > 0.002f) {
+            moonBasePaint.color = Color.argb((d * 255f).toInt(), 0, 0, 0)
+            canvas.drawRect(0f, 0f, width, height, moonBasePaint)
+        }
+        return true
+    }
+
+    /**
      * 画世界层：只有镜片类样式有实现，其余样式返回 false 交回上层。
      *
      * [edge] 为空表示静止态；[spinDeg] 为息屏自转角，由调用方按动态开关给。
@@ -479,6 +713,7 @@ object AodWorldLayer {
         t: Float,
         dim: Float,
         aodAlpha: Float,
+        fade: ExitFadeState,
         spinDeg: Float,
         allowDynamic: Boolean,
         colorMix: Float,
@@ -488,6 +723,8 @@ object AodWorldLayer {
     ): Boolean {
         if (!spec.lens) return false
         if (width <= 0f || height <= 0f) return false
+        frameEdge = edge
+        frameT = t
         val ctx = Lg.processContext() ?: run {
             logThrottled("world-noctx", "进程 context 为空，世界层不画")
             return false
@@ -498,12 +735,12 @@ object AodWorldLayer {
             logThrottled("world-norenderer", "镜片渲染器创建失败")
             return false
         }
-        val nextAspect = height / width
+        val coverAspect = width / height
         val bmp = backdropOrNull(useSystemWallpaper)
-        if (bmp != null && (bmp !== sourceKey || kotlin.math.abs(nextAspect - aspect) > 1e-4f)) {
+        if (bmp != null && (bmp !== sourceKey || kotlin.math.abs(coverAspect - this.coverAspect) > 1e-4f)) {
             sourceKey = bmp
-            aspect = nextAspect
-            runCatching { r.setSource(bmp, nextAspect) }
+            this.coverAspect = coverAspect
+            runCatching { r.setSource(bmp, coverAspect) }
         }
         if (bmp == null) {
             logThrottled(
@@ -512,17 +749,28 @@ object AodWorldLayer {
             )
             return false
         }
+        // 息屏边的整屏底是交接后真实可见的那张（系统壁纸），拿镜片源铺底会让照片
+        // 顶替壁纸出现在锁屏/桌面上；壁纸取不到（动态壁纸）才退回镜片源。
+        // 锁屏↔桌面边不动：那条边的整屏轻模糊用的是镜片源自己的软底图，换底会两图叠错。
+        val aodEdge = edge == TransitionEdge.AOD_TO_LOCK || edge == TransitionEdge.AOD_TO_HOME ||
+            edge == TransitionEdge.LOCK_TO_AOD || edge == TransitionEdge.HOME_TO_AOD
+        val wallpaperBase = if (aodEdge) {
+            if (edge?.from == SceneState.HOME) {
+                homeWallpaperOrNull() ?: wallpaperOrNull()
+            } else {
+                wallpaperOrNull() ?: homeWallpaperOrNull()
+            }
+        } else {
+            null
+        }
+        val base = wallpaperBase ?: bmp
 
-        val anchor = spec.clockAnchors[SceneState.AOD]
-        val machine = DesktopClockAnchorBridge.machine
-        val live = if (machine.hasAnchor(SceneState.AOD)) machine.anchorOf(SceneState.AOD) else null
-        val center = WorldCenterPolicy.center(
-            true, anchor?.centerX ?: 0.5f, anchor?.centerY ?: 0.6f,
-            live?.centerX ?: Float.NaN, live?.centerY ?: Float.NaN,
-        )
+        val anchor = spec.contentAnchor
+        val center = WorldCenterPolicy.lensCenter(anchor)
         val aodX = center.first
-        val aodY = center.second + AodDrift.offsetY(SystemClock.uptimeMillis())
-        val expanded = SailLensMotion.expandedScale(nextAspect)
+        val aodY = center.second +
+            AodDrift.offsetY(SystemClock.uptimeMillis()) * AodClockEntry.weightOf(edge, t, state)
+        val expanded = SailLensMotion.expandedScale(height / width)
         if (edge != null) {
             SailLensMotion.sample(edge, t, aodX, aodY, expanded, pose, spinDeg = spinDeg)
         } else {
@@ -530,7 +778,33 @@ object AodWorldLayer {
             if (state == SceneState.AOD && allowDynamic) pose.angleDeg = spinDeg
         }
 
-        drawBackdrop(canvas, width, height, bmp, wallpaperScale)
+        val a = SailLensMotion.wallpaperVisibility(edge, t, aodAlpha).coerceIn(0f, 1f)
+        // 退出息屏整幅一起淡：只淡镜片时底图与压暗仍在，撤层那一帧整屏亮度硬切。
+        val fadeWhole = edge == TransitionEdge.AOD_TO_LOCK || edge == TransitionEdge.AOD_TO_HOME
+        val shown = if (fadeWhole) {
+            slewExitFade(fade, edge, a)
+        } else {
+            fade.reset()
+            a
+        }
+        val whole = if (fadeWhole && shown < 0.999f) {
+            canvas.saveLayerAlpha(0f, 0f, width, height, (shown * 255f).toInt())
+        } else {
+            -1
+        }
+        if (fadeWhole && shown < 0.999f) {
+            Lg.i(
+                TAG,
+                "world-exit-fade: edge=$edge t=${"%.3f".format(t)} " +
+                    "target=${"%.2f".format(a)} shown=${"%.2f".format(shown)}",
+            )
+        }
+        // 目标还在动就不能停：首帧恰好吃上目标时若立刻收帧，泵下一次写是上百毫秒后。
+        val targetMoved = kotlin.math.abs(a - fade.prevTarget) > 0.001f
+        fade.prevTarget = a
+        fade.calm = if (targetMoved || kotlin.math.abs(shown - a) > 0.004f) 0 else fade.calm + 1
+        fade.active = fadeWhole && shown > 0.002f && shown < 0.999f && fade.calm < 3
+        drawBackdrop(canvas, width, height, base, wallpaperScale)
         onBackdrop()
         drawBlurClear(canvas, width, height, r, edge, t, wallpaperScale)
         dimPaint.style = Paint.Style.FILL
@@ -538,30 +812,66 @@ object AodWorldLayer {
         dimPaint.color = Color.argb((dim.coerceIn(0f, 1f) * 255f).toInt(), 2, 4, 10)
         canvas.drawRect(0f, 0f, width, height, dimPaint)
 
-        val a = aodAlpha.coerceIn(0f, 1f)
-        if (a > 0.002f) {
-            val layer = canvas.saveLayerAlpha(0f, 0f, width, height, (a * 255f).toInt())
+        // 整幅淡出的边已在上面套过同一层 alpha，镜片不再二次衰减。
+        val lensAlpha = if (fadeWhole) 1f else a
+        if (lensAlpha > 0.002f) {
+            val layer = canvas.saveLayerAlpha(0f, 0f, width, height, (lensAlpha * 255f).toInt())
             dimPaint.color = Color.BLACK
             canvas.drawRect(0f, 0f, width, height, dimPaint)
             runCatching {
+                val alignment = SailLensMotion.wallpaperAlignment(edge, t)
+                SailLensMotion.alignWallpaperPose(pose, edge, alignment)
+                pose.distortion = SailLensMotion.transitionDistortion(edge, pose.scale, pose.distortion)
+                pose.blur = SailLensMotion.lensBlur(edge, t, pose.blur)
+                if (edge != null) pose.angleDeg = SailLensMotion.wallpaperAngle(edge, t, spinDeg)
                 r.draw(
                     canvas, width, height, pose,
-                    SailLensMotion.lensZoom(pose.scale),
-                    colorMix = if (state == SceneState.AOD) colorMix else 0f,
+                    SailLensMotion.wallpaperSampleZoom(pose.scale, wallpaperScale, alignment),
+                    colorMix = colorMix * (1f - alignment),
                 )
+                dimPaint.color = Color.argb(
+                    (dim.coerceIn(0f, 1f) * SailLensMotion.lensDimFactor(edge, t) * 255f).toInt(),
+                    2, 4, 10,
+                )
+                canvas.drawRect(0f, 0f, width, height, dimPaint)
             }.onFailure {
                 logThrottled("world-draw-fail", "镜片绘制失败 ${it.javaClass.simpleName}")
             }
-            canvas.restoreToCount(layer)
+            if (layer >= 0) canvas.restoreToCount(layer)
         }
+        if (whole >= 0) canvas.restoreToCount(whole)
         logLensFrame(
             edge, t,
             "state=$state edge=$edge t=${"%.3f".format(t)} scale=${"%.3f".format(pose.scale)} " +
                 "blur=${"%.1f".format(pose.blur)} aod=${"%.2f".format(a)} " +
-                "cx=${"%.3f".format(aodX)} cy=${"%.3f".format(aodY)} live=${live != null} " +
-                "spin=${"%.1f".format(spinDeg)} dyn=$allowDynamic",
+                "cx=${"%.3f".format(aodX)} cy=${"%.3f".format(aodY)} " +
+                "spin=${"%.1f".format(spinDeg)} base=${if (wallpaperBase == null) "lens" else "wall"} " +
+                "dyn=$allowDynamic fade=${"%.2f".format(shown)}",
         )
         return true
+    }
+
+    /**
+     * 退出淡出 alpha 按真实帧间隔追赶目标：进度泵跳过窗口时平台仍逐帧出中间级。
+     */
+    private fun slewExitFade(fade: ExitFadeState, edge: TransitionEdge?, target: Float): Float {
+        if (edge == null) {
+            fade.edge = null
+            fade.atMs = 0L
+            return target
+        }
+        val now = SystemClock.uptimeMillis()
+        val dt = (now - fade.atMs).toFloat()
+        if (fade.edge != edge || fade.atMs == 0L || dt > FADE_SLEW_IDLE_MS) {
+            fade.edge = edge
+            fade.alpha = 1f
+            fade.prevTarget = 1f
+            fade.calm = 0
+        } else {
+            fade.alpha = FadeSlew.step(fade.alpha, target, dt)
+        }
+        fade.atMs = now
+        return fade.alpha
     }
 
     /** 渲染器构造期读 `context.assets` 取装饰层，宿主 context 无本模块素材故换模块 assets。 */
@@ -584,7 +894,9 @@ object AodWorldLayer {
         t: Float,
         wallpaperScale: Float,
     ) {
-        val a = SailLensMotion.blurClearAlpha(edge, t)
+        val a = SailLensMotion.wallpaperBlur(
+            edge, t, SailLensMotion.blurClearAlpha(edge, t),
+        )
         if (a <= 0.002f) {
             logThrottled("world-blurclear-off", "轻模糊不参与 edge=$edge a=${"%.3f".format(a)}")
             return
@@ -607,8 +919,17 @@ object AodWorldLayer {
         height: Float,
         bmp: Bitmap,
         zoom: Float = 1f,
+        crossfade: Boolean = true,
     ) {
-        val box = BackdropFit.coverRect(width, height, bmp.width, bmp.height, zoom) ?: return
+        val box = BackdropFit.coverRect(width, height, bmp.width, bmp.height, zoom) ?: run {
+            logThrottled("world-backdrop-nofit", "底图框为空 zoom=$zoom view=${width}x${height} bmp=${bmp.width}x${bmp.height}")
+            return
+        }
+        logThrottled(
+            "world-backdrop",
+            "dst=${"%.1f".format(box[0])},${"%.1f".format(box[1])},${"%.1f".format(box[2])},${"%.1f".format(box[3])} " +
+                "zoom=$zoom view=${"%.0f".format(width)}x${"%.0f".format(height)} bmp=${bmp.width}x${bmp.height}",
+        )
         backdropPaint.shader = null
         backdropPaint.color = Color.WHITE
         backdropPaint.alpha = 255
@@ -617,6 +938,34 @@ object AodWorldLayer {
             android.graphics.RectF(box[0], box[1], box[2], box[3]),
             backdropPaint,
         )
+        if (crossfade) drawTargetWallpaper(canvas, width, height, bmp, zoom)
+    }
+
+    /**
+     * 目标态壁纸按目标层可见度叠上来：锁屏与桌面是两张图时，边内才有正确的交叉淡出。
+     *
+     * 与预览侧同一口径：目标取 edge.to 对应的那张，透明度取目标内容层同一条曲线。
+     */
+    private fun drawTargetWallpaper(canvas: Canvas, width: Float, height: Float, base: Bitmap, zoom: Float) {
+        val edge = frameEdge ?: return
+        val target = when (edge.to) {
+            SceneState.HOME -> homeWallpaperOrNull() ?: return
+            SceneState.LOCK, SceneState.AOD -> wallpaperOrNull() ?: return
+        }
+        if (target === base || target.isRecycled) return
+        SystemSceneMotion.sample(edge, frameT, crossfadeLayers)
+        val alpha = when (edge.to) {
+            SceneState.HOME -> crossfadeLayers.homeAlpha
+            SceneState.LOCK -> crossfadeLayers.lockAlpha
+            SceneState.AOD -> crossfadeLayers.aodAlpha
+        }.coerceIn(0f, 1f)
+        if (alpha <= 0.002f) return
+        val box = BackdropFit.coverRect(width, height, target.width, target.height, zoom) ?: return
+        backdropPaint.shader = null
+        backdropPaint.color = Color.WHITE
+        backdropPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+        canvas.drawBitmap(target, null, android.graphics.RectF(box[0], box[1], box[2], box[3]), backdropPaint)
+        backdropPaint.alpha = 255
     }
 
     /**
@@ -651,6 +1000,96 @@ object AodWorldLayer {
     }
 
     /**
+     * 画人像绘影世界：用户照片整屏 cover 当画布，自身叠压暗。
+     *
+     * 官方画布由外部应用烘焙，这里按用户照片 cover 铺满；无底图时铺基色，
+     * 与预览「基色 + 压暗」同口径。返回 true 让几何遮罩与整屏压暗让位。
+     */
+    fun drawPortrait(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        state: SceneState,
+        edge: TransitionEdge?,
+        t: Float,
+        dim: Float,
+        useSystemWallpaper: Boolean = true,
+        onBackdrop: () -> Unit = NOOP,
+    ): Boolean {
+        if (width <= 0f || height <= 0f) return false
+        frameEdge = edge
+        frameT = t
+        val bmp = backdropOrNull(useSystemWallpaper)
+        val scale = portraitScale(edge, t, state)
+        if (bmp != null) {
+            drawBackdrop(canvas, width, height, bmp, scale)
+        } else {
+            backdropPaint.shader = null
+            backdropPaint.color = PORTRAIT_BASE_COLOR
+            backdropPaint.alpha = 255
+            canvas.drawRect(0f, 0f, width, height, backdropPaint)
+            logThrottled(
+                "world-portrait-nosource",
+                "人像无底图，铺基色 " + backdropMissReason(useSystemWallpaper),
+            )
+        }
+        onBackdrop()
+        dimPaint.style = Paint.Style.FILL
+        dimPaint.shader = null
+        dimPaint.color = Color.argb((dim.coerceIn(0f, 1f) * 255f).toInt(), 2, 4, 10)
+        canvas.drawRect(0f, 0f, width, height, dimPaint)
+        logPortraitFrame(edge, t, scale, dim, state, if (bmp != null) "photo" else "base")
+        return true
+    }
+
+    /** 人像逐帧通道：边内 120ms、落位帧免节流，供逐帧核对缩放与压暗曲线。 */
+    private fun logPortraitFrame(
+        edge: TransitionEdge?,
+        t: Float,
+        scale: Float,
+        dim: Float,
+        state: SceneState,
+        src: String,
+    ) {
+        val msg = "state=$state edge=$edge t=${"%.3f".format(t)} " +
+            "scale=${"%.3f".format(scale)} dim=${"%.3f".format(dim)} src=$src"
+        if (edge == null) {
+            logThrottled("world-portrait-ch", msg)
+            return
+        }
+        val key = "portrait:" + edge.name
+        if (t < 1f) {
+            if (fastDoneEdge == edge) fastDoneEdge = null
+            val now = SystemClock.uptimeMillis()
+            val last = fastAt[key]
+            if (last != null && now - last < FAST_THROTTLE_MS) return
+            fastAt[key] = now
+            Lg.i(TAG, "world-portrait-ch: $msg")
+            return
+        }
+        if (fastDoneEdge == edge) return
+        fastDoneEdge = edge
+        Lg.i(TAG, "world-portrait-ch: $msg")
+    }
+
+    /** 人像画布缩放：锁屏 1.1、桌面与息屏 1.0，锁屏↔桌面按官方 425ms 曲线。 */
+    private fun portraitScale(edge: TransitionEdge?, t: Float, state: SceneState): Float {
+        if (edge == TransitionEdge.LOCK_TO_HOME || edge == TransitionEdge.HOME_TO_LOCK) {
+            val elapsed = if (edge == TransitionEdge.LOCK_TO_HOME) {
+                (t * PortraitSource.TRANSITION_MS).toLong()
+            } else {
+                ((1f - t) * PortraitSource.TRANSITION_MS).toLong()
+            }
+            return PortraitSource.frameAt(elapsed).scale
+        }
+        val from = edge?.from ?: state
+        val to = edge?.to ?: state
+        val fromScale = if (from == SceneState.LOCK) PortraitSource.LOCK_SCALE else PortraitSource.REST_SCALE
+        val toScale = if (to == SceneState.LOCK) PortraitSource.LOCK_SCALE else PortraitSource.REST_SCALE
+        return fromScale + (toScale - fromScale) * t
+    }
+
+    /**
      * 画照片类世界：绿幕帧当内容窗口，方形网格从时钟位置展开铺满整屏。
      *
      * 帧序列按样式建一次（换样式才重建），解码在序列自己的后台线程；
@@ -680,6 +1119,8 @@ object AodWorldLayer {
     ): Boolean {
         val photo = spec.photo ?: return false
         if (width <= 0f || height <= 0f) return false
+        frameEdge = edge
+        frameT = t
         val ctx = Lg.processContext() ?: run {
             logThrottled("world-noctx", "进程 context 为空，世界层不画")
             return false
@@ -701,19 +1142,10 @@ object AodWorldLayer {
         }
 
         val aspect = height / width
-        val anchor = spec.clockAnchors[SceneState.AOD]
-        val drift = if (edge == null && state == SceneState.AOD) {
-            AodDrift.offsetY(SystemClock.uptimeMillis())
-        } else {
-            0f
-        }
-        val machine = DesktopClockAnchorBridge.machine
-        val live = if (machine.hasAnchor(SceneState.AOD)) machine.anchorOf(SceneState.AOD) else null
-        val center = WorldCenterPolicy.center(
-            WorldCenterPolicy.photoFollowsClock(photo.id),
-            anchor?.centerX ?: 0.5f, anchor?.centerY ?: 0.435f,
-            live?.centerX ?: Float.NaN, live?.centerY ?: Float.NaN,
-        )
+        val anchor = spec.contentAnchor
+        val drift = AodDrift.offsetY(SystemClock.uptimeMillis()) *
+            AodClockEntry.weightOf(edge, t, state)
+        val center = WorldCenterPolicy.photoCenter(anchor)
         val anchorX = center.first - 0.5f
         val anchorY = 0.5f - (center.second + drift)
         val paired = PhotoStyleMotion.pairedActive(photo.id, framePair, framePhotoOrNull() != null)
@@ -722,6 +1154,7 @@ object AodWorldLayer {
         } else {
             PhotoStyleMotion.sample(photo, edge, t, aspect, anchorX, anchorY, photoValues, paired)
         }
+        logPhotoFrame(edge, t, photo.id, photoValues.v)
 
         val index = photo.frameIndex(photoValues.v[PhotoStyle.SLOT_VIDEO])
         seq.frame(index)?.let { photoFrame = it }
@@ -732,7 +1165,7 @@ object AodWorldLayer {
         }
 
         val blurPx = photoValues.v[PhotoStyle.SLOT_BLUR]
-        runCatching { r.setSource(bmp, aspect, blurPx) }
+        runCatching { r.setSource(bmp, width / height, blurPx) }
         drawBackdrop(canvas, width, height, bmp, wallpaperScale)
         onBackdrop()
 
@@ -764,8 +1197,7 @@ object AodWorldLayer {
                 "src=${if (stylePhotoOrNull() != null) "photo" else "wall"} " +
                 "pair=${pair != null} crop=${"%.2f".format(cropX)},${"%.2f".format(cropY)}," +
                 "${"%.2f".format(cropSize)},${"%.1f".format(cropAngle)} " +
-                "cx=${"%.3f".format(center.first)} cy=${"%.3f".format(center.second)} " +
-                "follow=${WorldCenterPolicy.photoFollowsClock(photo.id)} live=${live != null}",
+                "cx=${"%.3f".format(center.first)} cy=${"%.3f".format(center.second)}",
         )
         return true
     }
@@ -809,7 +1241,7 @@ object AodWorldLayer {
             val out = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
             val off = Canvas(out)
             off.scale(rw / width, rh / height)
-            drawBackdrop(off, width, height, bmp, zoom)
+            drawBackdrop(off, width, height, bmp, zoom, crossfade = false)
             out
         }.getOrNull() ?: run {
             logThrottled("world-reveal-fail", "快照建失败 ${rw}x$rh")
@@ -867,6 +1299,7 @@ object AodWorldLayer {
         spec: AodSceneSpec,
         state: SceneState,
         edge: TransitionEdge?,
+        t: Float = 0f,
         dim: Float,
         aodAlpha: Float,
         wallpaperScale: Float = 1f,
@@ -876,6 +1309,8 @@ object AodWorldLayer {
     ): Boolean {
         val style = spec.handPaintStyle
         if (style <= 0 || width <= 0f || height <= 0f) return false
+        frameEdge = edge
+        frameT = t
         val ctx = Lg.processContext() ?: run {
             logThrottled("world-noctx", "进程 context 为空，世界层不画")
             return false
@@ -890,15 +1325,31 @@ object AodWorldLayer {
         val r = ensureHandPaintRenderer(HandPaintSource.canvasPx(density).toInt()) ?: return false
         val now = SystemClock.uptimeMillis()
         val still = edge == null && state == SceneState.AOD
+        // 离场即停播：时间轴的「同款不打断」会一直成立，不停就再也起播不了，一次播完后同款永不重放
+        if (!still) HandPaintTimeline.stop(handPaintPlay)
         if (still && HandPaintTimeline.start(handPaintPlay, style, now, silk.points.size)) {
             Lg.i(TAG, "world-handpaint-start style=$style points=${silk.points.size} dur=${handPaintPlay.durationMs}ms")
         }
         val progress = if (still) HandPaintTimeline.progressAt(handPaintPlay, now) else 1f
         val added = r.advance(style, silk, progress)
+        val pend = r.pending()
         if (added > 0) {
             logThrottled(
                 "world-handpaint",
-                "style=$style added=$added drawn=${r.drawn()}/${silk.points.size} p=${"%.3f".format(progress)} still=$still",
+                "style=$style added=$added drawn=${r.drawn()}/${silk.points.size} pend=$pend " +
+                    "p=${"%.3f".format(progress)} still=$still",
+            )
+        }
+        // 补画收口要留正向证据：只看「没有新增」分不清画完了还是再也没画
+        if (pend == 0 && r.drawn() >= silk.points.size &&
+            (style != handPaintDoneStyle || handPaintPlay.originMs != handPaintDoneOrigin)
+        ) {
+            handPaintDoneStyle = style
+            handPaintDoneOrigin = handPaintPlay.originMs
+            Lg.i(
+                TAG,
+                "world-handpaint-done style=$style drawn=${r.drawn()}/${silk.points.size} " +
+                    "p=${"%.3f".format(progress)} still=$still",
             )
         }
         val base = drawWallpaperBase(
@@ -910,7 +1361,7 @@ object AodWorldLayer {
                 "src=${backdropSourceTag(useSystemWallpaper)} sys=$useSystemWallpaper",
         )
         presentHandPaint(canvas, width, height, r, aodAlpha.coerceIn(0f, 1f), density)
-        if (still && HandPaintTimeline.needsFrame(handPaintPlay, now)) onFrameReady()
+        if (pend > 0 || (still && HandPaintTimeline.needsFrame(handPaintPlay, now))) onFrameReady()
         return true
     }
 
@@ -933,9 +1384,12 @@ object AodWorldLayer {
         r.present(canvas, rect[0], rect[1], rect[2], alpha)
     }
 
-    /** 手绘播放是否还在推进：供挂载方决定要不要续帧（播完即停）。 */
-    fun handPaintPlaying(): Boolean =
-        handPaintSilks != null && HandPaintTimeline.needsFrame(handPaintPlay, SystemClock.uptimeMillis())
+    /** 手绘播放是否还在推进：供挂载方决定要不要续帧（播完且补画完即停）。 */
+    fun handPaintPlaying(): Boolean {
+        if (handPaintSilks == null) return false
+        if ((handPaintRenderer?.pending() ?: 0) > 0) return true
+        return HandPaintTimeline.needsFrame(handPaintPlay, SystemClock.uptimeMillis())
+    }
 
     /**
      * 指针时钟淡入系数：笔画重放到官方延迟后才出时钟。
@@ -969,6 +1423,9 @@ object AodWorldLayer {
             }
         }.onFailure {
             handPaintLoading.set(false)
+            // 提交被拒（后台队列满）不是结构性问题：复位请求标记让下一帧重试，
+            // 否则本进程内手绘永远 pending。
+            handPaintRequested = -1
             logThrottled("world-handpaint-noworker", "解析任务未入队 ${it.javaClass.simpleName}")
         }
     }
@@ -991,6 +1448,8 @@ object AodWorldLayer {
     /** 壁纸变更事件：清 id 让下次按需重解码（不主动解码，避免无消费时做功）。 */
     fun noteWallpaperChanged() {
         wallpaperId = -1
+        wallpaperFlag = 0
+        homeWallpaperId = -1
         logThrottled("world-wallpaper-changed", "壁纸变更，下次按需重解码")
     }
 
@@ -1000,14 +1459,22 @@ object AodWorldLayer {
         sourceKey = null
         wallpaper = null
         wallpaperId = -1
-        aspect = 0f
+        homeWallpaper = null
+        homeWallpaperId = -1
+        coverAspect = 0f
         liveWallpaper = false
         decodeMissLogged = false
         releaseStylePhoto()
         stylePhotoUri = ""
+        stylePhotoOrigin = ""
+        stylePhotoFails = 0
+        stylePhotoRetryAt = 0L
         stylePhotoLoading.set(false)
         releaseFramePhoto()
         framePhotoUri = ""
+        framePhotoOrigin = ""
+        framePhotoFails = 0
+        framePhotoRetryAt = 0L
         framePhotoLoading.set(false)
         releaseSceneSky()
         sceneSkyLoading.set(false)

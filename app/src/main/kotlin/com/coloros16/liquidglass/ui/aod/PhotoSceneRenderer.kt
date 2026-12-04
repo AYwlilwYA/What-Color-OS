@@ -42,7 +42,11 @@ class PhotoSceneRenderer(context: Context) {
     private var revealKey: Bitmap? = null
     private var revealShader: BitmapShader? = null
 
-    /** 换壁纸/换样式/预览比例变化时重建内容纹理。 */
+    /**
+     * 换壁纸/换样式/预览比例变化，或模糊从无到有、从有到无时重建内容纹理。
+     *
+     * 两档模糊纹理的半径是常量，具体模糊值只进 uniform，故同一档内不重建。
+     */
     fun setSource(bitmap: Bitmap?, aspect: Float, blurPx: Float) {
         if (bitmap == null) {
             sourceKey = null
@@ -56,7 +60,7 @@ class PhotoSceneRenderer(context: Context) {
         }
         if (bitmap === sourceKey &&
             kotlin.math.abs(aspect - sourceAspect) < 1e-4f &&
-            kotlin.math.abs(blurPx - sourceBlur) < 1e-3f
+            (blurPx >= 1f) == (sourceBlur >= 1f)
         ) {
             return
         }

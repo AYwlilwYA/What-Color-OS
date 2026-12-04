@@ -41,11 +41,33 @@ class FullScreenBackdropGateContractTest {
     @Test
     fun gateIsVersionScoped() {
         val src = hook()
-        assertTrue("门控必须有版本总闸", src.contains("fullScreenBackdropGateEnabled"))
-        val probe = src.indexOf("fullScreenBackdropGateEnabled = try")
-        assertTrue("总闸必须在安装期一次判定", probe > 0)
-        val block = src.substring(probe, minOf(src.length, probe + 700))
-        assertTrue("总闸判据必须含 OS17 圆角 key（C16 无此资源 ⇒ 保持原行为）", block.contains("DIMEN_VOLUME_ROW_RADIUS_OS17"))
+        assertTrue("门控必须有总闸函数", src.contains("private fun fullScreenBackdropGateOn()"))
+        val fn = src.indexOf("private fun fullScreenBackdropGateOn()")
+        val block = src.substring(fn, minOf(src.length, fn + 1200))
+        assertTrue(
+            "版本判据必须走版本池（安装期宿主 Context 未就绪不能当判据）",
+            block.contains("VersionPool.readVersion(VersionPool.PKG_SYSTEMUI)"),
+        )
+        assertTrue("必须是 OS17 才启用（C16 保持原行为）", block.contains("major >= 17"))
+        assertTrue("必须要求 isFullScreen 字段可读", block.contains("mBlurConfigIsFullScreenField != null"))
+        assertTrue("版本读不到时不得落判定（留待下次再判）", block.contains("if (ver <= 0L) return false"))
+        assertTrue(
+            "安装期不得预先写门控状态（此时 Context 可能未就绪 ⇒ 永久静默关闭）",
+            Regex("fullScreenBackdropGateState\\s*=(?!=)").findAll(src).count() == 2,
+        )
+    }
+
+    @Test
+    fun gateCachesOnlyAfterResolved() {
+        val src = hook()
+        val fn = src.indexOf("private fun fullScreenBackdropGateOn()")
+        val block = src.substring(fn, minOf(src.length, fn + 1200))
+        val cacheIdx = block.indexOf("fullScreenBackdropGateState = if (on) 1 else 2")
+        val unresolvedIdx = block.indexOf("if (ver <= 0L) return false")
+        assertTrue("判定落盘必须存在", cacheIdx > 0)
+        assertTrue("读到有效版本之前不得写缓存（否则一次失败永久关闸）", unresolvedIdx in 1 until cacheIdx)
+        val callers = Regex("fullScreenBackdropGateOn\\(\\)").findAll(src).count()
+        assertTrue("两处判定函数都必须过总闸", callers >= 3)
     }
 
     @Test

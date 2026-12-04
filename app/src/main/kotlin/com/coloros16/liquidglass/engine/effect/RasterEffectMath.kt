@@ -1,0 +1,232 @@
+package com.coloros16.liquidglass.engine.effect
+
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * 光栅特效的像素数学：竖条纹高度场 → 法线折射 + 三通道色散 + 阴影带。
+ *
+ * 高度场为周期余弦脊（原版栅格贴图是 15px 周期的凹凸条），纯 JVM，预览与 hook 共用。
+ */
+object RasterEffectMath {
+
+    const val RIDGE_PERIOD_PX = 15f
+    const val DEFAULT_TRANS_WIDTH = 0.05f
+    const val DEFAULT_ALPHA_TRANS_WIDTH = 0.02f
+    const val DEFAULT_MASK_TRANS_WIDTH = 0.02f
+    const val DISPERSION_WEIGHT_R0 = 0.9f
+    const val DISPERSION_WEIGHT_R1 = 0.08f
+    const val DISPERSION_WEIGHT_R2 = 0.02f
+    const val DISPERSION_STEP = 0.2f
+    const val DISPERSION_CURVATURE = 0.16f
+    const val DISPERSION_GAIN = 208.333f
+
+    /** 参数：位移与色散随强度缩放，几何系数与原版 shader 同量纲。 */
+    data class Params(
+        val bumpScale: Float = 1f,
+        val refractionScale: Float = 0.02f,
+        val dispersionFactor: Float = 0f,
+        val shadowStrength: Float = 0.25f,
+        val transWidth: Float = DEFAULT_TRANS_WIDTH,
+        val alphaTransWidth: Float = DEFAULT_ALPHA_TRANS_WIDTH,
+        val maskTransWidth: Float = DEFAULT_MASK_TRANS_WIDTH,
+        val direction: Float = 0f,
+    )
+
+    /** 高度场：竖脊周期余弦，返回 0..1。 */
+    fun height(u: Float, width: Int): Float {
+        val periodCount = width / RIDGE_PERIOD_PX
+        if (periodCount <= 0f) return 0.5f
+        return 0.5f + 0.5f * cos(2f * Math.PI.toFloat() * (u * periodCount))
+    }
+
+    /** 水平法线：中央差分，纵向恒为零（条纹不随 v 变）。 */
+    fun normalX(u: Float, width: Int, bump: Float): Float {
+        val du = 1f / width.coerceAtLeast(1)
+        val dx = (height(u + du, width) - height(u - du, width)) * 0.5f
+        val nx = dx * bump
+        val len = sqrt(nx * nx + 1f)
+        return nx / len
+    }
+
+    /** 遮罩带：以 progress 为中心的平滑窗口，中心 1、带外 0。 */
+    fun band(u: Float, progress: Float, transWidth: Float, edge: Float): Float {
+        val center = progress * (1f + transWidth * 2f) - transWidth
+        val t = 1f - (abs(u - center) / edge.coerceAtLeast(1e-4f)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /**
+     * 合成整幅：A/B 双图按进度沿 x 滑入混合，光栅带随进度推进，带内做折射、色散与阴影。
+     *
+     * [progressM] 为光栅带中心，[progressA] 为 A/B 混合边界，[direction] 非零翻转 x；
+     * [sourceB] 为空时两张图相同（只剩光栅带效果）。
+     */
+    fun composePixels(
+        source: IntArray,
+        width: Int,
+        heightPx: Int,
+        params: Params,
+        progressM: Float,
+        alpha: Float = 1f,
+        sourceB: IntArray? = null,
+        progressA: Float = progressM,
+        direction: Float = 0f,
+        lowQuality: Boolean = false,
+    ): IntArray {
+        val out = IntArray(width * heightPx)
+        if (width <= 0 || heightPx <= 0) return out
+        val bImg = sourceB ?: source
+        val sameImage = bImg === source
+        val aByte = (alpha.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255)
+        val pm = progressM.coerceIn(0f, 1f)
+        val pa = progressA.coerceIn(0f, 1f) * (1f + params.transWidth * 2f) - params.transWidth
+        val flip = direction >= 0.5f
+        val colU2 = FloatArray(width)
+        val colDu = FloatArray(width)
+        val colShadow = IntArray(width)
+        val colMix = FloatArray(width)
+        val colFlat = BooleanArray(width)
+        val px = 1f / width.coerceAtLeast(1)
+        for (x in 0 until width) {
+            val u = (x + 0.5f) * px
+            val mask = band(u, pm, params.transWidth, params.maskTransWidth)
+            val shift = normalX(u, width, params.bumpScale) * params.refractionScale * mask
+            val du = shift * params.dispersionFactor * DISPERSION_CURVATURE * mask * DISPERSION_GAIN
+            colU2[x] = (u + shift).coerceIn(0f, 1f)
+            colDu[x] = du
+            colShadow[x] = (height(u, width) * mask * params.shadowStrength * 255f).roundToInt()
+            val xc = if (flip) 1f - u else u
+            colMix[x] = smoothstep(pa - params.alphaTransWidth, pa + params.alphaTransWidth, xc)
+            colFlat[x] = abs(shift) < px * 0.5f && abs(du) < px * 0.5f
+        }
+        val ca = FloatArray(3)
+        val cb = FloatArray(3)
+        for (y in 0 until heightPx) {
+            val v = (y + 0.5f) / heightPx
+            val row = y * width
+            for (x in 0 until width) {
+                val u2 = colU2[x]
+                val mixFactor = colMix[x]
+                val shadow = colShadow[x]
+                if (colFlat[x] || lowQuality) {
+                    val c0 = sample(source, width, heightPx, u2, v)
+                    val c1 = if (sameImage) c0 else sample(bImg, width, heightPx, u2, v)
+                    val r = ((c1 shr 16) and 0xFF) + ((((c0 shr 16) and 0xFF) - ((c1 shr 16) and 0xFF)) * mixFactor)
+                    val g = ((c1 shr 8) and 0xFF) + ((((c0 shr 8) and 0xFF) - ((c1 shr 8) and 0xFF)) * mixFactor)
+                    val b = (c1 and 0xFF) + (((c0 and 0xFF) - (c1 and 0xFF)) * mixFactor)
+                    out[row + x] = pack(
+                        (r - shadow).roundToInt(),
+                        (g - shadow).roundToInt(),
+                        (b - shadow).roundToInt(),
+                        aByte,
+                    )
+                } else {
+                    disperse(source, width, heightPx, u2, v, colDu[x], ca)
+                    disperse(bImg, width, heightPx, u2, v, colDu[x], cb)
+                    out[row + x] = pack(
+                        (cb[0] + (ca[0] - cb[0]) * mixFactor - shadow).roundToInt(),
+                        (cb[1] + (ca[1] - cb[1]) * mixFactor - shadow).roundToInt(),
+                        (cb[2] + (ca[2] - cb[2]) * mixFactor - shadow).roundToInt(),
+                        aByte,
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    /** 三次偏移采样的三通道色散，结果写入 [out]。 */
+    private fun disperse(
+        a: IntArray,
+        w: Int,
+        h: Int,
+        u: Float,
+        v: Float,
+        du: Float,
+        out: FloatArray,
+    ) {
+        val c0 = sample(a, w, h, u, v)
+        val c1 = sample(a, w, h, u + du * DISPERSION_STEP, v)
+        val c2 = sample(a, w, h, u + du * DISPERSION_STEP * 2f, v)
+        out[0] = ((c0 shr 16) and 0xFF) * DISPERSION_WEIGHT_R0 +
+            ((c1 shr 16) and 0xFF) * DISPERSION_WEIGHT_R1 +
+            ((c2 shr 16) and 0xFF) * DISPERSION_WEIGHT_R2
+        out[1] = ((c0 shr 8) and 0xFF) * 0.1f +
+            ((c1 shr 8) and 0xFF) * 0.8f +
+            ((c2 shr 8) and 0xFF) * 0.1f
+        out[2] = (c0 and 0xFF) * DISPERSION_WEIGHT_R2 +
+            (c1 and 0xFF) * DISPERSION_WEIGHT_R1 +
+            (c2 and 0xFF) * DISPERSION_WEIGHT_R0
+    }
+
+    private fun sample(a: IntArray, w: Int, h: Int, u: Float, v: Float): Int {
+        val fx = (u * w - 0.5f).coerceIn(0f, (w - 1).toFloat())
+        val fy = (v * h - 0.5f).coerceIn(0f, (h - 1).toFloat())
+        val x0 = fx.toInt()
+        val y0 = fy.toInt()
+        val x1 = min(x0 + 1, w - 1)
+        val y1 = min(y0 + 1, h - 1)
+        val tx = fx - x0
+        val ty = fy - y0
+        val c00 = a[y0 * w + x0]
+        val c10 = a[y0 * w + x1]
+        val c01 = a[y1 * w + x0]
+        val c11 = a[y1 * w + x1]
+        fun ch(c: Int, s: Int) = (c shr s) and 0xFF
+        fun lerp(p: Int, q: Int, t: Float) = p + (q - p) * t
+        fun lerpF(p: Float, q: Float, t: Float) = p + (q - p) * t
+        val r = lerpF(lerp(ch(c00, 16), ch(c10, 16), tx), lerp(ch(c01, 16), ch(c11, 16), tx), ty)
+        val g = lerpF(lerp(ch(c00, 8), ch(c10, 8), tx), lerp(ch(c01, 8), ch(c11, 8), tx), ty)
+        val bl = lerpF(lerp(ch(c00, 0), ch(c10, 0), tx), lerp(ch(c01, 0), ch(c11, 0), tx), ty)
+        return (r.toInt().coerceIn(0, 255) shl 16) or
+            (g.toInt().coerceIn(0, 255) shl 8) or
+            bl.toInt().coerceIn(0, 255)
+    }
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        if (abs(edge1 - edge0) < 1e-6f) return if (x < edge0) 0f else 1f
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun pack(r: Int, g: Int, b: Int, a: Int): Int =
+        (a.coerceIn(0, 255) shl 24) or
+            (r.coerceIn(0, 255) shl 16) or
+            (g.coerceIn(0, 255) shl 8) or
+            b.coerceIn(0, 255)
+
+    /**
+     * 派生第二图：轻微提亮偏暖，模拟同景不同时段。
+     *
+     * 原版 A/B 是主题包内两张实拍图；素材不可复用时用色调变体代替，差异保持轻微。
+     */
+    fun toneVariant(source: IntArray, width: Int, heightPx: Int): IntArray {
+        if (width <= 0 || heightPx <= 0) return IntArray(0)
+        val out = IntArray(source.size)
+        for (i in source.indices) {
+            val c = source[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            val rr = (r * 1.06f + 8f).toInt().coerceIn(0, 255)
+            val gg = (g * 1.05f + 3f).toInt().coerceIn(0, 255)
+            val bb = (b * 1.02f - 4f).toInt().coerceIn(0, 255)
+            out[i] = (c and 0xFF000000.toInt()) or (rr shl 16) or (gg shl 8) or bb
+        }
+        return out
+    }
+
+    /** 强度：0 为原图，1 为原版量级（色散系数取 0.15）。 */
+    fun paramsFor(strength: Float): Params {
+        val s = strength.coerceIn(0f, 1f)
+        return Params(
+            refractionScale = 0.02f * s,
+            dispersionFactor = 0.15f * s,
+            shadowStrength = 0.25f * s,
+        )
+    }
+}

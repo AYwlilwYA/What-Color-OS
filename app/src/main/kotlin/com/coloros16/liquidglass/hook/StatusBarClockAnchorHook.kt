@@ -52,7 +52,9 @@ object StatusBarClockAnchorHook {
                     val view = chain.getThisObject() as? View
                     if (view != null) {
                         when (name) {
-                            "onDetachedFromWindow" -> DesktopClockAnchorBridge.onStatusBarClock(view, name, hidden = true)
+                            "onDetachedFromWindow" -> DesktopClockAnchorBridge.onStatusBarClock(
+                                view, name, hidden = true, detached = true,
+                            )
                             "onAttachedToWindow" -> {
                                 ensureLayoutWatcher(view)
                                 DesktopClockAnchorBridge.onStatusBarClock(view, name)

@@ -56,6 +56,10 @@ object EffectCatalog {
     const val LOCK_SP_LIQUID = "lock.sp.liquid"
     const val LOCK_SP_LENTICULAR = "lock.sp.lenticular"
     const val LOCK_SP_FLASH_CARD = "lock.sp.flash_card"
+    const val LOCK_SP_FLASH_CARD_D2 = "lock.sp.flash_card.d2"
+    const val LOCK_SP_FLASH_CARD_D3 = "lock.sp.flash_card.d3"
+    const val LOCK_SP_FLASH_CARD_D4 = "lock.sp.flash_card.d4"
+    const val LOCK_SP_FLASH_CARD_D5 = "lock.sp.flash_card.d5"
     const val LOCK_SP_DEPTH_3D = "lock.sp.oplus.depth3d"
     const val LOCK_SP_BOKEH = "lock.sp.oplus.bokeh"
 
@@ -122,11 +126,28 @@ object EffectCatalog {
         ),
         EffectDef(
             LOCK_SP_FLASH_CARD, EffectKind.LOCK_SPECIAL, EffectFamily.STANDARD, "effect_lock_sp_flash_card",
-            requiresAodDynamic = true, requiresPanoramaAod = true, requiresGyro = true,
+            requiresAodDynamic = true, requiresPanoramaAod = true,
+        ),
+        EffectDef(
+            LOCK_SP_FLASH_CARD_D2, EffectKind.LOCK_SPECIAL, EffectFamily.STANDARD, "effect_lock_sp_flash_card_d2",
+            requiresAodDynamic = true, requiresPanoramaAod = true,
+        ),
+        EffectDef(
+            LOCK_SP_FLASH_CARD_D3, EffectKind.LOCK_SPECIAL, EffectFamily.STANDARD, "effect_lock_sp_flash_card_d3",
+            requiresAodDynamic = true, requiresPanoramaAod = true,
+        ),
+        EffectDef(
+            LOCK_SP_FLASH_CARD_D4, EffectKind.LOCK_SPECIAL, EffectFamily.STANDARD, "effect_lock_sp_flash_card_d4",
+            requiresAodDynamic = true, requiresPanoramaAod = true,
+        ),
+        EffectDef(
+            LOCK_SP_FLASH_CARD_D5, EffectKind.LOCK_SPECIAL, EffectFamily.STANDARD, "effect_lock_sp_flash_card_d5",
+            requiresAodDynamic = true, requiresPanoramaAod = true,
         ),
         EffectDef(
             LOCK_SP_DEPTH_3D, EffectKind.LOCK_SPECIAL, EffectFamily.OPLUS, "effect_lock_sp_depth3d",
-            implemented = false, requiresPhotoScene = true,
+            // 叠在静态壁纸上抠主体，动态壁纸在场时与贴图类同口径屏蔽
+            textureBased = true,
         ),
         EffectDef(
             LOCK_SP_BOKEH, EffectKind.LOCK_SPECIAL, EffectFamily.OPLUS, "effect_lock_sp_bokeh",

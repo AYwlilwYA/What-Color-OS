@@ -132,7 +132,7 @@ class EditCanvasAnchorContractTest {
     @Test
     fun nonSceneStyleFallsBackToEditDefault() {
         assertNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_TEXT))
-        assertNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_PORTRAIT))
+        assertNotNull(AodSceneCatalog.forStyle(AodStyleCatalog.ID_PORTRAIT))
         val s = defaults(EditSurface.LOCK)
         val ax = EditAnchorOverlay.defaultX()
         val ay = EditAnchorOverlay.defaultYOf(EditSurface.LOCK)
@@ -151,7 +151,7 @@ class EditCanvasAnchorContractTest {
         assertFalse("拖动起点不得直接取配置值", v.contains("startX = s.clockX"))
         assertTrue("拖动写回走 visualToConfig", body(v, "dragTo").contains("ClockLayout.visualToConfig"))
         assertTrue("手柄反算走 visualToConfig", body(v, "resizeClock").contains("ClockLayout.visualToConfig"))
-        assertTrue("边界钳位走 visualToConfig", body(v, "clampClock").contains("ClockLayout.visualToConfig"))
+        assertTrue("拖动在视觉坐标吸附", body(v, "dragTo").contains("ClockLayout.snapVisualCenter"))
     }
 
     /** 中心换算件本身必须逐轴走 configToVisual，缺省值取引擎件不写魔数。 */

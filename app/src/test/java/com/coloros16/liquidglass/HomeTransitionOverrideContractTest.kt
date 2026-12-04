@@ -134,7 +134,7 @@ class HomeTransitionOverrideContractTest {
     fun hookFallsBackToSeamWhenNotOverridden() {
         val b = body(hook(), "applyHomeTransition")
         assertTrue("必须有覆盖分支", b.contains("if (override != null)"))
-        assertTrue("否则走接缝配方", b.contains("SeamProfilePolicy.apply(edge, profile)"))
+        assertTrue("否则走接缝配方", b.contains("SeamProfilePolicy.apply(edge, profile"))
         assertTrue("必须逐边写回", b.contains("b.evaluator.setProfile(edge, profile)"))
     }
 

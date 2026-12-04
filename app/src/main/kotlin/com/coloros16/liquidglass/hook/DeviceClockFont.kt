@@ -21,9 +21,16 @@ object DeviceClockFont {
     /** 解压缓存文件名（落在调用方给的缓存目录）。 */
     private const val CACHE_PREFIX = "lg-clock-"
 
+    /** 字重变体缓存上限；超出清空重建，避免滑杆连拖时无限堆积。 */
+    private const val MAX_VARIANTS = 8
+
     @Volatile private var cached: Typeface? = null
 
+    @Volatile private var source: File? = null
+
     @Volatile private var resolved = false
+
+    private val variants = HashMap<Int, Typeface>()
 
     /**
      * 取设备时钟字型；[cacheDir] 用于存放从 APK 解出的字体文件。
@@ -40,24 +47,53 @@ object DeviceClockFont {
         }
     }
 
+    /**
+     * 取指定字重的设备时钟字型：可变字型按 wght 轴出实例。
+     *
+     * 非可变字型或建实例失败时退回默认实例，不阻断绘制。
+     */
+    fun obtain(cacheDir: File?, weight: Int): Typeface? {
+        if (weight <= 0) return obtain(cacheDir)
+        val file = resolveSource(cacheDir) ?: return obtain(cacheDir)
+        synchronized(this) {
+            variants[weight]?.let { return it }
+            val face = runCatching {
+                Typeface.Builder(file)
+                    .setFontVariationSettings("'wght' $weight")
+                    .build()
+            }.getOrNull()
+            if (face == null) return obtain(cacheDir)
+            if (variants.size >= MAX_VARIANTS) variants.clear()
+            variants[weight] = face
+            Lg.i(TAG, "device-font-variant wght=$weight")
+            return face
+        }
+    }
+
+    /** 已解析的字体文件；首次调用会触发候选解析。 */
+    private fun resolveSource(cacheDir: File?): File? {
+        obtain(cacheDir)
+        return source
+    }
+
     private fun resolve(cacheDir: File?): Typeface? {
         for (candidate in ClockFontCandidates.all()) {
             if (!ClockFontCandidates.usable(candidate)) continue
-            val face = runCatching { load(candidate, cacheDir) }.getOrNull()
-            if (face != null) {
-                Lg.i(TAG, "device-font-ready src=${candidate.path}")
-                return face
-            }
+            val file = runCatching { locate(candidate, cacheDir) }.getOrNull() ?: continue
+            val face = runCatching { Typeface.createFromFile(file) }.getOrNull() ?: continue
+            source = file
+            Lg.i(TAG, "device-font-ready src=${candidate.path}")
+            return face
         }
         Lg.i(TAG, "device-font-miss: 设备无可用时钟字型，退系统族")
         return null
     }
 
-    private fun load(candidate: ClockFontCandidate, cacheDir: File?): Typeface? {
+    /** 定位候选对应的可读字体文件：APK 内 asset 先解到缓存。 */
+    private fun locate(candidate: ClockFontCandidate, cacheDir: File?): File? {
         if (!candidate.fromApk) {
             val file = File(candidate.path)
-            if (!file.isFile || !file.canRead()) return null
-            return Typeface.createFromFile(file)
+            return file.takeIf { it.isFile && it.canRead() }
         }
         val apk = File(candidate.apkPath!!)
         if (!apk.isFile || !apk.canRead()) return null
@@ -66,7 +102,7 @@ object DeviceClockFont {
         if (!out.isFile || out.length() <= 0L) {
             if (!extract(apk, candidate.path, out)) return null
         }
-        return Typeface.createFromFile(out)
+        return out
     }
 
     /** 从 APK 解出单个 asset；失败清掉半成品避免下次误用。 */
@@ -91,7 +127,9 @@ object DeviceClockFont {
     fun reset() {
         synchronized(this) {
             cached = null
+            source = null
             resolved = false
+            variants.clear()
         }
     }
 }

@@ -176,6 +176,6 @@ class HandPaintBackdropContractTest {
         assertFalse(b.contains("postDelayed"))
         assertFalse(b.contains("Timer("))
         assertFalse(b.contains("while (true)"))
-        assertTrue("按 id 判重", b.contains("if (id == wallpaperId && wallpaper != null) return"))
+        assertTrue("按 id 判重", b.contains("lockKey != wallpaperId") && b.contains("homeWallpaperId"))
     }
 }

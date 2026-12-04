@@ -28,6 +28,7 @@ import com.coloros16.liquidglass.engine.TransitionEvaluator
 import com.coloros16.liquidglass.engine.TransitionProfile
 import com.coloros16.liquidglass.engine.effect.HomeMotion
 import com.coloros16.liquidglass.log.Lg
+import com.coloros16.liquidglass.ui.aod.AodForm
 import com.coloros16.liquidglass.ui.aod.AodSceneCatalog
 import com.coloros16.liquidglass.ui.aod.AodStyleCatalog
 import io.github.libxposed.api.XposedInterface
@@ -120,6 +121,7 @@ object AodHandoffHook {
     @Volatile private var revealReadAt = 0L
     @Volatile private var maskCenterX = MaskCenterPolicy.SCREEN_CENTER
     @Volatile private var maskCenterY = MaskCenterPolicy.SCREEN_CENTER
+    @Volatile private var maskFullForm: Boolean? = null
     @Volatile private var homeOverrideId: String? = null
     @Volatile private var homeOverrideMs = 0L
     @Volatile private var stopped = false
@@ -260,6 +262,7 @@ object AodHandoffHook {
         revealReadAt = 0L
         maskCenterX = MaskCenterPolicy.SCREEN_CENTER
         maskCenterY = MaskCenterPolicy.SCREEN_CENTER
+        maskFullForm = null
         homeOverrideId = null
         homeOverrideMs = 0L
         lastProgress = Float.NaN
@@ -366,6 +369,8 @@ object AodHandoffHook {
         val edge = currentEdge ?: return
         val b = bridge ?: return
         if (!refreshGate()) return
+        // V2 起播即自驱，不再需要系统泵停摆补播
+        if (com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.gateOpen()) return
         val token = selfTimeSerial.incrementAndGet()
         val handler = watchHandler() ?: run {
             logThrottled("aod-selftime-nolooper", "主线程Looper取不到，无帧边不补播 edge=$edge")
@@ -376,7 +381,7 @@ object AodHandoffHook {
                 if (token != selfTimeSerial.get()) return@postDelayed
                 if (currentEdge != edge) return@postDelayed
                 if (!refreshGate()) return@postDelayed
-                if (!PumpTakeoverPolicy.shouldSelfTime(edge, true, b.clock.pumpSawMovement())) {
+                if (!b.clock.pumpStalled() && !PumpTakeoverPolicy.shouldSelfTime(edge, true, b.clock.pumpSawMovement())) {
                     return@postDelayed
                 }
                 try {
@@ -554,6 +559,7 @@ object AodHandoffHook {
     /** 边变化通知舞台武装帧回调；舞台异常不影响进度记账（fail-open）。 */
     private fun notifyStageEdge(edge: TransitionEdge?) {
         try {
+            if (com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.dispatch(edge, "handoff")) return
             com.coloros16.liquidglass.hook.aod.AodStageHook.noteSystemEdge(edge)
         } catch (t: Throwable) {
             logThrottled("aod-stage-notify", "舞台通知失败 ${t.javaClass.simpleName} edge=$edge")
@@ -563,6 +569,8 @@ object AodHandoffHook {
     /** 门控开着且有有效边/进度时，把系统进度写进求值桥；每 500ms 打一条参数摘要。 */
     private fun feedBridge() {
         if (!refreshGate()) return
+        // V2 自驱时间轴：系统泵逐帧进度一律不读，避免两套时钟互抢
+        if (com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.gateOpen()) return
         val bridge = bridge ?: return
         val edge = currentEdge ?: return
         val progress = lastProgress
@@ -677,7 +685,7 @@ object AodHandoffHook {
                 profile.content.direction = override.content.direction
                 profile.content.slideFraction = override.content.slideFraction
             } else {
-                SeamProfilePolicy.apply(edge, profile)
+                SeamProfilePolicy.apply(edge, profile, fullForm = maskFullForm == true)
             }
             b.evaluator.setProfile(edge, profile)
         }
@@ -703,9 +711,20 @@ object AodHandoffHook {
      * 把样式声明的遮罩中心写进两条揭开边的配方，与预览侧同源。
      *
      * 样式关闭时回正中；中心未变则不写，避免逐帧改配方触发无谓重算。
+     * 全景形态的锁屏→息屏不裁圆，形态真变时重写该边配方。
      */
     private fun applyMaskCenter(b: TransitionBridge, styleId: String?) {
         val style = styleId?.let { AodStyleCatalog.find(it) }
+        val full = style?.form == AodForm.FULL
+        if (maskFullForm != full) {
+            maskFullForm = full
+            SeamProfilePolicy.apply(
+                TransitionEdge.LOCK_TO_AOD,
+                b.evaluator.profileOf(TransitionEdge.LOCK_TO_AOD),
+                fullForm = full,
+            )
+            Lg.i(TAG, "aod-mask-full form=${if (full) "FULL" else "PARTIAL"} style=${styleId ?: "-"}")
+        }
         val center = FloatArray(2)
         MaskCenterPolicy.resolve(
             style?.maskCenterX ?: MaskCenterPolicy.SCREEN_CENTER,

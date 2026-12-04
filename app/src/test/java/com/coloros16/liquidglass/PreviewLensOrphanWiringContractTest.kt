@@ -70,7 +70,7 @@ class PreviewLensOrphanWiringContractTest {
         val b = body("drawBlurClearLayer")
         // 缩放统一走取值件：静止/边内取引擎分层，落位补间期取补间值
         assertTrue("必须传壁纸缩放", b.contains("wallpaperZoom()"))
-        assertTrue("取值件静止态仍读引擎分层", body("wallpaperZoom").contains("return layers.wallpaperScale"))
+        assertTrue("取值件静止态仍读引擎分层", body("wallpaperZoom").contains("WallpaperZoomSettle.edgeZoom(effEdge, effT, layers.wallpaperScale)"))
         assertTrue("必须有诊断日志", b.contains("logBlurClear("))
     }
 

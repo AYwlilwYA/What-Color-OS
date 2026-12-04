@@ -92,6 +92,8 @@ object EditChromePainter {
         density: Float,
         fill: Paint,
         stroke: Paint,
+        width: Float,
+        height: Float,
     ) {
         if (density <= 0f || rect.width() <= 0f || rect.height() <= 0f) return
         val r = HANDLE_HALF_DP * density
@@ -103,17 +105,22 @@ object EditChromePainter {
             canvas.drawRect(fx - r, fy - r, fx + r, fy + r, stroke)
         }
         val hookR = HOOK_RADIUS_DP * density
-        val hx = rect.right + hookR * HOOK_OFFSET_RATIO
-        val hy = rect.bottom + hookR * HOOK_OFFSET_RATIO
+        val hx = hookCenter(rect.right, width, density)
+        val hy = hookCenter(rect.bottom, height, density)
         canvas.drawCircle(hx, hy, hookR, fill)
         canvas.drawCircle(hx, hy, hookR, stroke)
     }
 
     /** 手柄命中：与 [drawClockHandles] 的钩心同一口径，画在哪就命中哪。 */
-    fun nearHook(x: Float, y: Float, rect: RectF, density: Float): Boolean {
-        val pad = HOOK_CENTER_PAD_DP * density
+    fun nearHook(x: Float, y: Float, rect: RectF, density: Float, width: Float, height: Float): Boolean {
+        if (rect.isEmpty) return false
         val r = HANDLE_HIT_DP * density
-        return kotlin.math.abs(x - (rect.right + pad)) <= r &&
-            kotlin.math.abs(y - (rect.bottom + pad)) <= r
+        return kotlin.math.abs(x - hookCenter(rect.right, width, density)) <= r &&
+            kotlin.math.abs(y - hookCenter(rect.bottom, height, density)) <= r
+    }
+
+    private fun hookCenter(edge: Float, extent: Float, density: Float): Float {
+        val inset = (HOOK_RADIUS_DP * density).coerceAtMost(extent / 2f)
+        return (edge + HOOK_CENTER_PAD_DP * density).coerceIn(inset, extent - inset)
     }
 }

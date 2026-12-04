@@ -193,7 +193,7 @@ class HomeTransitionWiringContractTest {
         assertTrue("时长走共用件", catalog.contains("HomeTransitionOverride.durationMs(edge, settings)"))
         assertTrue("覆盖有效才用", catalog.contains("if (override > 0L) return override"))
         assertTrue("不接管回落样式真值", catalog.contains("return durationOf(styleId, edge)"))
-        assertTrue("控制器必须传 settings", controller.contains("AodSceneCatalog.durationOf(draftId, edge, effects)"))
+        assertTrue("控制器必须传 settings", controller.contains("AodSceneCatalog.previewDurationOf(draftId, edge, effects)"))
         val s = EffectSettings()
         assertEquals("默认交回原时长", 0L, HomeTransitionOverride.durationMs(TransitionEdge.LOCK_TO_HOME, s))
         s.homeTransition = EffectCatalog.HOME_TRANSITION_CROSSFADE
@@ -239,7 +239,7 @@ class HomeTransitionWiringContractTest {
     /** 控制器必须把选项与时长都喂给预览（漏一个就是半接）。 */
     @Test
     fun controllerFeedsBothFields() {
-        assertTrue("喂选项", controller.contains("preview.homeTransition = effects.homeTransition"))
+        assertTrue("喂选项", controller.contains("preview.homeTransition = resolved.homeTransition.effectiveId"))
         assertTrue(
             "喂时长",
             controller.contains("preview.homeTransitionDurationMs ="),
@@ -265,7 +265,7 @@ class HomeTransitionWiringContractTest {
     /** 播放日志必须带实际时长，否则半接状态看不见。 */
     @Test
     fun playLogCarriesDuration() {
-        assertTrue("play 日志必须带 dur", controller.contains("play edge=\$edge target=\$target delay=\$startDelay dur=\$edgeMs"))
+        assertTrue("play 日志必须带 dur", controller.contains("play edge=\$edge target=\$target delay=\$delay dur=\$edgeMs"))
     }
 
     /** ★不得删用户可见选项：需求 :724 是用户自己写的清单，下架比接上更违背令。 */

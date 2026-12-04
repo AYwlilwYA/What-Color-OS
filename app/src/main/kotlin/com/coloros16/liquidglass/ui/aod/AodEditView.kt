@@ -18,9 +18,11 @@ import android.view.View
 import android.view.ViewConfiguration
 import com.coloros16.liquidglass.R
 import com.coloros16.liquidglass.engine.SCREEN_ASPECT
+import com.coloros16.liquidglass.engine.ClockPerspective
 import com.coloros16.liquidglass.engine.edit.ClockFonts
 import com.coloros16.liquidglass.engine.edit.ClockInfo
 import com.coloros16.liquidglass.engine.edit.ClockLayout
+import com.coloros16.liquidglass.engine.edit.ClockText
 import com.coloros16.liquidglass.engine.edit.EditAnchorOverlay
 import com.coloros16.liquidglass.engine.edit.EditAxis
 import com.coloros16.liquidglass.engine.edit.EditLayoutSolver
@@ -246,39 +248,26 @@ class AodEditView @JvmOverloads constructor(
             typefaceOf(s), dateTypeface(), s.clock.letterSpacing, s.clock.info,
             clockPaint, subPaint, clockBounds, EditChromePainter.CLOCK_PAD_DP * density,
             s.clockStretchX, s.clockStretchY,
+            tilt = ClockPerspective.Tilt(s.clockTiltX, s.clockTiltY, s.clockPerspective),
         )
     }
 
     /** 编辑页时钟走真实时间，与预览同源。 */
-    private fun timeText(): String {
-        val now = java.time.LocalDateTime.now()
-        return if (android.text.format.DateFormat.is24HourFormat(context)) {
-            String.format("%02d:%02d", now.hour, now.minute)
-        } else {
-            val hour = now.hour % 12
-            String.format("%d:%02d", if (hour == 0) 12 else hour, now.minute)
-        }
-    }
+    private fun timeText(): String = ClockText.time(
+        java.time.LocalDateTime.now(),
+        android.text.format.DateFormat.is24HourFormat(context),
+    )
 
-    private fun dateText(): String {
-        val now = java.time.LocalDateTime.now()
-        val weekday = when (now.dayOfWeek.value) {
-            1 -> "周一"
-            2 -> "周二"
-            3 -> "周三"
-            4 -> "周四"
-            5 -> "周五"
-            6 -> "周六"
-            else -> "周日"
-        }
-        return "${now.monthValue}月${now.dayOfMonth}日 $weekday"
-    }
+    private fun dateText(): String = ClockText.date(java.time.LocalDateTime.now())
 
     private fun drawWidgets(canvas: Canvas, s: LockLayoutSettings, w: Float, h: Float) {
         for (widget in s.widgets()) {
             if (!widget.enabled) continue
             val rect = widgetRect(widget, w, h)
-            WidgetPlatePainter.draw(canvas, rect, widgetName(widget.typeId), density, platePaint, strokePaint, widgetTextPaint)
+            WidgetPlatePainter.draw(
+                canvas, rect, widgetName(widget.typeId), density, platePaint, strokePaint, widgetTextPaint,
+                WidgetFacePreview.faceOf(context, widget.typeId),
+            )
         }
     }
 
@@ -306,7 +295,7 @@ class AodEditView @JvmOverloads constructor(
         }
         EditChromePainter.drawSelection(canvas, rect, selection == Selection.PILL, density, selectPaint)
         if (selection == Selection.CLOCK) {
-            EditChromePainter.drawClockHandles(canvas, rect, density, handlePaint, handleStroke)
+            EditChromePainter.drawClockHandles(canvas, rect, density, handlePaint, handleStroke, width.toFloat(), height.toFloat())
         }
     }
 
@@ -367,8 +356,6 @@ class AodEditView @JvmOverloads constructor(
                 guideY = -1f
                 target = null
                 targetId = null
-                // 存量配置可能带着超框拉伸进来，手柄那时已经不在可点范围，先收一次再判命中
-                ensureStretchFits(s)
                 if (selection == Selection.CLOCK && nearClockHandle(x, y)) {
                     resizing = true
                     target = Kind.CLOCK
@@ -429,7 +416,7 @@ class AodEditView @JvmOverloads constructor(
                     handler.removeCallbacks(holdPill)
                 }
                 if (resizing) {
-                    resizeClock(s, dx, dy)
+                    if (moved) resizeClock(s, dx, dy)
                     invalidate()
                     return true
                 }
@@ -445,16 +432,16 @@ class AodEditView @JvmOverloads constructor(
                 handler.removeCallbacks(holdPill)
                 val w = width.toFloat()
                 val h = height.toFloat()
-                val edited = resizing || (armed && moved)
-                if (resizing) {
+                val wasResizing = resizing
+                val edited = moved && (resizing || armed)
+                if (resizing && moved && event.actionMasked == MotionEvent.ACTION_UP) {
                     resizeClock(s, event.x - downX, event.y - downY)
-                    clampClock(s)
                 }
                 resizing = false
                 armed = false
                 guideX = -1f
                 guideY = -1f
-                val tapped = !moved && !holdFired && event.actionMasked == MotionEvent.ACTION_UP
+                val tapped = !wasResizing && !moved && !holdFired && event.actionMasked == MotionEvent.ACTION_UP
                 when {
                     edited -> listener?.onLayoutEdited()
                     tapped && target == Kind.CLOCK -> listener?.onClockTapped()
@@ -510,14 +497,14 @@ class AodEditView @JvmOverloads constructor(
                 } else {
                     clampVisualCenter(ny, clockBounds.height() / 2f, h)
                 }
-                val cx = ClockLayout.visualToConfig(vx, anchorX(), EditAnchorOverlay.defaultX())
-                val cy = ClockLayout.visualToConfig(
-                    vy, anchorY(), EditAnchorOverlay.defaultYOf(surface),
+                val result = ClockLayout.snapVisualCenter(
+                    vx, vy, surface, s.snapEnabled,
+                    fitsX = { clampVisualCenter(it, clockBounds.width() / 2f, w) == it },
+                    fitsY = { clampVisualCenter(it, clockBounds.height() / 2f, h) == it },
                 )
-                val result = if (s.snapEnabled) {
-                    s.moveClock(cx, cy)
-                } else {
-                    s.moveClock(cx, cy, 0f)
+                s.clockX = ClockLayout.visualToConfig(result.x, anchorX(), EditAnchorOverlay.defaultX())
+                if (surface.axis == EditAxis.FREE) {
+                    s.clockY = ClockLayout.visualToConfig(result.y, anchorY(), EditAnchorOverlay.defaultYOf(surface))
                 }
                 guideX = result.guideXPosition
                 guideY = result.guideYPosition
@@ -565,9 +552,12 @@ class AodEditView @JvmOverloads constructor(
         s.clockStretchY = next[1]
         drawClockOffscreen(s, w, h)
         // 框超出画布时钩心会被推到屏幕外，手柄是唯一收窄入口 ⇒ 拉过头就拉不回来。
+        val hookPad = EditChromePainter.HOOK_CENTER_PAD_DP * density
         val fit = ClockLayout.fitStretch(
             s.clockStretchX, s.clockStretchY, clockBounds.width(), clockBounds.height(),
-            2f * EditChromePainter.CLOCK_PAD_DP * density, w, h,
+            2f * EditChromePainter.CLOCK_PAD_DP * density,
+            maxOf(resizeAnchorHalfW * 2f, w - hookPad - resizeAnchorLeft),
+            maxOf(resizeAnchorHalfH * 2f, h - hookPad - resizeAnchorTop),
         )
         if (fit[0] != s.clockStretchX || fit[1] != s.clockStretchY) {
             s.clockStretchX = fit[0]
@@ -611,12 +601,17 @@ class AodEditView @JvmOverloads constructor(
             letterSpacing = s.clock.letterSpacing
             textScaleX = s.clockStretchX
         }
-        val halfW = probe.measureText(timeText()) / 2f + EditChromePainter.CLOCK_PAD_DP * density
+        val textW = probe.measureText(timeText())
+        val halfW = textW / 2f + EditChromePainter.CLOCK_PAD_DP * density
         val halfH = size * ClockGlyphPainter.BOUNDS_HALF_HEIGHT_RATIO * s.clockStretchY
         val center = clockCenterPx(s, w, h)
         val cx = center.first
         val cy = center.second
-        clockBounds.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+        val box = ClockPerspective.bounds(
+            cx, cy, halfW, halfH, textW, size * 2f,
+            ClockPerspective.Tilt(s.clockTiltX, s.clockTiltY, s.clockPerspective),
+        )
+        clockBounds.set(box[0], box[1], box[2], box[3])
     }
 
     /** 时钟放大上限：按整串时间宽度换算（与真机同一套 [ClockLayout]）。 */
@@ -626,22 +621,6 @@ class AodEditView @JvmOverloads constructor(
         val drawn = clockBounds.width() - 2f * EditChromePainter.CLOCK_PAD_DP * density
         if (w <= 0f || current <= 0f || drawn <= 0f) return LockLayoutSettings.MAX_CLOCK_SCALE
         return ClockLayout.fitScale(drawn, current, w * (1f - 2f * clockEdgeMargin))
-    }
-
-    /** 边界钳位按实际绘制中心做，再换算回配置值；直接钳配置值会让左上锚点漂。 */
-    private fun clampClock(s: LockLayoutSettings) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
-        val center = clockCenterPx(s, w, h)
-        val vx = clampVisualCenter(center.first / w, clockBounds.width() / 2f, w)
-        s.clockX = ClockLayout.visualToConfig(vx, anchorX(), EditAnchorOverlay.defaultX())
-        if (surface.axis == EditAxis.FREE) {
-            val vy = clampVisualCenter(center.second / h, clockBounds.height() / 2f, h)
-            s.clockY = ClockLayout.visualToConfig(
-                vy, anchorY(), EditAnchorOverlay.defaultYOf(surface),
-            )
-        }
     }
 
     /**
@@ -685,22 +664,6 @@ class AodEditView @JvmOverloads constructor(
         return if (half * 2f >= 1f) 0.5f else value.coerceIn(half, 1f - half)
     }
 
-    /** 框超出画布时按比例收拉伸并落盘：手柄是唯一收窄入口，超框即不可达。 */
-    private fun ensureStretchFits(s: LockLayoutSettings) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f || clockBounds.width() <= 0f) return
-        val fit = ClockLayout.fitStretch(
-            s.clockStretchX, s.clockStretchY, clockBounds.width(), clockBounds.height(),
-            2f * EditChromePainter.CLOCK_PAD_DP * density, w, h,
-        )
-        if (fit[0] == s.clockStretchX && fit[1] == s.clockStretchY) return
-        s.clockStretchX = fit[0]
-        s.clockStretchY = fit[1]
-        drawClockOffscreen(s, w, h)
-        listener?.onLayoutEdited()
-    }
-
     private fun nearClockHandle(x: Float, y: Float): Boolean =
-        EditChromePainter.nearHook(x, y, clockBounds, density)
+        EditChromePainter.nearHook(x, y, clockBounds, density, width.toFloat(), height.toFloat())
 }

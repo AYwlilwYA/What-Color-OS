@@ -11,13 +11,20 @@ import com.coloros16.liquidglass.engine.OverlaySlot
 import com.coloros16.liquidglass.engine.SingleFlightPending
 import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.effect.EffectTextureCatalog
+import com.coloros16.liquidglass.engine.effect.LiquidEffectMath
 import com.coloros16.liquidglass.engine.effect.EffectTextureSpec
+import com.coloros16.liquidglass.engine.effect.SubjectMask
 import com.coloros16.liquidglass.hook.HookAssetSource
 import com.coloros16.liquidglass.hook.RuntimeWorkPolicy
 import com.coloros16.liquidglass.log.Lg
+import com.coloros16.liquidglass.ui.aod.AiunitMattingSource
 import com.coloros16.liquidglass.ui.aod.AodBitmap
 import com.coloros16.liquidglass.ui.aod.EffectTextureRenderer
+import com.coloros16.liquidglass.ui.aod.FlashCardEffectRenderer
+import com.coloros16.liquidglass.ui.aod.LiquidEffectRenderer
+import com.coloros16.liquidglass.ui.aod.RasterEffectRenderer
 import com.coloros16.liquidglass.ui.aod.MeizuGlassRenderer
+import com.coloros16.liquidglass.ui.aod.SubjectMaskProvider
 import com.coloros16.liquidglass.ui.aod.TiltShiftRenderer
 import io.github.libxposed.api.XposedInterface
 import java.util.concurrent.ConcurrentHashMap
@@ -35,7 +42,7 @@ object AodEffectOverlay {
     private const val TAG = "LgAodEffect"
     private const val THROTTLE_MS = 2000L
     private const val BLUR_RADIUS_PX = 18f
-    private const val FOG_GRAY_PATH = "effect/meizu/fog.png"
+    private const val MASK_RETRY_MS = 60_000L
 
     private val throttleAt = ConcurrentHashMap<String, Long>()
     private val worker = RuntimeWorkPolicy.executor("lg-aod-effect")
@@ -47,15 +54,23 @@ object AodEffectOverlay {
 
     @Volatile private var api: XposedInterface? = null
 
+    /** 液态掩码失败退避：同一张底图一分钟内不再重跑抠图。 */
+    @Volatile private var liquidMaskFailKey: String? = null
+
+    @Volatile private var liquidMaskFailAt = 0L
+
     /** 在途构建期间收到的新请求；构建收尾时补做一次，避免换档被静默丢弃。 */
     private class Pending(
         val key: String,
         val effectId: String?,
         val specialId: String?,
         val intensity: Float,
+        val wallBlur: Float,
         val wall: Bitmap?,
         val w: Int,
         val h: Int,
+        val rasterB: Bitmap?,
+        val specialIntensity: Float,
         val onReady: () -> Unit,
     )
 
@@ -86,8 +101,11 @@ object AodEffectOverlay {
         wall: Bitmap?,
         widthPx: Int,
         heightPx: Int,
+        rasterSourceB: Bitmap? = null,
+        specialIntensity: Float = intensity,
+        wallBlur: Float = 0f,
     ): Bitmap? {
-        val want = keyOf(effectId, specialId, intensity, wall, widthPx, heightPx)
+        val want = keyOf(effectId, specialId, intensity, specialIntensity, wall, widthPx, heightPx, rasterSourceB, wallBlur)
         val current = overlay
         val key = overlayKey
         if (!OverlaySlot.usable(key, want, current != null, current?.isRecycled == true)) return null
@@ -106,14 +124,24 @@ object AodEffectOverlay {
         wall: Bitmap?,
         widthPx: Int,
         heightPx: Int,
+        rasterSourceB: Bitmap? = null,
+        specialIntensity: Float = intensity,
+        wallBlur: Float = 0f,
         onReady: () -> Unit,
     ): Boolean {
         val kind = MeizuGlassRenderer.kindOf(effectId)
         val spec = EffectTextureCatalog.find(effectId)
         val blurred = effectId == EffectCatalog.LOCK_WP_BLUR
-        val depth = specialId == EffectCatalog.LOCK_SP_BOKEH
-        if (kind == null && spec == null && !blurred && !depth) {
-            if (effectId != null && effectId != EffectCatalog.LOCK_WP_NONE) {
+        val liquid = specialId == EffectCatalog.LOCK_SP_LIQUID
+        val raster = specialId == EffectCatalog.LOCK_SP_LENTICULAR
+        val flashStyle = flashStyleOf(specialId)
+        if (kind == null && spec == null && !blurred && !liquid && !raster && flashStyle == 0) {
+            val wpActive = effectId != null && effectId != EffectCatalog.LOCK_WP_NONE
+            // 景深主体层走 AodSubjectOverlay，其余特殊效果仍要留无画法诊断
+            val spActive = specialId != null && specialId != EffectCatalog.LOCK_SP_NONE &&
+                specialId != EffectCatalog.LOCK_SP_BOKEH &&
+                specialId != EffectCatalog.LOCK_SP_DEPTH_3D
+            if (wpActive || spActive) {
                 logThrottled("effect-nokind", "该效果无可用画法 id=$effectId sp=$specialId")
             }
             clear()
@@ -123,18 +151,20 @@ object AodEffectOverlay {
             logThrottled("effect-nosize", "尺寸未就绪 ${widthPx}x$heightPx")
             return false
         }
-        if (kind != null || blurred || depth) {
+        if (kind != null || blurred || liquid || raster || flashStyle != 0) {
             if (wall == null) {
                 logThrottled("effect-nowall", "无底图，该类效果需要底图 id=$effectId sp=$specialId")
                 clear()
                 return false
             }
         }
-        val key = keyOf(effectId, specialId, intensity, wall, widthPx, heightPx)
+        val key = keyOf(effectId, specialId, intensity, specialIntensity, wall, widthPx, heightPx, rasterSourceB, wallBlur)
         val slot = overlay
         if (OverlaySlot.skipRebuild(overlayKey, key, slot != null, slot?.isRecycled == true)) return false
         if (!loading.compareAndSet(false, true)) {
-            pending.offer(Pending(key, effectId, specialId, intensity, wall, widthPx, heightPx, onReady))
+            pending.offer(
+                Pending(key, effectId, specialId, intensity, wallBlur, wall, widthPx, heightPx, rasterSourceB, specialIntensity, onReady),
+            )
             logThrottled("effect-busy", "已有构建在途，登记待办 id=$effectId")
             return false
         }
@@ -154,7 +184,7 @@ object AodEffectOverlay {
         Lg.i(
             TAG,
             "effect-build id=$effectId sp=$specialId k=$kind tex=${spec != null} " +
-                "wall=${wall != null} i=$intensity src=${widthPx}x$heightPx out=${size[0]}x${size[1]}",
+                "wall=${wall != null} i=$intensity spI=$specialIntensity blur=$wallBlur src=${widthPx}x$heightPx out=${size[0]}x${size[1]}",
         )
         val accepted = RuntimeWorkPolicy.guarded({ error ->
             loading.set(false)
@@ -162,7 +192,11 @@ object AodEffectOverlay {
         }) {
             worker.execute {
                 val built = try {
-                    render(assets, effectId, kind, spec, blurred, depth, intensity, wall, size[0], size[1])
+                    render(
+                        assets, effectId, kind, spec, blurred, liquid, raster, flashStyle, intensity,
+                        wall, size[0], size[1], specialIntensity = specialIntensity, rasterSourceB = rasterSourceB,
+                        wallBlur = wallBlur,
+                    )
                 } catch (t: Throwable) {
                     Lg.w(TAG, "effect-render-fail ${t.javaClass.simpleName}: ${t.message}")
                     null
@@ -184,6 +218,48 @@ object AodEffectOverlay {
     }
 
     /**
+     * 同步构建一张指定尺寸的效果层（壁纸表面用）。
+     *
+     * 与 [request] 同一套分派，但不上舞台槽位、不做单飞：调用方在自己的 worker 上跑，
+     * 尺寸由调用方给（壁纸表面按原始分辨率，不走舞台降采样）。
+     */
+    fun renderForSurface(
+        effectId: String?,
+        specialId: String?,
+        intensity: Float,
+        wall: Bitmap,
+        widthPx: Int,
+        heightPx: Int,
+        rasterProgress: Float = 0f,
+        rasterProgressA: Float = rasterProgress,
+        rasterDirection: Float = 0f,
+        rasterLowQuality: Boolean = false,
+        rasterSourceB: Bitmap? = null,
+        specialIntensity: Float = intensity,
+        liquidTime: Float = 0f,
+        liquidDisplacement: LiquidEffectMath.Field? = null,
+        flashSensorX: Float = 0f,
+        flashSensorY: Float = 0f,
+        wallBlur: Float = 0f,
+    ): Bitmap? {
+        if (widthPx <= 0 || heightPx <= 0) return null
+        val kind = MeizuGlassRenderer.kindOf(effectId)
+        val spec = EffectTextureCatalog.find(effectId)
+        val blurred = effectId == EffectCatalog.LOCK_WP_BLUR
+        val liquid = specialId == EffectCatalog.LOCK_SP_LIQUID
+        val raster = specialId == EffectCatalog.LOCK_SP_LENTICULAR
+        val flashStyle = flashStyleOf(specialId)
+        if (kind == null && spec == null && !blurred && !liquid && !raster && flashStyle == 0) return null
+        val a = api ?: return null
+        val assets = HookAssetSource.open(a) ?: return null
+        return render(
+            assets, effectId, kind, spec, blurred, liquid, raster, flashStyle, intensity, wall,
+            widthPx, heightPx, rasterProgress, rasterProgressA, rasterDirection, rasterLowQuality,
+            rasterSourceB, specialIntensity, liquidTime, liquidDisplacement, flashSensorX, flashSensorY, wallBlur,
+        )
+    }
+
+    /**
      * 补做在途期间登记的最后一次请求。
      *
      * 只留最后一次：中间档已被更新的取代，补做也是白画。
@@ -197,12 +273,16 @@ object AodEffectOverlay {
             return
         }
         Lg.i(TAG, "effect-pending id=${next.effectId} src=${next.w}x${next.h}")
-        request(next.effectId, next.specialId, next.intensity, next.wall, next.w, next.h, next.onReady)
+        request(
+            next.effectId, next.specialId, next.intensity, next.wall, next.w, next.h,
+            next.rasterB, specialIntensity = next.specialIntensity, wallBlur = next.wallBlur, onReady = next.onReady,
+        )
     }
 
     /**
-     * 四类分派与预览逐条同序：魅族玻璃 > 贴图折射 > 景深 > 模糊。
+     * 壁纸效果先出底，特殊效果再压上去，双槽选中时两层都画。
      *
+     * 景深主体层走 [AodSubjectOverlay]，不在此列（它要压在时钟之上）。
      * 贴图档有壁纸底时先按需糊底再折射、再叠玻璃染色；无底图只叠染色那一半。
      * 中间位图用完即回收，入参壁纸由持有方管理不在此回收。
      */
@@ -212,32 +292,56 @@ object AodEffectOverlay {
         kind: Int?,
         spec: EffectTextureSpec?,
         blurred: Boolean,
-        depth: Boolean,
+        liquid: Boolean,
+        raster: Boolean,
+        flashStyle: Int,
         intensity: Float,
         wall: Bitmap?,
         widthPx: Int,
         heightPx: Int,
+        rasterProgress: Float = 0f,
+        rasterProgressA: Float = rasterProgress,
+        rasterDirection: Float = 0f,
+        rasterLowQuality: Boolean = false,
+        rasterSourceB: Bitmap? = null,
+        specialIntensity: Float = intensity,
+        liquidTime: Float = 0f,
+        liquidDisplacement: LiquidEffectMath.Field? = null,
+        flashSensorX: Float = 0f,
+        flashSensorY: Float = 0f,
+        wallBlur: Float = 0f,
     ): Bitmap? {
-        if (kind != null) return renderMeizu(assets, kind, intensity, wall, widthPx, heightPx)
-        if (spec != null) return renderTexture(assets, spec, wall, widthPx, heightPx)
-        if (wall == null) return null
-        val base = Bitmap.createScaledBitmap(wall, widthPx, heightPx, true)
-        val out = when {
-            depth -> TiltShiftRenderer.render(base, widthPx, heightPx)
-            blurred -> TiltShiftRenderer.blurred(base, BLUR_RADIUS_PX)
+        val specialActive = liquid || raster || flashStyle != 0
+        val wallBase: Bitmap? = when {
+            kind != null -> renderMeizu(kind, intensity, wall, widthPx, heightPx)
+            spec != null -> renderTexture(assets, spec, wall, widthPx, heightPx, wallBlur)
+            blurred && wall != null -> {
+                val base = Bitmap.createScaledBitmap(wall, widthPx, heightPx, true)
+                val out = TiltShiftRenderer.blurred(base, BLUR_RADIUS_PX)
+                if (out !== base && base !== wall) base.recycle()
+                out
+            }
+            specialActive -> wall
             else -> null
         }
-        if (out == null) {
-            if (base !== wall) base.recycle()
-            return null
+        if (!specialActive) return wallBase
+        val source = wallBase ?: return null
+        val out = when {
+            liquid -> renderLiquid(source, specialIntensity, widthPx, heightPx, liquidTime, liquidDisplacement)
+            raster -> renderRaster(
+                source, specialIntensity, widthPx, heightPx,
+                rasterProgress, rasterProgressA, rasterDirection, rasterLowQuality, rasterSourceB,
+            )
+            else -> renderFlash(
+                source, flashStyle, specialIntensity, widthPx, heightPx, flashSensorX, flashSensorY,
+            )
         }
-        if (out !== base && base !== wall) base.recycle()
+        if (wallBase !== wall) wallBase.recycle()
         return out
     }
 
-    /** 魅族三档：雾花取灰度图当位移场，其余两档只用壁纸本身。 */
+    /** 魅族三档：雾花用程序化位移场与遮罩，其余两档只用壁纸本身。 */
     private fun renderMeizu(
-        assets: android.content.res.AssetManager,
         kind: Int,
         intensity: Float,
         wall: Bitmap?,
@@ -246,16 +350,11 @@ object AodEffectOverlay {
     ): Bitmap? {
         if (wall == null) return null
         val base = Bitmap.createScaledBitmap(wall, widthPx, heightPx, true)
-        val gray = if (kind == MeizuGlassRenderer.FOG) {
-            EffectTextureRenderer.decode(assets, FOG_GRAY_PATH)
-        } else {
-            null
+        val fog = if (kind == MeizuGlassRenderer.FOG) MeizuGlassRenderer.fogTextures() else null
+        if (kind == MeizuGlassRenderer.FOG && fog == null) {
+            logThrottled("effect-fog-nogray", "雾花位移场生成失败，回退整图折射")
         }
-        if (kind == MeizuGlassRenderer.FOG && gray == null) {
-            logThrottled("effect-fog-nogray", "雾花灰度图缺失，回退程序化磨砂")
-        }
-        val out = MeizuGlassRenderer.render(base, kind, widthPx, heightPx, intensity, gray, gray)
-        gray?.recycle()
+        val out = MeizuGlassRenderer.render(base, kind, widthPx, heightPx, intensity, fog?.first, fog?.second)
         if (base !== wall) base.recycle()
         if (out == null) logThrottled("effect-meizu-fail", "魅族玻璃渲染不可用 kind=$kind")
         return out
@@ -268,6 +367,7 @@ object AodEffectOverlay {
         wall: Bitmap?,
         widthPx: Int,
         heightPx: Int,
+        blurAmount: Float,
     ): Bitmap? {
         val source = EffectTextureRenderer.decode(assets, spec.texturePath)
         if (source == null) {
@@ -277,24 +377,149 @@ object AodEffectOverlay {
         try {
             if (wall == null) {
                 logThrottled("effect-tex-nowall", "贴图档无底图，只叠玻璃染色 id=${spec.effectId}")
-                return EffectTextureRenderer.render(source, spec, widthPx, heightPx, blurred = false)
+                return EffectTextureRenderer.render(
+                    source, spec, widthPx, heightPx,
+                    blurred = EffectTextureCatalog.usesBlurVariant(spec, blurAmount),
+                )
             }
             val base = Bitmap.createScaledBitmap(wall, widthPx, heightPx, true)
-            val backdrop = if (EffectTextureCatalog.needsBlur(spec, false)) {
-                AodBitmap.blur(base, spec.blurStep, spec.blurRadius)
+            val backdrop = if (EffectTextureCatalog.needsBlurAt(spec, blurAmount)) {
+                AodBitmap.blurGaussian(
+                    base,
+                    EffectTextureCatalog.blurStep(spec, blurAmount),
+                    EffectTextureCatalog.blurRadius(spec, blurAmount),
+                    widthPx.toFloat() / wall.width,
+                )
             } else {
                 base
             }
-            val refracted = EffectTextureRenderer.refract(backdrop, source, spec, widthPx, heightPx, false)
-            val glass = EffectTextureRenderer.render(source, spec, widthPx, heightPx, false)
-            EffectTextureRenderer.draw(Canvas(refracted), glass, widthPx.toFloat(), heightPx.toFloat())
-            glass.recycle()
+            val out = EffectTextureRenderer.compose(
+                backdrop, source, spec, widthPx, heightPx,
+                EffectTextureCatalog.usesBlurVariant(spec, blurAmount),
+            )
             if (backdrop !== base && backdrop !== wall) backdrop.recycle()
-            if (base !== wall && base !== refracted) base.recycle()
-            return refracted
+            if (base !== wall) base.recycle()
+            return out
         } finally {
             source.recycle()
         }
+    }
+
+    /** 液态档：焦散位移 + 高光，强度由滑杆折算（0 为原图）；可选触摸位移场。 */
+    private fun renderLiquid(
+        wall: Bitmap,
+        intensity: Float,
+        widthPx: Int,
+        heightPx: Int,
+        timeSeconds: Float,
+        displacement: LiquidEffectMath.Field?,
+    ): Bitmap? {
+        val out = LiquidEffectRenderer.render(
+            wall, widthPx, heightPx, intensity,
+            timeSeconds = timeSeconds,
+            mask = liquidMask(wall, widthPx, heightPx),
+            displacement = displacement,
+        )
+        if (out == null) logThrottled("effect-liquid-fail", "液态渲染不可用")
+        return out
+    }
+
+    /**
+     * 液态效果区掩码：与原版 area=2 同口径，取主体抠图灰度图（r=g）。
+     *
+     * 抠图缺失时按整屏生效（与原版无掩码路径一致），并留一条诊断；
+     * 失败按底图身份退避一分钟，避免每次换档都重跑 AI 推理。
+     */
+    private fun liquidMask(wall: Bitmap, widthPx: Int, heightPx: Int): SubjectMask? {
+        if (!SubjectMaskProvider.installed()) {
+            AiunitMattingSource.ensureInstalled(Lg.processContext())
+        }
+        if (!SubjectMaskProvider.installed()) {
+            logThrottled("effect-liquid-nomask", "掩码来源未接入，液态按整屏生效")
+            return null
+        }
+        val key = "${System.identityHashCode(wall)}:${wall.width}x${wall.height}:${widthPx}x$heightPx"
+        if (key == liquidMaskFailKey && SystemClock.uptimeMillis() - liquidMaskFailAt < MASK_RETRY_MS) return null
+        return try {
+            val mask = SubjectMaskProvider.maskFor(wall, widthPx, heightPx)
+            if (mask == null) {
+                liquidMaskFailKey = key
+                liquidMaskFailAt = SystemClock.uptimeMillis()
+                logThrottled("effect-liquid-mask-null", "抠图未产出掩码，液态按整屏生效")
+            } else {
+                liquidMaskFailKey = null
+                logThrottled(
+                    "effect-liquid-mask",
+                    "掩码 ${mask.width}x${mask.height} coverage=${"%.3f".format(mask.coverage())}",
+                )
+            }
+            mask
+        } catch (t: Throwable) {
+            liquidMaskFailKey = key
+            liquidMaskFailAt = SystemClock.uptimeMillis()
+            Lg.w(TAG, "effect-liquid-mask-fail ${t.javaClass.simpleName}: ${t.message}")
+            null
+        }
+    }
+
+    /** 闪卡静态帧：按样式分派到对应渲染器。 */
+    private fun renderFlash(
+        wall: Bitmap,
+        style: Int,
+        intensity: Float,
+        widthPx: Int,
+        heightPx: Int,
+        sensorX: Float = 0f,
+        sensorY: Float = 0f,
+    ): Bitmap? {
+        val out = when (style) {
+            2 -> FlashCardEffectRenderer.renderD2(
+                wall, widthPx, heightPx, intensity, sensorX = sensorX, sensorY = sensorY,
+            )
+            3 -> FlashCardEffectRenderer.renderD3(
+                wall, widthPx, heightPx, intensity, soX = sensorX, soY = sensorY,
+            )
+            4 -> FlashCardEffectRenderer.renderD4(wall, widthPx, heightPx, intensity)
+            5 -> FlashCardEffectRenderer.renderD5(
+                wall, widthPx, heightPx, intensity, sensorX = sensorX, sensorY = sensorY,
+            )
+            1 -> FlashCardEffectRenderer.render(
+                wall, widthPx, heightPx, intensity, sensorX = sensorX, sensorY = sensorY,
+            )
+            else -> FlashCardEffectRenderer.render(wall, widthPx, heightPx, intensity)
+        }
+        if (out == null) logThrottled("effect-flash-fail", "闪卡渲染不可用 style=$style")
+        return out
+    }
+
+    /** 闪卡样式编号：0 非闪卡，1 d1，2 d2，3 d3，4 d4，5 d5。 */
+    private fun flashStyleOf(id: String?): Int = when (id) {
+        EffectCatalog.LOCK_SP_FLASH_CARD -> 1
+        EffectCatalog.LOCK_SP_FLASH_CARD_D2 -> 2
+        EffectCatalog.LOCK_SP_FLASH_CARD_D3 -> 3
+        EffectCatalog.LOCK_SP_FLASH_CARD_D4 -> 4
+        EffectCatalog.LOCK_SP_FLASH_CARD_D5 -> 5
+        else -> 0
+    }
+
+    /** 光栅帧：进度由陀螺仪角度给出，静止时停在与原版一致的 A 图。 */
+    private fun renderRaster(
+        wall: Bitmap,
+        intensity: Float,
+        widthPx: Int,
+        heightPx: Int,
+        progress: Float,
+        progressA: Float,
+        direction: Float,
+        lowQuality: Boolean,
+        sourceB: Bitmap?,
+    ): Bitmap? {
+        val out = RasterEffectRenderer.render(
+            wall, widthPx, heightPx, intensity,
+            progress, 1f, sourceB, progressA, direction, sourceB == null, lowQuality,
+        )
+        if (out == null) logThrottled("effect-raster-fail", "光栅渲染不可用")
+        return out
     }
 
     /**
@@ -323,14 +548,18 @@ object AodEffectOverlay {
         effectId: String?,
         specialId: String?,
         intensity: Float,
+        specialIntensity: Float,
         wall: Bitmap?,
         widthPx: Int,
         heightPx: Int,
+        rasterSourceB: Bitmap? = null,
+        wallBlur: Float = 0f,
     ): String {
         val base = EffectOverlayPolicy.keyOf(effectId, widthPx, heightPx)
         val wallId = if (wall == null) 0 else System.identityHashCode(wall)
         val wallSize = if (wall == null) "-" else "${wall.width}x${wall.height}"
-        return "$base|$specialId|$intensity|$wallId|$wallSize"
+        val rasterB = if (rasterSourceB == null) "-" else "${System.identityHashCode(rasterSourceB)}"
+        return "$base|$specialId|$intensity|$specialIntensity|$wallBlur|$wallId|$wallSize|$rasterB"
     }
 
     private fun targetSize(widthPx: Int, heightPx: Int): IntArray =

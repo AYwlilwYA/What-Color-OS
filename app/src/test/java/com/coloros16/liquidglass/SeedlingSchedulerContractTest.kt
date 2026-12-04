@@ -17,6 +17,23 @@ class SeedlingSchedulerContractTest {
         SeedlingActivity(id = id, source = "test", kind = kind, updatedAtElapsedMs = updated, compact = SeedlingCompact(label = id))
 
     @Test
+    fun compactSelectionRotatesQueueWithoutChangingExpandedPriority() {
+        val scheduler = SeedlingScheduler()
+        scheduler.upsert(act("media", SeedlingKind.MEDIA))
+        scheduler.upsert(act("timer", SeedlingKind.TIMER))
+        scheduler.upsert(act("message", SeedlingKind.MESSAGE))
+        val initial = scheduler.layout(2000L)
+        val original = listOf(initial.main?.id, initial.left?.id, initial.right?.id)
+
+        scheduler.compactSelectedId = initial.left?.id
+        val next = scheduler.layout(2000L)
+        assertEquals(listOf(original[1], original[2], original[0]), listOf(next.main?.id, next.left?.id, next.right?.id))
+
+        scheduler.expandedId = initial.main?.id
+        assertEquals(initial.main?.id, scheduler.layout(2000L).main?.id)
+    }
+
+    @Test
     fun higherPriorityWinsMain() {
         val s = SeedlingScheduler()
         s.upsert(act("media", SeedlingKind.MEDIA))

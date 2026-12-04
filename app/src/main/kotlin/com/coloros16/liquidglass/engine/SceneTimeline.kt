@@ -17,6 +17,33 @@ object SceneTimeline {
         return if (q < LOCK) q / LOCK else (q - LOCK) / (1f - LOCK)
     }
 
+    /**
+     * 拖动取样：按手指移动方向选有向边。
+     *
+     * 位置落在息屏..锁屏段时，朝息屏方向取锁屏→息屏，朝锁屏方向取息屏→锁屏；
+     * 锁屏..桌面段同理。方向未知时按向右推进处理。
+     */
+    fun scrubEdgeAt(p: Float, towardAod: Boolean): TransitionEdge {
+        val q = p.coerceIn(0f, 1f)
+        return when {
+            towardAod && q <= LOCK -> TransitionEdge.LOCK_TO_AOD
+            towardAod -> TransitionEdge.HOME_TO_LOCK
+            q < LOCK -> TransitionEdge.AOD_TO_LOCK
+            else -> TransitionEdge.LOCK_TO_HOME
+        }
+    }
+
+    /** 拖动取样 → 段内进度；与 [scrubEdgeAt] 配套，反向拖动时取补进度。 */
+    fun scrubLocalT(p: Float, towardAod: Boolean): Float {
+        val q = p.coerceIn(0f, 1f)
+        return when {
+            towardAod && q <= LOCK -> 1f - q / LOCK
+            towardAod -> 1f - (q - LOCK) / (1f - LOCK)
+            q < LOCK -> q / LOCK
+            else -> (q - LOCK) / (1f - LOCK)
+        }
+    }
+
     fun anchor(state: SceneState): Float = when (state) {
         SceneState.AOD -> AOD
         SceneState.LOCK -> LOCK

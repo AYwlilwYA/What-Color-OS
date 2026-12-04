@@ -102,6 +102,44 @@ class PhotoStyleMotionTest {
     }
 
     @Test
+    fun endpointSnapsToTargetWhenVideoSpanIsLongest() {
+        // 山脉/银河的回家边：视频跨度就是整段时长，按毫秒取整后 p 差一丝，
+        // 端点会残留约 667µs ⇒ 帧序号掉到 000，这里钉死「到 1 即目标态」。
+        for (id in intArrayOf(4, 5)) {
+            val style = PhotoStyleMotion.byId(id)!!
+            val v = values()
+            PhotoStyleMotion.sample(style, TransitionEdge.HOME_TO_AOD, 1f, 2.16f, 0f, 0f, v)
+            assertEquals("style $id 端点视频时间必须归零", 0f, v.v[PhotoStyle.SLOT_VIDEO], 0f)
+            assertEquals("style $id 端点落在起始帧", style.frames, style.frameIndex(v.v[PhotoStyle.SLOT_VIDEO]))
+            assertEquals(style.blur, v.v[PhotoStyle.SLOT_BLUR], 0f)
+            assertEquals(style.scale, v.v[PhotoStyle.SLOT_SCALE], 0f)
+        }
+    }
+
+    @Test
+    fun endpointEqualsStaticTargetForAllStylesAndEdges() {
+        // 端点不变式：t=1 的八槽必须与目标态静态值逐位相同（含视频槽归零/归末帧）。
+        val aspect = 19.5f / 9f
+        for (id in 1..5) {
+            val style = PhotoStyleMotion.byId(id)!!
+            for (edge in TransitionEdge.values()) {
+                val moving = values()
+                PhotoStyleMotion.sample(style, edge, 1f, aspect, 0.1f, 0.07f, moving)
+                val target = values()
+                PhotoStyleMotion.sampleStatic(style, PhotoStyleMotion.toOf(edge), aspect, 0.1f, 0.07f, target)
+                for (slot in 0 until 8) {
+                    assertEquals(
+                        "style $id $edge 槽 $slot 端点必须等于目标态静态值",
+                        target.v[slot],
+                        moving.v[slot],
+                        0f,
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
     fun reversePlaysVideoBackwards() {
         val v = values()
         PhotoStyleMotion.sample(moon(), TransitionEdge.LOCK_TO_AOD, 0f, 2.16f, 0f, 0.06f, v)

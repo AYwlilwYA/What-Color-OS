@@ -137,4 +137,36 @@ class ClockAnchorMapperTest {
         assertNull(ClockAnchorMapper.fromWidgetRect(WidgetRectPx(-900, 0, 100, 200), 1080, 2400, 100f))
         assertNull(ClockAnchorMapper.fromWidgetRect(WidgetRectPx(1000, 0, 2000, 200), 1080, 2400, 100f))
     }
+
+    @Test
+    fun homeFallbackPointsToStatusBarBandNotScreenCenter() {
+        val f = ClockAnchorMapper.HOME_FALLBACK
+        assertEquals("兜底不可见", 0f, f.alpha, 1e-6f)
+        assertTrue("兜底在顶栏带内", f.centerY <= 0.05f)
+        assertTrue("兜底靠左", f.centerX < 0.25f)
+        assertTrue("兜底必须明显缩小", f.scale < 0.3f)
+    }
+
+    @Test
+    fun saneScreenSizeUsesRealDisplayAndFixesPortraitSwap() {
+        assertEquals(1080 to 2376, ClockAnchorMapper.saneScreenSize(1080, 2376, portrait = true))
+        assertEquals(1080 to 2376, ClockAnchorMapper.saneScreenSize(2376, 1080, portrait = true))
+        assertEquals(2376 to 1080, ClockAnchorMapper.saneScreenSize(2376, 1080, portrait = false))
+        assertNull(ClockAnchorMapper.saneScreenSize(0, 2376, portrait = true))
+        assertNull(ClockAnchorMapper.saneScreenSize(1080, 0, portrait = true))
+        assertNull(ClockAnchorMapper.saneScreenSize(-1, -1, portrait = true))
+    }
+
+    @Test
+    fun statusBarAnchorPassesHeightCheckWithRealScreenSize() {
+        // 状态栏时钟实测矩形：rootView 仅 160px 高时旧口径 centerY=0.5 被拒；真实屏高下应通过
+        val rect = WidgetRectPx(120, 60, 260, 110)
+        val anchor = ClockAnchorMapper.fromTargetRect(rect, 1440, 3168, 300f)
+        requireNotNull(anchor)
+        assertTrue("真实屏高下 centerY 在顶栏带内", anchor.centerY <= 0.2f)
+        assertEquals(85f / 3168f, anchor.centerY, 1e-4f)
+        assertNull("旧口径 160px 屏高把真实状态栏时钟误拒", ClockAnchorMapper.fromTargetRect(
+            rect, 1440, 160, 300f,
+        )?.takeIf { it.centerY <= 0.2f })
+    }
 }

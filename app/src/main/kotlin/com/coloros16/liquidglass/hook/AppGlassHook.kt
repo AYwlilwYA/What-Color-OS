@@ -1,12 +1,17 @@
 package com.coloros16.liquidglass.hook
 
+import android.content.res.Resources
+import android.graphics.Canvas
 import android.graphics.Outline
 import android.graphics.Rect
 import android.graphics.RenderEffect
 import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.WindowManager
+import com.coloros16.liquidglass.config.GlassElementRegistry
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.entry.XposedEntry
 import com.coloros16.liquidglass.glass.GlassRegistry
@@ -53,10 +58,37 @@ object AppGlassHook {
 
     /** B 族挂载点：framework 窗口背景模糊 drawable（本体 draw 空实现，合成层处理）。 */
     private const val CLASS_BACKGROUND_BLUR_DRAWABLE = "com.android.internal.graphics.drawable.BackgroundBlurDrawable"
+    private const val METHOD_SET_BLUR_RADIUS = "setBlurRadius"
+
+    /** 侧边栏面板模糊兜底半径：宿主建面板时显式设 0（utils/b.q 的 z10 分支），面板只剩半透明色板。 */
+    private const val PANEL_BLUR_RADIUS_PX = 180
 
     /** COUI 弹窗模糊判定：所有 COUI 弹窗/对话框共用 RoundFrameLayout→此 builder，强制开系统模糊即统一上玻璃。 */
     private const val CLASS_COUI_BLUR_BUILDER = "com.coui.appcompat.uiutil.COUIBackgroundBlurBuilder"
     private const val METHOD_USE_BACKGROUND_BLUR = "useBackgroundBlur"
+    private const val METHOD_IS_MATERIAL_BLUR_ENABLED = "isMaterialBlurEnabled"
+    private const val METHOD_SET_BLUR_ENABLE = "setBlurEnable"
+    private const val FIELD_COUI_SETTING_BLUR_STATE = "mSettingBlurState"
+    private const val FIELD_COUI_WINDOW_BLUR_ENABLE = "mWindowBlurEnable"
+
+    /** COUI 跨窗口模糊判定桥（静态桥 → `WindowManager.isCrossWindowBlurEnabled`）。 */
+    private const val CLASS_COUI_UIUTIL_CROSS_WINDOW = "com.coui.appcompat.uiutil.c"
+    private const val METHOD_CROSS_WINDOW_BLUR = "a"
+
+    /** COUI 材质模糊参数：宿主用 COLORDODGE + 高不透明度 mix 把背板刷成实面色板，玻璃开时中性化为纯模糊 + 淡霜。 */
+    private const val CLASS_OPLUS_BLUR_PARAM = "com.oplus.graphics.OplusBlurParam"
+    private const val METHOD_SET_MATERIAL_PARAMS = "setMaterialParams"
+    private const val METHOD_UPDATE_BLUR_STATE = "updateBlurState"
+    private const val FIELD_COUI_BLUR_RADIUS = "mBlurRadius"
+
+    /** 材质混合模式：0 = 默认（纯模糊，不做色相叠加）。 */
+    private const val COUI_BLEND_MODE_DEFAULT = 0
+
+    /** 玻璃霜面：白色、低 alpha（叠在模糊背板上当薄霜，不是实底）。 */
+    private const val COUI_GLASS_FROST_ALPHA = 0.15f
+
+    /** COUI 玻璃模糊半径上限（dp）：宿主 240dp 会把背板糊成一片，收窄到能看出背后形体的程度。 */
+    private const val COUI_GLASS_BLUR_DP = 36f
 
     /** 相册按钮容器（图集页五类纯色钮共用类）：探针自调用挂载目标。 */
     private const val CLASS_BLUR_BUTTON_WRAPPER = "com.oplus.gallery.basebiz.widget.BlurButtonWrapperView"
@@ -173,6 +205,12 @@ object AppGlassHook {
 
     private val bDecorStates = WeakHashMap<View, BDecorState>()
 
+    /** 已压过透明度的面板 blur drawable，防重复改色。 */
+    private val panelAlphaAdjusted = WeakHashMap<Drawable, Boolean>()
+
+    /** 已扫过的面板根，防滑出动画每帧重复遍历。 */
+    private val panelTreeScanned = WeakHashMap<View, Boolean>()
+
     fun install(api: XposedInterface, classLoader: ClassLoader, packageName: String) {
         this.api = api
         val key = SWITCH_KEYS[packageName] ?: run {
@@ -184,6 +222,7 @@ object AppGlassHook {
         Lg.i(TAG, "installing app glass hook into $packageName (switch=$key default=$switchDefault)")
         mountBackgroundRenderEffectHook(api, classLoader)
         mountViewSetBackgroundHook(api)
+        if (packageName == XposedEntry.PACKAGE_SMART_SIDEBAR) mountSidebarPanelBlurHook(api, classLoader)
         mountCouiPopupBlurHook(api, classLoader)
         if (switchKey == Prefs.KEY_GALLERY_GLASS) {
             mountSelfProbeHook(api, classLoader)
@@ -238,6 +277,176 @@ object AppGlassHook {
     }
 
     /**
+     * 侧边栏面板模糊：宿主建面板时把背景模糊半径显式设 0（`utils/b.q` 的 z10 分支），
+     * 面板只剩半透明色板。这里把 0 兜底成正常半径，让 SF 做跨窗口模糊。
+     */
+    private fun mountSidebarPanelBlurHook(api: XposedInterface, classLoader: ClassLoader) {
+        val clazz = try {
+            hostForName(CLASS_BACKGROUND_BLUR_DRAWABLE, classLoader)
+        } catch (t: Throwable) {
+            Lg.w(TAG, "$CLASS_BACKGROUND_BLUR_DRAWABLE unavailable in this process, panel blur skipped")
+            return
+        }
+        try {
+            val method = clazz.getDeclaredMethod(
+                METHOD_SET_BLUR_RADIUS, Int::class.javaPrimitiveType,
+            )
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val radius = (chain.getArg(0) as? Int) ?: 0
+                    (chain.getThisObject() as? Drawable)?.let { applyPanelBackdropAlpha(it) }
+                    if (radius <= 0) {
+                        val args = chain.getArgs().toTypedArray()
+                        args[0] = PANEL_BLUR_RADIUS_PX
+                        logOnce(
+                            "sidebar-panel-blur",
+                            "panel blur radius forced $PANEL_BLUR_RADIUS_PX (host=$radius)",
+                        )
+                        return@intercept chain.proceed(args)
+                    }
+                    chain.proceed()
+                }
+            Lg.i(TAG, "mounted: $CLASS_BACKGROUND_BLUR_DRAWABLE#$METHOD_SET_BLUR_RADIUS (sidebar panel blur)")
+        } catch (t: Throwable) {
+            Lg.e(TAG, "mount FAILED: $CLASS_BACKGROUND_BLUR_DRAWABLE#$METHOD_SET_BLUR_RADIUS", t)
+        }
+        mountSidebarPanelDrawHook(api, clazz)
+        mountSidebarPanelBlurGateHook(api, classLoader)
+        mountSidebarPanelAttachHook(api)
+    }
+
+    /**
+     * 面板视图在 hook 装载前就创建好时，前面的挂点全都赶不上；
+     * 这里直接扫已存在的窗口视图 + 拦新窗口，拿到面板根后遍历子树改背景。
+     */
+    private fun mountSidebarPanelAttachHook(api: XposedInterface) {
+        try {
+            adjustExistingPanelWindows()
+        } catch (t: Throwable) {
+            Lg.w(TAG, "panel window scan failed", t)
+        }
+        try {
+            val cls = Class.forName("android.view.WindowManagerImpl")
+            val method = cls.getDeclaredMethod(
+                "addView", View::class.java, ViewGroup.LayoutParams::class.java,
+            )
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    val view = chain.getArg(0) as? View
+                    if (view != null) view.post { adjustPanelViewTree(view) }
+                    result
+                }
+            Lg.i(TAG, "mounted: android.view.WindowManagerImpl#addView (sidebar panel tree)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: WindowManagerImpl#addView", t)
+        }
+        try {
+            val alphaMethod = View::class.java
+                .getDeclaredMethod("setAlpha", Float::class.javaPrimitiveType)
+            api.hook(alphaMethod)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    val view = chain.getThisObject() as? View
+                    if (view != null) {
+                        val bg = view.background
+                        if (bg != null && bg.javaClass.name.endsWith("BackgroundBlurDrawable")) {
+                            applyPanelBackdropAlpha(bg)
+                        }
+                        if (view.javaClass.name.contains("UserPanelView")) {
+                            adjustPanelViewTree(view)
+                        }
+                    }
+                    result
+                }
+            Lg.i(TAG, "mounted: android.view.View#setAlpha (sidebar panel color)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: View#setAlpha", t)
+        }
+    }
+
+    /** 扫 WindowManagerGlobal 里已存在的窗口根视图。 */
+    private fun adjustExistingPanelWindows() {
+        val cls = Class.forName("android.view.WindowManagerGlobal")
+        val instance = cls.getMethod("getInstance").invoke(null)
+        val field = cls.getDeclaredField("mViews").apply { isAccessible = true }
+        val views = field.get(instance) as? List<*> ?: return
+        for (v in views) {
+            if (v is View) adjustPanelViewTree(v)
+        }
+    }
+
+    /** 遍历面板子树：命中 blur drawable 就改色，同时把树结构打到日志。 */
+    private fun adjustPanelViewTree(root: View) {
+        if (!root.javaClass.name.contains("PanelMainView") &&
+            !root.javaClass.name.contains("UserPanelView")
+        ) {
+            return
+        }
+        if (panelTreeScanned.containsKey(root)) return
+        panelTreeScanned[root] = true
+        val names = ArrayList<String>()
+        fun walk(v: View) {
+            names.add(v.javaClass.simpleName)
+            val bg = v.background
+            if (bg != null && bg.javaClass.name.endsWith("BackgroundBlurDrawable")) {
+                applyPanelBackdropAlpha(bg)
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+        }
+        walk(root)
+        logOnce("sidebar-panel-tree", "panel tree=${names.joinToString(",")}")
+    }
+
+    /**
+     * 侧边栏面板是否走模糊背景由 `utils.b.k()` 决定（= 模糊开关 && 平台高斯等级 && SF 支持）。
+     * 任一不满足宿主就退化成实色灰板，强制放行让面板走 blurBgView。
+     */
+    private fun mountSidebarPanelBlurGateHook(api: XposedInterface, classLoader: ClassLoader) {
+        val clazz = try {
+            hostForName("com.oplus.smartsidebar.utils.b", classLoader)
+        } catch (t: Throwable) {
+            Lg.w(TAG, "com.oplus.smartsidebar.utils.b unavailable, panel blur gate skipped")
+            return
+        }
+        try {
+            val method = clazz.getDeclaredMethod("k")
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed() as? Boolean ?: false
+                    logOnce("sidebar-panel-k", "panel blur gate k()=$result forced true")
+                    true
+                }
+            Lg.i(TAG, "mounted: com.oplus.smartsidebar.utils.b#k (sidebar panel blur gate)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: com.oplus.smartsidebar.utils.b#k", t)
+        }
+    }
+
+    /** 宿主不一定调 setBlurRadius，补一条 draw 挂点，首次绘制时改色。 */
+    private fun mountSidebarPanelDrawHook(api: XposedInterface, clazz: Class<*>) {
+        try {
+            val method = clazz.getDeclaredMethod("draw", Canvas::class.java)
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    logOnce("sidebar-panel-draw", "panel draw hook hit")
+                    (chain.getThisObject() as? Drawable)?.let { applyPanelBackdropAlpha(it) }
+                    chain.proceed()
+                }
+            Lg.i(TAG, "mounted: $CLASS_BACKGROUND_BLUR_DRAWABLE#draw (sidebar panel color)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: $CLASS_BACKGROUND_BLUR_DRAWABLE#draw", t)
+        }
+    }
+
+    /**
      * COUI 弹窗统一玻璃：hook [CLASS_COUI_BLUR_BUILDER] 的模糊判定，玻璃开时强制返 true。
      * RoundFrameLayout.onAttachedToWindow 据此自然 applyBlurBackground→设 BackgroundBlurDrawable，
      * 由 B 族 View.setBackground 挂点接住加边缘光学装饰。一个挂点覆盖所有 app 的 COUI 弹窗/对话框。
@@ -266,6 +475,164 @@ object AppGlassHook {
             Lg.i(TAG, "mounted: $CLASS_COUI_BLUR_BUILDER#$METHOD_USE_BACKGROUND_BLUR (COUI popup glass)")
         } catch (t: Throwable) {
             Lg.e(TAG, "mount FAILED: $CLASS_COUI_BLUR_BUILDER#$METHOD_USE_BACKGROUND_BLUR", t)
+        }
+        mountCouiBlurColorGates(api, classLoader, clazz)
+        mountCouiMaterialGlass(api, classLoader, clazz)
+    }
+
+    /**
+     * COUI 模糊着色门控：`setBlurEnable` 只在「材质模糊开关 && 跨窗口模糊可用」都真时选透明色，
+     * 否则回落实底（夜间 #ff1e1e1e）把模糊整块遮死——表现就是只有边缘高光、没有玻璃面。
+     * 三处一起放行：材质开关、跨窗口判定、以及 `setBlurEnable` 入口前把两个字段置真
+     * （跨窗口监听回调会按系统真实值把字段改回 false，单靠前两处拦不住）。
+     */
+    private fun mountCouiBlurColorGates(
+        api: XposedInterface,
+        classLoader: ClassLoader,
+        builder: Class<*>,
+    ) {
+        try {
+            val method = builder.getMethod(METHOD_IS_MATERIAL_BLUR_ENABLED)
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (glassEnabled()) {
+                        logOnce("coui-gate:material", "COUI material blur gate forced on")
+                        true
+                    } else {
+                        chain.proceed()
+                    }
+                }
+            Lg.i(TAG, "mounted: $CLASS_COUI_BLUR_BUILDER#$METHOD_IS_MATERIAL_BLUR_ENABLED (COUI blur gate)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: $CLASS_COUI_BLUR_BUILDER#$METHOD_IS_MATERIAL_BLUR_ENABLED", t)
+        }
+
+        try {
+            val clazz = hostForName(CLASS_COUI_UIUTIL_CROSS_WINDOW, classLoader)
+            val method = clazz.getMethod(METHOD_CROSS_WINDOW_BLUR, WindowManager::class.java)
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (glassEnabled()) {
+                        logOnce("coui-gate:cross-window", "COUI cross-window blur gate forced on")
+                        true
+                    } else {
+                        chain.proceed()
+                    }
+                }
+            Lg.i(TAG, "mounted: $CLASS_COUI_UIUTIL_CROSS_WINDOW#$METHOD_CROSS_WINDOW_BLUR(WindowManager) (COUI blur gate)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: $CLASS_COUI_UIUTIL_CROSS_WINDOW#$METHOD_CROSS_WINDOW_BLUR", t)
+        }
+
+        try {
+            val method = builder
+                .getDeclaredMethod(METHOD_SET_BLUR_ENABLE, String::class.java)
+                .apply { isAccessible = true }
+            val settingField = builder
+                .getDeclaredField(FIELD_COUI_SETTING_BLUR_STATE)
+                .apply { isAccessible = true }
+            val windowField = builder
+                .getDeclaredField(FIELD_COUI_WINDOW_BLUR_ENABLE)
+                .apply { isAccessible = true }
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (glassEnabled()) {
+                        try {
+                            val self = chain.getThisObject()
+                            logOnce(
+                                "coui-gate:set-blur-enable",
+                                "COUI blur color gate forced (setting=${settingField.getBoolean(self)}, window=${windowField.getBoolean(self)})",
+                            )
+                            settingField.setBoolean(self, true)
+                            windowField.setBoolean(self, true)
+                        } catch (t: Throwable) {
+                            Lg.w(TAG, "COUI blur gate field write failed", t)
+                        }
+                    }
+                    chain.proceed()
+                }
+            Lg.i(TAG, "mounted: $CLASS_COUI_BLUR_BUILDER#$METHOD_SET_BLUR_ENABLE (COUI blur gate)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: $CLASS_COUI_BLUR_BUILDER#$METHOD_SET_BLUR_ENABLE", t)
+        }
+    }
+
+    /**
+     * COUI 材质玻璃化：宿主材质用 COLORDODGE（亮色）/ OVERLAY（暗色）配高不透明度 mix 色，
+     * 把模糊背板刷成实面色板——玻璃开时改成默认混合 + 透明 blend + 低 alpha 白霜，
+     * 并把 240dp 的模糊半径收窄，让背后形体透出来。
+     */
+    private fun mountCouiMaterialGlass(
+        api: XposedInterface,
+        classLoader: ClassLoader,
+        builder: Class<*>,
+    ) {
+        try {
+            val clazz = hostForName(CLASS_OPLUS_BLUR_PARAM, classLoader)
+            val method = clazz.getMethod(
+                METHOD_SET_MATERIAL_PARAMS,
+                Int::class.javaPrimitiveType,
+                FloatArray::class.java,
+                FloatArray::class.java,
+            )
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (glassEnabled()) {
+                        val args = chain.getArgs().toTypedArray()
+                        logOnce(
+                            "coui-gate:material-params",
+                            "COUI material params neutralized (mode=${args[0]}, blend=${args[1]}, mix=${args[2]})",
+                        )
+                        args[0] = COUI_BLEND_MODE_DEFAULT
+                        args[1] = floatArrayOf(0f, 0f, 0f, 0f)
+                        args[2] = floatArrayOf(1f, 1f, 1f, COUI_GLASS_FROST_ALPHA)
+                        return@intercept chain.proceed(args)
+                    }
+                    chain.proceed()
+                }
+            Lg.i(TAG, "mounted: $CLASS_OPLUS_BLUR_PARAM#$METHOD_SET_MATERIAL_PARAMS (COUI material glass)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: $CLASS_OPLUS_BLUR_PARAM#$METHOD_SET_MATERIAL_PARAMS", t)
+        }
+
+        try {
+            val method = builder
+                .getDeclaredMethod(METHOD_UPDATE_BLUR_STATE)
+                .apply { isAccessible = true }
+            val radiusField = builder
+                .getDeclaredField(FIELD_COUI_BLUR_RADIUS)
+                .apply { isAccessible = true }
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (glassEnabled()) {
+                        try {
+                            val self = chain.getThisObject()
+                            if (self != null) {
+                                val cap =
+                                    (COUI_GLASS_BLUR_DP * Resources.getSystem().displayMetrics.density).toInt()
+                                val before = radiusField.getInt(self)
+                                if (before > cap) {
+                                    logOnce(
+                                        "coui-gate:blur-radius",
+                                        "COUI blur radius clamped $before -> $cap",
+                                    )
+                                    radiusField.setInt(self, cap)
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            Lg.w(TAG, "COUI blur radius clamp failed", t)
+                        }
+                    }
+                    chain.proceed()
+                }
+            Lg.i(TAG, "mounted: $CLASS_COUI_BLUR_BUILDER#$METHOD_UPDATE_BLUR_STATE (COUI blur radius)")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "mount skipped: $CLASS_COUI_BLUR_BUILDER#$METHOD_UPDATE_BLUR_STATE", t)
         }
     }
 
@@ -484,6 +851,8 @@ object AppGlassHook {
             return
         }
         if (state.applied) return
+        // 已交给整页挂载器的元素（如带清实底条目的 BlurButtonWrapperView）让位，避免两套状态互抢
+        if (PageGlassEngine.isApplied(view)) return
         if (view.width > 1 && view.height > 1) {
             glassifyButton(view, state)
         }
@@ -614,6 +983,10 @@ object AppGlassHook {
                     null
                 }
                 lastHostEffect[view] = orig
+                logOnce(
+                    "afam:${view.javaClass.name}:${view.width}x${view.height}",
+                    "a-family call view=${view.javaClass.name} ${view.width}x${view.height} effect=${orig != null}",
+                )
                 // 渲染模式=SF：A 族四腿全关——不登记/不挂玻璃/不换探针，放行宿主原调用；
                 // 已挂的由 preDraw 同步门（syncButtonGlass / syncPageGlass）还原
                 if (SfGlassChannel.renderMode(api) == Prefs.RENDER_MODE_SF) {
@@ -624,6 +997,32 @@ object AppGlassHook {
                     return chain.proceed()
                 }
                 if (glassEnabled()) {
+                    // hideHost 条目（宿主自身是模糊层）不登记成玻璃元素，避免污染点选表
+                    val matched = GlassElementRegistry.matchAnchor(view)
+                    val hideHost = matched?.let { (it.overrides["hideHost"] ?: 0f) >= 0.5f } == true
+                    if (hideHost) {
+                        // 吞掉宿主的模糊施加：只靠 alpha=0 会被宿主动画改回来，玻璃采到的仍是糊背板
+                        logOnce(
+                            "hide-host:swallow:${view.javaClass.name}",
+                            "hide host effect swallowed view=${view.javaClass.name} ${view.width}x${view.height}",
+                        )
+                        return null
+                    }
+                    // 容器内子项：宿主材质模糊压在容器玻璃上会画出一块块暗底，玻璃开时整块吞掉
+                    val swallowHostEffect =
+                        matched?.let { (it.overrides["swallowHostEffect"] ?: 0f) >= 0.5f } == true
+                    if (swallowHostEffect) {
+                        // 宿主材质底（setBackgroundColor(0) 的透明底）会留成黑底，一并摘掉
+                        try {
+                            if (view.background != null) view.background = null
+                        } catch (_: Throwable) {
+                        }
+                        logOnce(
+                            "host-effect:swallow:${view.javaClass.name}",
+                            "host material effect swallowed view=${view.javaClass.name} ${view.width}x${view.height}",
+                        )
+                        return null
+                    }
                     registerElement(view, view.javaClass.name, "A")
                     val state = buttonGlassStates[view]
                     if (state != null && state.applied && !state.compileFailed && !probeEnabled()) {
@@ -692,15 +1091,41 @@ object AppGlassHook {
             // 背景变更 = 点选引擎扫描触发信号（引擎自查总闸与扫描节流）
             if (view != null) PageGlassEngine.onHostBackgroundSet(view)
             if (glassEnabled()) {
+                val hideHost = view != null && GlassElementRegistry.matchAnchor(view)
+                    ?.let { (it.overrides["hideHost"] ?: 0f) >= 0.5f } == true
+                if (hideHost && view != null) {
+                    // 宿主模糊层：连 SF 模糊背景也不给挂，否则玻璃采到的仍是糊背板
+                    logOnce(
+                        "hide-host:bg-swallow:${view.javaClass.name}",
+                        "hide host background swallowed view=${view.javaClass.name}",
+                    )
+                    return null
+                }
                 val bg = try {
                     chain.getArg(0) as? Drawable
                 } catch (t: Throwable) {
                     null
                 }
-                if (view != null && bg != null &&
-                    bg.javaClass.name == CLASS_BACKGROUND_BLUR_DRAWABLE
+                val bgCls = bg?.javaClass?.name
+                if (view != null && bg != null && bgCls != null &&
+                    (bgCls == CLASS_BACKGROUND_BLUR_DRAWABLE || bgCls.endsWith("BackgroundBlurDrawable"))
                 ) {
+                    logOnce(
+                        "b-blur:${view.javaClass.name}",
+                        "b blur view=${view.javaClass.name} bg=$bgCls parent=${view.parent?.javaClass?.name}",
+                    )
+                    // 面板背景只挂装饰层：宿主 SF 模糊是跨窗口的，窗口内 RenderEffect 采样不到背板
+                    val backdropEntry = GlassElementRegistry.peekAnchor(view)
+                    val panelBackdrop = backdropEntry != null &&
+                        (backdropEntry.overrides["panelBackdropDecor"] ?: 0f) >= 0.5f
                     registerElement(view, view.javaClass.name, "B")
+                    if (panelBackdrop) {
+                        applyPanelBackdropAlpha(bg)
+                        logOnce(
+                            "b-panel:${view.javaClass.name}",
+                            "b panel backdrop decor view=${view.javaClass.name} (host sf blur kept)",
+                        )
+                    }
                     ensureBDecor(view)
                 }
             }
@@ -708,6 +1133,57 @@ object AppGlassHook {
             Lg.e(TAG, "B-family intercept error", t)
         }
         return chain.proceed()
+    }
+
+    /** 页面引擎命中面板背景条目时回调：打印背景类型并去灰。 */
+    internal fun onPanelBackdropHit(view: View) {
+        val bg = view.background
+        logOnce(
+            "sidebar-panel-bg",
+            "panel view=${view.javaClass.name} bg=${bg?.javaClass?.name}",
+        )
+        if (bg != null && bg.javaClass.name.endsWith("BackgroundBlurDrawable")) {
+            applyPanelBackdropAlpha(bg)
+        }
+        try {
+            view.javaClass
+                .getMethod("setCardBackgroundColor", Int::class.javaPrimitiveType)
+                .invoke(view, 0)
+            logOnce("sidebar-panel-clear", "panel card background cleared")
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * 面板底色压到半透明：宿主 surface 色不透明度太高，SF 跨窗口模糊透不出来，
+     * 面板看起来就是一坨实色。C16 的 drawable 用 `mBlurColor` + `setBlurColor`，没有 getColor。
+     */
+    private fun applyPanelBackdropAlpha(bg: Drawable) {
+        if (panelAlphaAdjusted.containsKey(bg)) return
+        panelAlphaAdjusted[bg] = true
+        try {
+            val cls = bg.javaClass
+            val field = cls.getDeclaredField("mBlurColor").apply { isAccessible = true }
+            val cur = field.getInt(bg)
+            val alpha = (cur ushr 24) and 0xFF
+            val newColor = cur and 0x00FFFFFF
+            val applied = try {
+                cls.getMethod("setBlurColor", Int::class.javaPrimitiveType).invoke(bg, newColor)
+                true
+            } catch (_: Throwable) {
+                field.setInt(bg, newColor)
+                bg.invalidateSelf()
+                true
+            }
+            if (applied) {
+                logOnce(
+                    "sidebar-panel-alpha",
+                    "panel blur color alpha $alpha -> 0",
+                )
+            }
+        } catch (t: Throwable) {
+            Lg.w(TAG, "panel color alpha adjust failed", t)
+        }
     }
 
     /** B 族装饰层挂载：首次建状态并挂 preDraw 监听；重绑时换挂到当前 ViewTreeObserver。 */
@@ -840,6 +1316,75 @@ object AppGlassHook {
             selfProbeActive = false
         }
     }
+
+    /** App 玻璃材质参数快照（与设置页材质参数同源）。 */
+    internal data class AppGlassMaterial(
+        val highlight: Float,
+        val highlightWidth: Float,
+        val highlightFalloff: Float,
+        val highlightFloor: Float,
+        val highlightEnhance: Boolean,
+        val lightAngleRad: Float,
+        val vibrancy: Float,
+        val depth: Float,
+        val dispersion: Float,
+    )
+
+    @Volatile
+    private var cachedAppMaterial: AppGlassMaterial? = null
+
+    @Volatile
+    private var cachedAppMaterialAt = 0L
+
+    private const val APP_MATERIAL_TTL_MS = 1000L
+
+    /** 读 App 玻璃材质参数（1s TTL 缓存；prefs 不可用回默认值）。 */
+    internal fun appGlassMaterial(): AppGlassMaterial {
+        val now = SystemClock.uptimeMillis()
+        cachedAppMaterial?.let { if (now - cachedAppMaterialAt < APP_MATERIAL_TTL_MS) return it }
+        val m = try {
+            val prefs = api?.let { Prefs.read(it) }
+            if (prefs == null) {
+                defaultAppMaterial()
+            } else {
+                AppGlassMaterial(
+                    highlight = prefs.getFloat(Prefs.KEY_HIGHLIGHT, Prefs.DEFAULT_HIGHLIGHT),
+                    highlightWidth = prefs.getFloat(Prefs.KEY_HIGHLIGHT_WIDTH, Prefs.DEFAULT_HIGHLIGHT_WIDTH),
+                    highlightFalloff = prefs.getFloat(Prefs.KEY_HIGHLIGHT_FALLOFF, Prefs.DEFAULT_HIGHLIGHT_FALLOFF),
+                    highlightFloor = prefs.getFloat(Prefs.KEY_HIGHLIGHT_FLOOR, Prefs.DEFAULT_HIGHLIGHT_FLOOR),
+                    highlightEnhance = Prefs.readFloatCompat(
+                        prefs,
+                        Prefs.KEY_HIGHLIGHT_ENHANCE,
+                        if (Prefs.DEFAULT_HIGHLIGHT_ENHANCE) 1f else 0f,
+                    ) > 0.5f,
+                    lightAngleRad = Math.toRadians(
+                        prefs.getFloat(Prefs.KEY_LIGHT_ANGLE, Prefs.DEFAULT_LIGHT_ANGLE).toDouble(),
+                    ).toFloat(),
+                    vibrancy = prefs.getFloat(Prefs.KEY_VIBRANCY, Prefs.DEFAULT_VIBRANCY).coerceIn(1f, 3f),
+                    depth = prefs.getFloat(Prefs.KEY_DEPTH, Prefs.DEFAULT_DEPTH),
+                    dispersion = prefs.getFloat(Prefs.KEY_DISPERSION, Prefs.DEFAULT_DISPERSION),
+                )
+            }
+        } catch (t: Throwable) {
+            Lg.w(TAG, "app material read failed, use defaults", t)
+            defaultAppMaterial()
+        }
+        cachedAppMaterial = m
+        cachedAppMaterialAt = now
+        return m
+    }
+
+    private fun defaultAppMaterial() = AppGlassMaterial(
+        highlight = Prefs.DEFAULT_HIGHLIGHT,
+        highlightWidth = Prefs.DEFAULT_HIGHLIGHT_WIDTH,
+        highlightFalloff = Prefs.DEFAULT_HIGHLIGHT_FALLOFF,
+        highlightFloor = Prefs.DEFAULT_HIGHLIGHT_FLOOR,
+        highlightEnhance = Prefs.DEFAULT_HIGHLIGHT_ENHANCE,
+        lightAngleRad = Math.toRadians(Prefs.DEFAULT_LIGHT_ANGLE.toDouble()).toFloat(),
+        vibrancy = Prefs.DEFAULT_VIBRANCY,
+        depth = Prefs.DEFAULT_DEPTH,
+        dispersion = Prefs.DEFAULT_DISPERSION,
+    )
 
     /** 玻璃开关（TTL [SWITCH_TTL_MS] 重读，改动无需重启目标 App）。 */
     private fun glassEnabled(): Boolean {

@@ -1,0 +1,95 @@
+package com.coloros16.liquidglass
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * 三态壁纸接管接线：AOD 走模块通道，锁屏/桌面写系统壁纸，入口一律相册直选。
+ *
+ * ui 层带 android 依赖不能在纯 JVM 加载，源码侧断言一律读文本。
+ */
+class AodWallpaperTakeoverContractTest {
+
+    private fun src(path: String): String =
+        File("src/main/kotlin/com/coloros16/liquidglass/$path").readText()
+
+    @Test
+    fun eachStateCarriesItsOwnWallpaperTarget() {
+        val ui = src("ui/aod/AodSettingsUi.kt")
+        for (state in listOf("AOD", "LOCK", "HOME")) {
+            assertTrue(
+                "$state 页壁纸行必须带目标态",
+                ui.contains("AodNavAction.PickWallpaper(SceneState.$state)"),
+            )
+        }
+        assertTrue("回调按目标态分发", ui.contains("picker(action.state)"))
+    }
+
+    @Test
+    fun lockAndHomeWriteSystemWallpaperWithBackup() {
+        val activity = src("ui/SettingsActivity.kt")
+        val separator = src("ui/aod/LockWallpaperSeparator.kt")
+        assertTrue("锁屏写 FLAG_LOCK", activity.contains("applySystemWallpaper(uri, WallpaperManager.FLAG_LOCK, \"lock\")"))
+        assertTrue("桌面写 FLAG_SYSTEM", activity.contains("applySystemWallpaper(uri, WallpaperManager.FLAG_SYSTEM, \"home\")"))
+        assertTrue("跟随锁屏同时写桌面", activity.contains("if (flag == WallpaperManager.FLAG_LOCK && follow)"))
+        assertTrue("写前备份原壁纸", activity.contains("backupWallpaper(flag, label)"))
+        assertTrue("备份落到私有目录", separator.contains("\"wallpaper-backup\""))
+        assertTrue("真写系统壁纸", activity.contains("setBitmap(bmp, null, true, flags)"))
+        assertTrue("优先拷原始壁纸文件", separator.contains("wm.getWallpaperFile(flag)"))
+        assertTrue("拿不到原图要留诊断", separator.contains("wallpaper backup skipped state="))
+    }
+
+    /** 阳性对照：只改模块键不写系统壁纸 ⇒ 锁屏/桌面仍是旧图（用户报的现状）。 */
+    @Test
+    fun positiveControlModuleOnlyLeavesSystemWallpaper() {
+        val activity = src("ui/SettingsActivity.kt")
+        assertFalse(
+            "不得退回只存 aodPhoto 的旧链",
+            activity.contains("SceneState.LOCK -> {\n                pendingAodPhotoFrame = false\n                importAodPhoto(uri)"),
+        )
+    }
+
+    @Test
+    fun wallpaperPickerGoesToGalleryNotSystemPicker() {
+        val activity = src("ui/SettingsActivity.kt")
+        assertTrue("壁纸入口用 ACTION_PICK", activity.contains("Intent(Intent.ACTION_PICK, android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)"))
+        assertFalse("不得再用系统壁纸设置页", activity.contains("Intent.ACTION_SET_WALLPAPER"))
+        val ui = src("ui/aod/AodSettingsUi.kt")
+        assertFalse("Aod 页也不得再用系统壁纸设置页", ui.contains("Intent.ACTION_SET_WALLPAPER"))
+    }
+
+    @Test
+    fun aodBackdropFollowsLockWallpaper() {
+        val world = src("hook/aod/AodWorldLayer.kt")
+        assertTrue("优先锁屏壁纸", world.contains("wm.getWallpaperId(WallpaperManager.FLAG_LOCK)"))
+        assertTrue("未分设时回退桌面壁纸", world.contains("if (lockId > 0) WallpaperManager.FLAG_LOCK else WallpaperManager.FLAG_SYSTEM"))
+        assertTrue("判重键带壁纸 id", world.contains("lockKey != wallpaperId"))
+        assertTrue("桌面图独立缓存", world.contains("homeWallpaperId"))
+        assertTrue("解码按同一面取", world.contains("wm.getWallpaperFile(flag)"))
+    }
+
+    /** 相册结果链不得带 NEW_TASK：跨任务启动会让 startActivityForResult 收不到结果（实测回 CANCELED）。 */
+    @Test
+    fun galleryResultIntentMustNotLandInNewTask() {
+        val activity = src("ui/SettingsActivity.kt")
+        assertFalse(
+            "取结果用的相册 intent 不得加 NEW_TASK",
+            activity.contains(
+                "MediaStore.Images.Media.EXTERNAL_CONTENT_URI)\n" +
+                    "            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)",
+            ),
+        )
+        assertTrue("两处直选都要打开相册", activity.contains("wallpaperGalleryLauncher.launch(gallery)"))
+        assertTrue("AOD 照片也走相册", activity.contains("aodGalleryLauncher.launch(gallery)"))
+    }
+
+    /** 结果被丢弃时必须留诊断，否则「选了没反应」无从定位。 */
+    @Test
+    fun droppedPickResultIsLogged() {
+        val activity = src("ui/SettingsActivity.kt")
+        assertTrue(activity.contains("wallpaper pick dropped state="))
+        assertTrue(activity.contains("aod photo pick dropped code="))
+    }
+}

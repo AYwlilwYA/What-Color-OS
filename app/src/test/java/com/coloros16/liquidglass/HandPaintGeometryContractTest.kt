@@ -156,4 +156,38 @@ class HandPaintGeometryContractTest {
         assertEquals(72f, HandPaintMotion.copyAngleDeg(silk, 1), 0.0001f)
         assertEquals(288f, HandPaintMotion.copyAngleDeg(silk, 4), 0.0001f)
     }
+
+    @Test
+    fun pointsPerFrameDividesBySymmetryCopies() {
+        assertEquals(
+            3000,
+            HandPaintGeometry.pointsPerFrame(spirals = 1, rotates = 1, mirror = false),
+        )
+        assertEquals(
+            125,
+            HandPaintGeometry.pointsPerFrame(spirals = 2, rotates = 6, mirror = true),
+        )
+        assertEquals(
+            125,
+            HandPaintGeometry.pointsPerFrame(spirals = 1, rotates = 12, mirror = true),
+        )
+    }
+
+    /** 阳性对照：不按副本折算就是每帧上万线段，正是转场卡住数百毫秒的成因。 */
+    @Test
+    fun pointsPerFrameNeverExceedsSegmentBudget() {
+        for (spirals in 1..4) {
+            for (rotates in 1..12) {
+                for (mirror in listOf(true, false)) {
+                    val per = HandPaintGeometry.pointsPerFrame(spirals, rotates, mirror)
+                    val copies = spirals * rotates * (if (mirror) 2 else 1)
+                    assertTrue(
+                        "spirals=$spirals rotates=$rotates mirror=$mirror 超预算",
+                        per * copies <= HandPaintGeometry.SEGMENTS_PER_FRAME,
+                    )
+                    assertTrue("每帧至少一点", per >= 1)
+                }
+            }
+        }
+    }
 }

@@ -93,6 +93,32 @@ class SceneTimelineTest {
     }
 
     @Test
+    fun scrubPicksDirectedEdgeByMovement() {
+        assertEquals(TransitionEdge.AOD_TO_LOCK, SceneTimeline.scrubEdgeAt(0.3f, towardAod = false))
+        assertEquals(TransitionEdge.LOCK_TO_AOD, SceneTimeline.scrubEdgeAt(0.3f, towardAod = true))
+        assertEquals(TransitionEdge.LOCK_TO_HOME, SceneTimeline.scrubEdgeAt(0.7f, towardAod = false))
+        assertEquals(TransitionEdge.HOME_TO_LOCK, SceneTimeline.scrubEdgeAt(0.7f, towardAod = true))
+        assertEquals(TransitionEdge.LOCK_TO_AOD, SceneTimeline.scrubEdgeAt(0.5f, towardAod = true))
+        assertEquals(TransitionEdge.LOCK_TO_HOME, SceneTimeline.scrubEdgeAt(0.5f, towardAod = false))
+    }
+
+    @Test
+    fun scrubLocalTIsComplementWhenReversing() {
+        for (p in listOf(0f, 0.1f, 0.25f, 0.49f)) {
+            assertEquals(p / 0.5f, SceneTimeline.scrubLocalT(p, towardAod = false), 1e-6f)
+            assertEquals(1f - p / 0.5f, SceneTimeline.scrubLocalT(p, towardAod = true), 1e-6f)
+        }
+        for (p in listOf(0.75f, 1f)) {
+            val t = (p - 0.5f) / 0.5f
+            assertEquals(t, SceneTimeline.scrubLocalT(p, towardAod = false), 1e-6f)
+            assertEquals(1f - t, SceneTimeline.scrubLocalT(p, towardAod = true), 1e-6f)
+        }
+        // 锁屏锚点两向都落在锁屏：朝息屏取 LOCK_TO_AOD 起点，朝锁屏取 LOCK_TO_HOME 起点。
+        assertEquals(0f, SceneTimeline.scrubLocalT(0.5f, towardAod = true), 1e-6f)
+        assertEquals(0f, SceneTimeline.scrubLocalT(0.5f, towardAod = false), 1e-6f)
+    }
+
+    @Test
     fun timelineLocalTIsClamped() {
         assertEquals(0f, SceneTimeline.localT(-1f), 1e-6f)
         assertEquals(1f, SceneTimeline.localT(2f), 1e-6f)

@@ -73,23 +73,25 @@ class EffectCapabilityWiringContractTest {
         assertFalse("新签名不含任何默认值", newSig.contains("= false"))
     }
 
-    /** 显式降级值必须存在且三项全 false，供调用方主动表达「能力都不可用」。 */
+    /** 显式降级值必须存在且四项全 false，供调用方主动表达「能力都不可用」。 */
     @Test
     fun explicitNoneIsAvailableButNotImplicit() {
         assertFalse(EffectCapabilities.NONE.hasGyro)
         assertFalse(EffectCapabilities.NONE.panoramaAodActive)
         assertFalse(EffectCapabilities.NONE.photoSceneAvailable)
+        assertFalse(EffectCapabilities.NONE.scene3dActive)
     }
 
     // ---------------------------------------------------------------- hook 接线
 
     @Test
-    fun hookPassesAllThreeCapabilities() {
+    fun hookPassesAllFourCapabilities() {
         val src = body(stage(), "effectiveEffects")
         assertTrue("hook 必须传能力快照", src.contains("EffectResolver.resolve(settings, caps)"))
         assertTrue("陀螺仪走探针", src.contains("hasGyro = gyroAvailable()"))
         assertTrue("全景走共用判定", src.contains("panoramaAodActive = panoramaAodActiveOf(styleId())"))
         assertTrue("图片场景显式给 false", src.contains("photoSceneAvailable = false"))
+        assertTrue("3D 壁纸走探针", src.contains("scene3dActive = scene3dActive()"))
         assertFalse("不得再只传 settings", src.contains("EffectResolver.resolve(settings)\n"))
     }
 
@@ -115,11 +117,24 @@ class EffectCapabilityWiringContractTest {
         assertFalse("不反射隐藏字段", src.contains("getDeclaredField"))
     }
 
+    /** 3D 壁纸判定按 TTL 惰性复查：不逐帧查壁纸服务，也不用定时器。 */
+    @Test
+    fun scene3dProbeIsCachedAndNotPolled() {
+        val src = body(stage(), "scene3dActive")
+        assertTrue("先读缓存", src.contains("scene3dCached?.let"))
+        assertTrue("TTL 复查", src.contains("SCENE3D_TTL_MS"))
+        assertTrue("走动态壁纸查询", src.contains("wallpaperInfo != null"))
+        assertFalse("禁定时器", src.contains("postDelayed"))
+        assertFalse("禁睡眠轮询", src.contains("Thread.sleep"))
+        assertFalse("禁固定间隔执行器", src.contains("ScheduledExecutor"))
+    }
+
     /** 热重载必须清能力缓存与门槛结论键，否则新一代带着旧判定跑。 */
     @Test
     fun hotReloadClearsCapabilityCache() {
         val src = body(stage(), "shutdownForHotReload")
         assertTrue("清陀螺仪缓存", src.contains("gyroCached = null"))
+        assertTrue("清 3D 壁纸缓存", src.contains("scene3dCached = null"))
         assertTrue("清门槛结论键", src.contains("lastEffectGateKey = \"\""))
     }
 
@@ -134,8 +149,20 @@ class EffectCapabilityWiringContractTest {
         assertTrue("按结论判重不逐帧打", log.contains("if (key == lastEffectGateKey) return"))
         assertTrue("打陀螺仪真值", log.contains("gyro=\${caps.hasGyro}"))
         assertTrue("打全景真值", log.contains("panorama=\${caps.panoramaAodActive}"))
+        assertTrue("打 3D 壁纸真值", log.contains("scene3d=\${caps.scene3dActive}"))
         assertTrue("打当前样式", log.contains("style=\${styleId()}"))
         assertTrue("两槽原因都打", log.contains("wp=") && log.contains("sp="))
+    }
+
+    /** 液态/光栅/闪卡只填 special 槽：无画法诊断不能只看壁纸槽，否则真机静默。 */
+    @Test
+    fun noKindDiagnosticCoversSpecialOnly() {
+        val src = File(
+            "src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodEffectOverlay.kt",
+        ).readText()
+        assertTrue("判据含壁纸槽", src.contains("effectId != EffectCatalog.LOCK_WP_NONE"))
+        assertTrue("判据含特殊槽", src.contains("specialId != EffectCatalog.LOCK_SP_NONE"))
+        assertTrue("两槽合取后才打日志", src.contains("if (wpActive || spActive)"))
     }
 
     // ---------------------------------------------------------------- 三侧同源
@@ -191,7 +218,7 @@ class EffectCapabilityWiringContractTest {
 
     // ---------------------------------------------------------------- 影响面
 
-    /** 受影响面穷举：只有 requiresPanoramaAod 的三款在 hook 旧口径下被拦。 */
+    /** 受影响面穷举：requiresPanoramaAod 的效果在 hook 旧口径下被拦。 */
     @Test
     fun onlyPanoramaRequiringEffectsWereAffected() {
         val affected = EffectCatalog.all.filter { it.implemented && it.requiresPanoramaAod }.map { it.id }
@@ -200,6 +227,10 @@ class EffectCapabilityWiringContractTest {
                 EffectCatalog.LOCK_SP_LIQUID,
                 EffectCatalog.LOCK_SP_LENTICULAR,
                 EffectCatalog.LOCK_SP_FLASH_CARD,
+                EffectCatalog.LOCK_SP_FLASH_CARD_D2,
+                EffectCatalog.LOCK_SP_FLASH_CARD_D3,
+                EffectCatalog.LOCK_SP_FLASH_CARD_D4,
+                EffectCatalog.LOCK_SP_FLASH_CARD_D5,
             ).sorted(),
             affected.sorted(),
         )
@@ -208,7 +239,12 @@ class EffectCapabilityWiringContractTest {
     /** 阳性对照：旧口径（全 false）与健康口径（全景+陀螺仪）对这三款结论必须不同。 */
     @Test
     fun positiveControlOldAllFalseBlockedThoseThree() {
-        val healthy = EffectCapabilities(hasGyro = true, panoramaAodActive = true, photoSceneAvailable = false)
+        val healthy = EffectCapabilities(
+            hasGyro = true,
+            panoramaAodActive = true,
+            photoSceneAvailable = false,
+            scene3dActive = false,
+        )
         for (id in listOf(
             EffectCatalog.LOCK_SP_LIQUID,
             EffectCatalog.LOCK_SP_LENTICULAR,
@@ -229,7 +265,12 @@ class EffectCapabilityWiringContractTest {
     /** 不受影响面：BOKEH 只要 dynamic、纹理五款无任何 requires ⇒ 新旧口径逐位相同。 */
     @Test
     fun bokehAndTexturesUnchangedByCapabilityFix() {
-        val healthy = EffectCapabilities(hasGyro = true, panoramaAodActive = true, photoSceneAvailable = false)
+        val healthy = EffectCapabilities(
+            hasGyro = true,
+            panoramaAodActive = true,
+            photoSceneAvailable = false,
+            scene3dActive = false,
+        )
         val s = EffectSettings.defaults()
         s.allowAodDynamic = true
         s.lockSpecialEffect = EffectCatalog.LOCK_SP_BOKEH
@@ -248,15 +289,25 @@ class EffectCapabilityWiringContractTest {
         }
     }
 
-    /** DEPTH_3D 本就未实现 ⇒ 两侧都拦，能力补齐不改它的结论。 */
+    /** DEPTH_3D 需静态壁纸：3D 场景壁纸在场按贴图类同口径拦，其余能力补齐即放行。 */
     @Test
-    fun depth3dStillBlockedByUnimplementedNotCapability() {
+    fun depth3dGatedByStaticWallpaperNotCapability() {
         val s = EffectSettings.defaults()
         s.lockSpecialEffect = EffectCatalog.LOCK_SP_DEPTH_3D
-        val all = EffectCapabilities(hasGyro = true, panoramaAodActive = true, photoSceneAvailable = true)
+        val healthy = EffectCapabilities(
+            hasGyro = true,
+            panoramaAodActive = true,
+            photoSceneAvailable = true,
+            scene3dActive = false,
+        )
         assertEquals(
-            EffectBlockReason.UNIMPLEMENTED,
-            EffectResolver.resolve(s, all).lockSpecial.reason,
+            EffectBlockReason.NONE,
+            EffectResolver.resolve(s, healthy).lockSpecial.reason,
+        )
+        val live = healthy.copy(scene3dActive = true)
+        assertEquals(
+            EffectBlockReason.NEEDS_STATIC_WALLPAPER,
+            EffectResolver.resolve(s, live).lockSpecial.reason,
         )
     }
 }

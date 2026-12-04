@@ -99,7 +99,7 @@ class LensBlurClearWiringContractTest {
     @Test
     fun drawnAfterBackdropBeforeDim() {
         val b = body(world(), "drawLens")
-        val backdrop = b.indexOf("drawBackdrop(canvas, width, height, bmp, wallpaperScale)")
+        val backdrop = b.indexOf("drawBackdrop(canvas, width, height,")
         val blur = b.indexOf("drawBlurClear(canvas, width, height, r, edge, t, wallpaperScale)")
         val dim = b.indexOf("dimPaint.color = Color.argb(")
         assertTrue("底图调用必须在", backdrop >= 0)

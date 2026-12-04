@@ -42,8 +42,10 @@ object SeedlingNotifPolicy {
         }
     }
 
-    /** 通知动作语义（词表照参考 q.java:41-55）。 */
-    enum class ActionSemantic { ANSWER, DECLINE, HANGUP, SPEAKER, PAUSE, STOP, RESUME, SNOOZE, REPLY, OTHER }
+    /** 通知动作语义分类。 */
+    enum class ActionSemantic {
+        ANSWER, DECLINE, HANGUP, SPEAKER, PAUSE, STOP, RESUME, RESET, LAP, SNOOZE, REPLY, MARK_READ, COPY, OTHER
+    }
 
     fun actionSemantic(title: String?): ActionSemantic {
         if (title.isNullOrBlank()) return ActionSemantic.OTHER
@@ -56,9 +58,13 @@ object SeedlingNotifPolicy {
             t.contains("免提") || t.contains("扬声器") || Regex("speaker(phone)?").containsMatchIn(low) || Regex("hands-?free").containsMatchIn(low) -> ActionSemantic.SPEAKER
             t.contains("稍后提醒") || t.contains("再响") || t.contains("贪睡") || low == "snooze" -> ActionSemantic.SNOOZE
             t.contains("继续") || t.contains("恢复") || low == "resume" || low == "continue" -> ActionSemantic.RESUME
+            t.contains("重置") || t.contains("复位") || t.contains("清零") || low == "reset" -> ActionSemantic.RESET
+            t.contains("计次") || t.contains("计圈") || low == "lap" -> ActionSemantic.LAP
             t.contains("暂停") || low == "pause" -> ActionSemantic.PAUSE
             t.contains("停止") || t.contains("取消") || t.contains("关闭") || low == "stop" || low == "cancel" || low == "dismiss" -> ActionSemantic.STOP
             t.contains("回复") || low == "reply" -> ActionSemantic.REPLY
+            t.contains("已读") || low == "mark as read" || low == "mark read" || low == "read" -> ActionSemantic.MARK_READ
+            t.contains("复制") || low == "copy" || low.startsWith("copy ") -> ActionSemantic.COPY
             else -> ActionSemantic.OTHER
         }
     }
@@ -71,8 +77,11 @@ object SeedlingNotifPolicy {
         ActionSemantic.PAUSE -> "PAUSE"
         ActionSemantic.STOP -> "CLOSE"
         ActionSemantic.RESUME -> "PLAY"
+        ActionSemantic.RESET -> "RESET"
+        ActionSemantic.LAP -> "FLAG"
         ActionSemantic.SNOOZE -> "TIMER"
         ActionSemantic.REPLY -> "MESSAGE"
+        ActionSemantic.MARK_READ, ActionSemantic.COPY -> "CHECK"
         ActionSemantic.OTHER -> "INFO"
     }
 
@@ -118,6 +127,9 @@ object SeedlingNotifPolicy {
 
     /** TIMER 活动优先级：响铃 85，否则默认 60。 */
     fun timerPriority(ringing: Boolean): Int = if (ringing) 85 else SeedlingKind.TIMER.defaultPriority
+
+    /** 新通知瞬时抢占主岛优先级。 */
+    fun messageBurstPriority(): Int = SeedlingKind.MESSAGE_BURST_PRIORITY
 
     /**
      * 通话胶囊文案（参考 §2.3 callType/callPersonName）：

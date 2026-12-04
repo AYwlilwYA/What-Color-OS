@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass
 
+import com.coloros16.liquidglass.engine.EffectOverlayPolicy
 import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.effect.EffectTextureCatalog
 import org.junit.Assert.assertEquals
@@ -87,23 +88,48 @@ class EffectHookRenderParityContractTest {
     }
 
     @Test
-    fun overlayDispatchesAllFourKinds() {
+    fun overlayDispatchesRemainingKinds() {
         val src = body(overlay(), "render")
-        assertTrue("魅族分支", src.contains("if (kind != null) return renderMeizu("))
-        assertTrue("贴图分支", src.contains("if (spec != null) return renderTexture("))
-        assertTrue("景深分支", src.contains("depth -> TiltShiftRenderer.render("))
-        assertTrue("模糊分支", src.contains("blurred -> TiltShiftRenderer.blurred("))
+        assertTrue("魅族分支", src.contains("kind != null -> renderMeizu("))
+        assertTrue("贴图分支", src.contains("spec != null -> renderTexture("))
+        assertTrue("模糊分支", src.contains("blurred && wall != null ->") && src.contains("TiltShiftRenderer.blurred("))
+        assertFalse("景深不走移轴糊化（口径纠正）", src.contains("TiltShiftRenderer.render("))
     }
 
-    /** 分派顺序必须与预览一致：魅族 > 贴图 > 景深 > 模糊。 */
+    /** 分派顺序必须与预览一致：魅族 > 贴图 > 模糊；景深两侧都不在这条管线里。 */
     @Test
     fun dispatchOrderMatchesPreview() {
         val hook = body(overlay(), "render")
         val prev = body(preview(), "requestEffectLayer")
         assertTrue(hook.indexOf("kind != null") < hook.indexOf("spec != null"))
-        assertTrue(hook.indexOf("spec != null") < hook.indexOf("depth ->"))
         assertTrue(prev.indexOf("meizu != null") < prev.indexOf("textured ->"))
-        assertTrue(prev.indexOf("textured ->") < prev.indexOf("depth ->"))
+        assertFalse("预览也不再把景深当整屏效果层", prev.contains("depth ->"))
+    }
+
+    // ---------------------------------------------------------------- 景深主体层
+
+    /** 景深是「主体压在时钟之上」：构建走 AodSubjectOverlay，绘制必须排在自绘时钟之后。 */
+    @Test
+    fun subjectLayerDrawsAboveSelfClock() {
+        val src = body(layer(), "onDraw")
+        val clock = src.indexOf("drawSelfClock(")
+        val subject = src.indexOf("drawSubject(")
+        assertTrue("时钟与主体层都要画", clock >= 0 && subject >= 0)
+        assertTrue("主体层必须在时钟之后", clock < subject)
+        val draw = body(layer(), "drawSubject")
+        assertTrue("只认景深槽位", draw.contains("EffectCatalog.LOCK_SP_BOKEH"))
+        assertTrue("取主体层", draw.contains("AodSubjectOverlay.peek("))
+        assertTrue("只出锁屏面", draw.contains("SceneState.LOCK"))
+    }
+
+    /** 预览与 hook 共用同一份掩码来源与同一个抠层渲染器。 */
+    @Test
+    fun subjectLayerSharedByPreviewAndHook() {
+        assertTrue("hook 侧构建主体层", stage().contains("AodSubjectOverlay.request("))
+        val prev = body(preview(), "requestSubjectLayer")
+        assertTrue("预览走同一掩码来源", prev.contains("SubjectMaskProvider.maskFor("))
+        assertTrue("预览走同一抠层渲染器", prev.contains("SubjectLayerRenderer.render("))
+        assertFalse("预览无掩码时不拿移轴冒充", prev.contains("TiltShiftRenderer.render("))
     }
 
     // ---------------------------------------------------------------- 贴图档折射与糊底
@@ -111,19 +137,25 @@ class EffectHookRenderParityContractTest {
     @Test
     fun texturePathRefractsAndBlursBackdrop() {
         val src = body(overlay(), "renderTexture")
-        assertTrue("按需糊底", src.contains("EffectTextureCatalog.needsBlur(spec, false)"))
-        assertTrue("糊底走共用件", src.contains("AodBitmap.blur(base, spec.blurStep, spec.blurRadius)"))
-        assertTrue("折射底图", src.contains("EffectTextureRenderer.refract("))
-        assertTrue("再叠玻璃染色", src.contains("EffectTextureRenderer.render(source, spec"))
-        assertTrue("叠上去", src.contains("EffectTextureRenderer.draw(Canvas(refracted), glass"))
+        assertTrue("按滑杆决定糊底档", src.contains("EffectTextureCatalog.needsBlurAt(spec, blurAmount)"))
+        assertTrue(
+            "糊底走共用件且半径按滑杆",
+            src.contains("AodBitmap.blurGaussian(") &&
+                src.contains("EffectTextureCatalog.blurRadius(spec, blurAmount)"),
+        )
+        assertTrue(
+            "单遍原版合成（折射+高光+玻璃混合）",
+            src.contains("EffectTextureRenderer.compose(") &&
+                src.contains("EffectTextureCatalog.usesBlurVariant(spec, blurAmount)"),
+        )
     }
 
     /** 阳性对照：修前只调 render 不调 refract ⇒ 只有玻璃染色没有几何折射。 */
     @Test
     fun positiveControlOldTexturePathHadNoRefraction() {
         val src = overlay()
-        assertTrue("现在必须有折射", src.contains("EffectTextureRenderer.refract("))
-        assertTrue("预览一直有折射", preview().contains("EffectTextureRenderer.refract("))
+        assertTrue("现在必须走原版合成", src.contains("EffectTextureRenderer.compose("))
+        assertTrue("预览同源", preview().contains("EffectTextureRenderer.compose("))
     }
 
     @Test
@@ -139,7 +171,8 @@ class EffectHookRenderParityContractTest {
     fun worldExposesDecodedWallpaper() {
         assertTrue(
             "世界层暴露已解码壁纸",
-            world().contains("fun wallpaperOrNull(): Bitmap? = wallpaper?.takeIf { !it.isRecycled && !liveWallpaper }"),
+            world().contains("fun wallpaperOrNull(): Bitmap? {") &&
+                world().contains("fun homeWallpaperOrNull(): Bitmap? {"),
         )
     }
 
@@ -159,15 +192,20 @@ class EffectHookRenderParityContractTest {
             assertTrue("$fn 必须先按需解码", at >= 0)
             assertTrue("$fn 必须在取图之前", at < take)
         }
-        assertTrue("取到的图要传给构建", src.contains("slot.intensity, wall, layer.width, layer.height"))
+        assertTrue("取到的图要传给构建", src.contains("intensity, wall, layer.width, layer.height"))
     }
 
-    /** 需要底图的三类无壁纸时不画并记日志，不能静默出空层。 */
+    /** 需要底图的档无壁纸时不画并记日志，不能静默出空层；景深同理走自己的构建。 */
     @Test
     fun backdropDependentKindsRequireWallpaper() {
         val src = body(overlay(), "request")
-        assertTrue(src.contains("if (kind != null || blurred || depth) {"))
+        assertTrue(src.contains("if (kind != null || blurred || liquid || raster || flashStyle != 0) {"))
         assertTrue(src.contains("effect-nowall"))
+        val sub = File(
+            "src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodSubjectOverlay.kt",
+        ).readText()
+        assertTrue("景深无底图不构建", sub.contains("if (wall == null)"))
+        assertTrue("景深无底图有诊断", sub.contains("subject-nowall"))
     }
 
     // ---------------------------------------------------------------- 判重键
@@ -205,8 +243,22 @@ class EffectHookRenderParityContractTest {
         val peek = body(layer(), "drawEffect")
         assertTrue(
             "取层与建层必须同键",
-            peek.contains("id, effectSpecialId, effectIntensity, effectWall, width, height"),
+            peek.contains("id, effectSpecialId, effectWallIntensity, effectWall, width, height") &&
+                peek.contains("specialIntensity = effectIntensity"),
         )
+    }
+
+    /** 景深可单独选中：不得因为壁纸槽为空就在绘制入口整帧丢弃。 */
+    @Test
+    fun specialOnlyEffectStillDraws() {
+        val src = body(layer(), "drawEffect")
+        assertFalse("不得再用壁纸 id 空即 return", src.contains("val id = effectId ?: return"))
+        assertTrue(
+            "槽位判定走共用策略",
+            src.contains("EffectOverlayPolicy.hasDrawableSlot(id, effectSpecialId)"),
+        )
+        assertTrue(EffectOverlayPolicy.hasDrawableSlot(null, EffectCatalog.LOCK_SP_BOKEH))
+        assertFalse(EffectOverlayPolicy.hasDrawableSlot(null, EffectCatalog.LOCK_SP_NONE))
     }
 
     // ---------------------------------------------------------------- 特殊效果与强度来源
@@ -240,11 +292,10 @@ class EffectHookRenderParityContractTest {
     @Test
     fun intermediateBitmapsAreRecycledButNotTheInputWallpaper() {
         val tex = body(overlay(), "renderTexture")
-        assertTrue("玻璃层用完回收", tex.contains("glass.recycle()"))
         assertTrue("糊底中间图回收", tex.contains("backdrop.recycle()"))
         assertTrue("不回收入参壁纸", tex.contains("base !== wall"))
         val meizu = body(overlay(), "renderMeizu")
-        assertTrue("灰度图回收", meizu.contains("gray?.recycle()"))
+        assertTrue("共享雾花纹理不得就地回收", !meizu.contains("fog?.first?.recycle()"))
         assertTrue("不回收入参壁纸", meizu.contains("base !== wall"))
     }
 
@@ -256,9 +307,9 @@ class EffectHookRenderParityContractTest {
     }
 
     @Test
-    fun fogGrayPathMatchesPreview() {
-        assertTrue(overlay().contains("FOG_GRAY_PATH = \"effect/meizu/fog.png\""))
-        assertTrue(preview().contains("\"effect/meizu/fog.png\""))
+    fun fogTexturesSharedBetweenHookAndPreview() {
+        assertTrue(overlay().contains("MeizuGlassRenderer.fogTextures()"))
+        assertTrue(preview().contains("MeizuGlassRenderer.fogTextures()"))
     }
 
     @Test

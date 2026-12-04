@@ -21,13 +21,15 @@ class Mat4 {
         m[15] = 1f
     }
 
-    fun perspective(fovYDeg: Float, aspect: Float, near: Float, far: Float) {
+    /** [shiftX] 为画面横向偏移（NDC，正数把画面内容右移），0 表示居中。 */
+    fun perspective(fovYDeg: Float, aspect: Float, near: Float, far: Float, shiftX: Float = 0f) {
         m.fill(0f)
         val fov = fovYDeg.coerceIn(10f, 130f)
         val f = 1f / tan(Math.toRadians(fov.toDouble() * 0.5)).toFloat()
         val a = if (aspect > 0.0001f) aspect else 1f
         m[0] = f / a
         m[5] = f
+        m[8] = -shiftX
         m[10] = (far + near) / (near - far)
         m[11] = -1f
         m[14] = (2f * far * near) / (near - far)
@@ -163,9 +165,9 @@ object CameraMatrices {
      * 指定远裁剪面的投影：世界尺度大的场景（相机距离超过默认远面）必须用它，
      * 否则整幅几何被远面裁掉、画面全黑。
      */
-    fun buildProjection(pose: CameraPose, aspect: Float, farPlane: Float, out: Mat4) {
+    fun buildProjection(pose: CameraPose, aspect: Float, farPlane: Float, out: Mat4, shiftX: Float = 0f) {
         val far = if (farPlane > NEAR_PLANE) farPlane else FAR_PLANE
-        out.perspective(pose.fovDeg, aspect, NEAR_PLANE, far)
+        out.perspective(pose.fovDeg, aspect, NEAR_PLANE, far, shiftX)
     }
 
     fun buildViewProjection(pose: CameraPose, aspect: Float, out: Mat4, scratch: Mat4 = Mat4()) {

@@ -69,7 +69,7 @@ __pycache__/
 
 # 误重定向产生的空文件
 /0
-/0}
+/0\}
 /1f
 /=
 /nul
@@ -86,3 +86,7 @@ __pycache__/
 /_tmp_drip_fw/
 /bti_thunk_dis.txt
 /clockcont.mp4
+
+# CodeConnect 索引
+.codeconnect/
+.codeconnect.toml

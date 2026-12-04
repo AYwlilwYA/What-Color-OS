@@ -465,8 +465,8 @@ object Prefs {
      *  false = 跳过该覆盖层只显玻璃（默认，与现状一致）。 */
     const val KEY_TILE_ON_BLUE_GLASS = "tile_on_blue_glass"
     const val DEFAULT_TILE_ON_BLUE_GLASS = false
-    /** 双层玻璃渲染：true = 允许磁贴内层玻璃与外层叠加渲染（默认，与现状一致）；
-     *  false = 内层不再走模块自绘玻璃，回退系统原样。 */
+    /** 双层玻璃渲染：true = 允许磁贴内层玻璃与外层叠加渲染（默认）；
+     *  false = 内层不再绘制（如横向大磁贴的小圆底），外层玻璃保留。 */
     const val KEY_DOUBLE_LAYER_GLASS = "double_layer_glass"
     const val DEFAULT_DOUBLE_LAYER_GLASS = true
 
@@ -591,6 +591,11 @@ object Prefs {
     /** 息屏到锁屏连贯过渡默认值（false = 保持系统原样） */
     const val DEFAULT_ALIVE_AOD_HANDOFF = false
 
+    /** 三态过渡 V2 开关：true = 薄信号 + 自驱时间轴 + 常驻独立幕布；默认 false（走旧链路）。 */
+    const val KEY_ALIVE_AOD_STAGE_V2 = "alive_aod_stage_v2"
+    /** 三态过渡 V2 默认值（false = 旧链路） */
+    const val DEFAULT_ALIVE_AOD_STAGE_V2 = false
+
     /** 息屏样式开关：true = 接管息屏界面的时钟与动效样式。默认 false（系统原样）。 */
     const val KEY_ALIVE_AOD_STYLE = "alive_aod_style"
     /** 息屏样式默认值（false = 保持系统原样） */
@@ -614,6 +619,12 @@ object Prefs {
     /** 接管壁纸开关：true = 息屏/锁屏使用模块接管的壁纸。默认 false（系统原样）。 */
     const val KEY_ALIVE_AOD_WALLPAPER = "alive_aod_wallpaper"
     const val DEFAULT_ALIVE_AOD_WALLPAPER = false
+
+    /** 月球锁屏落地点下标：壁纸服务写入框架侧，AOD 蒙层读取以逐帧对齐交接。 */
+    const val KEY_MOON_LOCK_LANDING = "moon_lock_landing"
+
+    /** 月球桌面落地点下标：壁纸服务写入框架侧，AOD 蒙层读取以逐帧对齐交接。 */
+    const val KEY_MOON_HOME_LANDING = "moon_home_landing"
 
     /** 熄屏显示开关：true = 熄屏后显示息屏界面。默认 false（系统原样）。 */
     const val KEY_ALIVE_AOD_SCREEN = "alive_aod_screen"
@@ -646,6 +657,10 @@ object Prefs {
     const val KEY_AOD_LAYOUT_CONFIG = "aod_layout_config"
     /** 编辑配置默认值（空 = 默认）。 */
     const val DEFAULT_LAYOUT_CONFIG = ""
+
+    /** 隐藏息屏时钟：隐藏后息屏内容与效果照常显示。默认 false（显示）。 */
+    const val KEY_AOD_CLOCK_HIDDEN = "aod_clock_hidden"
+    const val DEFAULT_AOD_CLOCK_HIDDEN = false
 
     // ---------- 锁屏玻璃：时钟字形 / 小组件卡片 / 底部圆钮 ----------
     /** 锁屏玻璃总开关；关闭时锁屏恢复系统原生外观。 */
@@ -828,7 +843,7 @@ object Prefs {
 
     /** 接管岛位置跟随挖孔（false=屏幕居中；true=左/右挖孔贴边）。 */
     const val KEY_SEEDLING_ANCHOR_FOLLOW = "seedling_anchor_follow"
-    const val DEFAULT_SEEDLING_ANCHOR_FOLLOW = false
+    const val DEFAULT_SEEDLING_ANCHOR_FOLLOW = true
 
     /** 展开卡包住摄像头（true=卡从胶囊高度起、摄像头位置挖空；false=卡顶让到摄像头下方）。 */
     const val KEY_SEEDLING_CARD_WRAP_CUTOUT = "seedling_card_wrap_cutout"
@@ -837,6 +852,86 @@ object Prefs {
     /** 接管大卡样式模式（apple=单卡横滑换卡 / op=拉开所有卡竖排）。 */
     const val KEY_SEEDLING_CARD_MODE = "seedling_card_mode"
     const val DEFAULT_SEEDLING_CARD_MODE = "apple"
+
+    /** 接管岛摆放：大卡左右边距 dp（4~24）。 */
+    const val KEY_SEEDLING_CARD_MARGIN_DP = "seedling_card_margin_dp"
+    const val DEFAULT_SEEDLING_CARD_MARGIN_DP = 16f
+
+    /** 接管岛摆放：胶囊端部内边距 dp（4~32）。 */
+    const val KEY_SEEDLING_PAD_END_DP = "seedling_pad_end_dp"
+    const val DEFAULT_SEEDLING_PAD_END_DP = 14f
+
+    /** 接管岛摆放：副岛与主岛间距 dp（0~16）。 */
+    const val KEY_SEEDLING_SATELLITE_GAP_DP = "seedling_satellite_gap_dp"
+    const val DEFAULT_SEEDLING_SATELLITE_GAP_DP = 5f
+
+    /** 接管岛摆放：大卡圆角 dp（0~32）。 */
+    const val KEY_SEEDLING_CARD_RADIUS_DP = "seedling_card_radius_dp"
+    const val DEFAULT_SEEDLING_CARD_RADIUS_DP = 20f
+
+    /** 接管岛摆放：大卡与摄像头/状态栏的间距 dp（0~24）。 */
+    const val KEY_SEEDLING_CARD_HOLE_GAP_DP = "seedling_card_hole_gap_dp"
+    const val DEFAULT_SEEDLING_CARD_HOLE_GAP_DP = 8f
+
+    /** 接管岛摆放：媒体卡文字块左右偏移 dp（-16~16）。 */
+    const val KEY_SEEDLING_MEDIA_TEXT_OFFSET_X_DP = "seedling_media_text_offset_x_dp"
+    const val DEFAULT_SEEDLING_MEDIA_TEXT_OFFSET_X_DP = 0f
+
+    /** 接管岛摆放：媒体卡文字块上下偏移 dp（-12~12）。 */
+    const val KEY_SEEDLING_MEDIA_TEXT_OFFSET_Y_DP = "seedling_media_text_offset_y_dp"
+    const val DEFAULT_SEEDLING_MEDIA_TEXT_OFFSET_Y_DP = 0f
+
+    /** 接管岛摆放：紧凑卡文字块左右偏移 dp（-16~16）。 */
+    const val KEY_SEEDLING_COMPACT_TEXT_OFFSET_X_DP = "seedling_compact_text_offset_x_dp"
+    const val DEFAULT_SEEDLING_COMPACT_TEXT_OFFSET_X_DP = 0f
+
+    /** 接管岛摆放：紧凑卡文字块上下偏移 dp（-12~12）。 */
+    const val KEY_SEEDLING_COMPACT_TEXT_OFFSET_Y_DP = "seedling_compact_text_offset_y_dp"
+    const val DEFAULT_SEEDLING_COMPACT_TEXT_OFFSET_Y_DP = 0f
+
+    /** 接管岛摆放：媒体卡歌名字号 sp（10~24）。 */
+    const val KEY_SEEDLING_MEDIA_TITLE_SP = "seedling_media_title_sp"
+    const val DEFAULT_SEEDLING_MEDIA_TITLE_SP = 16f
+
+    /** 接管岛摆放：媒体卡歌手字号 sp（8~20）。 */
+    const val KEY_SEEDLING_MEDIA_SUBTITLE_SP = "seedling_media_subtitle_sp"
+    const val DEFAULT_SEEDLING_MEDIA_SUBTITLE_SP = 12f
+
+    /** 接管岛摆放：媒体卡歌名基线 dp（16~60）。 */
+    const val KEY_SEEDLING_MEDIA_TITLE_BASELINE_DP = "seedling_media_title_baseline_dp"
+    const val DEFAULT_SEEDLING_MEDIA_TITLE_BASELINE_DP = 33f
+
+    /** 接管岛摆放：媒体卡歌手基线 dp（28~80）。 */
+    const val KEY_SEEDLING_MEDIA_SUBTITLE_BASELINE_DP = "seedling_media_subtitle_baseline_dp"
+    const val DEFAULT_SEEDLING_MEDIA_SUBTITLE_BASELINE_DP = 51f
+
+    /** 接管岛摆放：紧凑卡歌词字号 sp（8~16）。 */
+    const val KEY_SEEDLING_LYRIC_SP = "seedling_lyric_sp"
+    const val DEFAULT_SEEDLING_LYRIC_SP = 11f
+
+    /** 接管岛摆放：紧凑卡歌词相对副文案下移 dp（8~30）。 */
+    const val KEY_SEEDLING_LYRIC_OFFSET_DP = "seedling_lyric_offset_dp"
+    const val DEFAULT_SEEDLING_LYRIC_OFFSET_DP = 18f
+
+    /** 接管岛摆放：后方堆叠层数（1~3）。 */
+    const val KEY_SEEDLING_STACK_LAYERS = "seedling_stack_layers"
+    const val DEFAULT_SEEDLING_STACK_LAYERS = 2f
+
+    /** 接管岛摆放：堆叠每层露出高度 dp（8~16）。 */
+    const val KEY_SEEDLING_STACK_PEEK_DP = "seedling_stack_peek_dp"
+    const val DEFAULT_SEEDLING_STACK_PEEK_DP = 12f
+
+    /** 接管岛摆放：堆叠后方每层宽度比例（0.80~1.00）。 */
+    const val KEY_SEEDLING_STACK_SCALE = "seedling_stack_scale"
+    const val DEFAULT_SEEDLING_STACK_SCALE = 0.92f
+
+    /** 接管岛摆放：堆叠后方每层淡化比例（0~0.40）。 */
+    const val KEY_SEEDLING_STACK_FADE = "seedling_stack_fade"
+    const val DEFAULT_SEEDLING_STACK_FADE = 0.15f
+
+    /** 接管岛接系统 heads-up 决策：岛已呈现的通知压掉原生横幅（参考默认开）。 */
+    const val KEY_SEEDLING_HEADS_UP_SUPPRESS = "seedling_heads_up_suppress"
+    const val DEFAULT_SEEDLING_HEADS_UP_SUPPRESS = true
 
     /** 接管岛 kind 级开关（默认照参考表：media/call/timer/status/live 开，message/face/code 关）。 */
     const val KEY_SEEDLING_KIND_MEDIA = "seedling_kind_media"
@@ -1224,114 +1319,83 @@ object Prefs {
         }
     }
 
-    // ---------- 统一界面圆角（doc/spec/101，2026-10-11） ----------
-    //
-    // 需求（用户原话）：「有人反馈统一圆角好看，建议加一个统一界面圆角，打开以后控制中心和通知中心
-    // 都使用同一个圆角，只有这两页，和通知卡片，其他的不要误伤。」
-    //
-    // ⚠️ 键名/语义与以下历史项**均无关**，勿合并、勿联想：
-    // - 与 doc/spec/91 的「锁屏岛圆角回退」无关（那是反射 BlurConfig 失败后的兜底策略，不涉配置键）；
-    // - 与已删除死键 `refraction_height`（spec/74 清理）无关（那是折射环带高度，不是本体圆角）；
-    // - 与 [KEY_SEEDLING_CARD_CORNER_RATIO] 无关（流体云大卡启发式系数，本键不作用于流体云）。
-    //
-    // 默认 **false** = 完全不生效（[BlurDrawHook.RegionEntry.unifiedScope] 恒 false 的元素 +
-    // 开关关时 computeGeometry 走原路径）→ 升级后逐像素零变化。
+    // ---------- 圆角覆盖的初始值（类归属「圆角」项） ----------
 
-    /** 统一界面圆角开关：true=作用域内元素本体圆角统一为 [KEY_UNIFIED_CORNER_PX]（仍受短边一半封顶）；
-     *  false（默认）= 不干预，全部走元素自身已解析圆角（= 改动前行为，零变化）。
-     *  作用域白名单在注册期判定（BlurDrawHook.isUnifiedCornerScope → RegionEntry.unifiedScope），
-     *  只覆盖：通知中心/控制中心面板层 + 通知卡片 + 音量/亮度滑杆宿主；
-     *  Launcher / 锁屏胶囊系 / 侧滑按钮 / 文件夹 / Taskbar 一律不进白名单（防误伤）。
-     *  改动 ≤1s 生效（TTL 500ms 重读 + geometryCache 1s 强制重算，无需重启 SystemUI）。 */
-    const val KEY_UNIFIED_CORNER_ENABLE = "unified_corner_enable"
-    /** 统一界面圆角开关默认值（false = 默认关闭，防误伤；符合「默认全关」原则） */
-    const val DEFAULT_UNIFIED_CORNER_ENABLE = false
+    /** 给某个类分配「圆角」时写入的初始半径（px）。 */
+    const val DEFAULT_CORNER_ASSIGN_PX = 48f
 
-    /** 统一圆角半径（px）。仅 [KEY_UNIFIED_CORNER_ENABLE]=true 时生效。
-     *  clamp [UNIFIED_CORNER_PX_MIN]~[UNIFIED_CORNER_PX_MAX]。
-     *  ⚠️ 这是**半径**（shader 侧 uCornerRadius 语义）；滑杆文案亦为「统一圆角（px）」。 */
-    const val KEY_UNIFIED_CORNER_PX = "unified_corner_px"
-    /** 统一圆角默认半径（48f px ≈ 13dp@3x，通知/控制中心卡片观感接近的中值） */
-    const val DEFAULT_UNIFIED_CORNER_PX = 48f
-    /** 统一圆角下限（8f px：再小看不出与默认的差别） */
-    const val UNIFIED_CORNER_PX_MIN = 8f
-    /** 统一圆角上限（200f px：超过常见元素短边一半后会被短边封顶，再大无意义） */
-    const val UNIFIED_CORNER_PX_MAX = 200f
+    // ---------- 四角独立圆角（多样玻璃：四个角分别选半径） ----------
+
+    /** 四角独立圆角开关：true = 四角分别取 [KEY_CORNER_SHAPE_RADII]（短边千分比，逐元素缩放）；
+     *  false（默认）= 不干预，跟随系统圆角 / 元素自身圆角。 */
+    const val KEY_CORNER_SHAPE_INDEPENDENT = "corner_shape_independent"
+    /** 四角独立圆角开关默认值（false = 默认关闭，零变化） */
+    const val DEFAULT_CORNER_SHAPE_INDEPENDENT = false
+
+    /** 四角半径（短边千分比，`"tl,tr,br,bl"`，0..[CornerShape.PERMILLE_MAX]）。
+     *  仅 [KEY_CORNER_SHAPE_INDEPENDENT]=true 时生效。 */
+    const val KEY_CORNER_SHAPE_RADII = "corner_shape_radii"
+    /** 四角半径默认值（27.3% ≈ 系统经典圆角方档） */
+    const val DEFAULT_CORNER_SHAPE_RADII = "273,273,273,273"
+
+    /** 当前形状预设 id（仅设置页回显用；渲染一律以 [KEY_CORNER_SHAPE_RADII] 为准）。 */
+    const val KEY_CORNER_SHAPE_PRESET = "corner_shape_preset"
+    /** 形状预设默认 id */
+    const val DEFAULT_CORNER_SHAPE_PRESET = "default"
+
+    private const val CORNER_SHAPE_TTL_MS = 500L
+
+    private val DEFAULT_CORNER_SHAPE_PERMILLE = CornerRadii(273f, 273f, 273f, 273f)
+
+    @Volatile
+    private var cornerShapeIndependentCache: Boolean = DEFAULT_CORNER_SHAPE_INDEPENDENT
+
+    @Volatile
+    private var cornerShapeIndependentCacheAtMs = 0L
+
+    @Volatile
+    private var cornerShapePermilleCache: CornerRadii = DEFAULT_CORNER_SHAPE_PERMILLE
+
+    @Volatile
+    private var cornerShapePermilleCacheAtMs = 0L
 
     /**
-     * [doc/spec/101] 统一圆角半径规则（防误伤核心，纯函数、无副作用）：
-     *
-     *     最终圆角 = min( max(统一半径, 元素自身已解析圆角), min(w, h) / 2 )
-     *
-     * 三类元素代入验证（统一半径 U=48）：
-     * - 矩形卡片（自身角 r=40 < U，短边一半=50）→ min(max(48,40),50) = **48** ✓ 抬到统一值
-     * - 圆形磁贴（自身角 r = min/2 = 50）→ min(max(48,50),50) = **50** ✓ 保持圆形，不被压扁
-     * - 药丸滑杆（自身角 r = 半高 20，min(w,h)/2 = 20）→ min(max(48,20),20) = **20** ✓ 保持药丸
-     * - 小元素封顶（U=200，min/2=30，自身 10）→ min(max(200,10),30) = **30** ✓ 不越几何上限
-     * - 反射失败的方角元素（自身 r=0）→ min(max(48,0),min/2) = min(48, min/2) ✓ 方角也被统一
-     *
-     * @param unifiedPx 统一半径（已 clamp 过的 [KEY_UNIFIED_CORNER_PX]）
-     * @param ownRadius 元素自身已解析圆角（RegionEntry.cornerRadius，可为 0=方角）
-     * @param w / @param h 元素 viewport 宽高 px（>0，调用方已保证）
+     * 四角独立圆角开关（[TTL][CORNER_SHAPE_TTL_MS] 节流缓存，与其它开关同款骨架）。
+     * 读取失败 / api 不可用 → 默认 false（= 不干预，零变化）。
      */
-    fun unifiedCornerRadius(unifiedPx: Float, ownRadius: Float, w: Float, h: Float): Float {
-        val cap = minOf(w, h) * 0.5f
-        return minOf(maxOf(unifiedPx, ownRadius), cap)
-    }
-
-    /** 热路径重读 TTL（ms）：沿用 [refractionHeightRatio] 的 500ms 模式 —— 改动 ≤0.5s 生效，
-     *  TTL 内直接返回 @Volatile 缓存，渲染热路径零 IPC。 */
-    private const val UNIFIED_CORNER_TTL_MS = 500L
-
-    @Volatile
-    private var unifiedCornerEnableCache: Boolean = DEFAULT_UNIFIED_CORNER_ENABLE
-
-    @Volatile
-    private var unifiedCornerEnableCacheAtMs = 0L
-
-    @Volatile
-    private var unifiedCornerPxCache: Float = DEFAULT_UNIFIED_CORNER_PX
-
-    @Volatile
-    private var unifiedCornerPxCacheAtMs = 0L
-
-    /**
-     * 统一界面圆角开关（[TTL][UNIFIED_CORNER_TTL_MS] 节流缓存，与 [refractionHeightRatio] 同款骨架，
-     * 两进程各一份）。读取失败 / api 不可用 → 默认 false（= 不干预，零变化）。
-     */
-    fun unifiedCornerEnabled(api: XposedInterface?): Boolean {
-        if (api == null) return DEFAULT_UNIFIED_CORNER_ENABLE
+    fun cornerShapeIndependent(api: XposedInterface?): Boolean {
+        if (api == null) return DEFAULT_CORNER_SHAPE_INDEPENDENT
         val now = SystemClock.uptimeMillis()
-        if (now - unifiedCornerEnableCacheAtMs < UNIFIED_CORNER_TTL_MS) return unifiedCornerEnableCache
-        unifiedCornerEnableCacheAtMs = now
+        if (now - cornerShapeIndependentCacheAtMs < CORNER_SHAPE_TTL_MS) return cornerShapeIndependentCache
+        cornerShapeIndependentCacheAtMs = now
         val v = try {
-            read(api).getBoolean(KEY_UNIFIED_CORNER_ENABLE, DEFAULT_UNIFIED_CORNER_ENABLE)
+            read(api).getBoolean(KEY_CORNER_SHAPE_INDEPENDENT, DEFAULT_CORNER_SHAPE_INDEPENDENT)
         } catch (t: Throwable) {
-            Lg.w(TAG, "prefs read unified_corner_enable failed, default $DEFAULT_UNIFIED_CORNER_ENABLE", t)
-            DEFAULT_UNIFIED_CORNER_ENABLE
+            Lg.w(TAG, "prefs read corner_shape_independent failed, default $DEFAULT_CORNER_SHAPE_INDEPENDENT", t)
+            DEFAULT_CORNER_SHAPE_INDEPENDENT
         }
-        unifiedCornerEnableCache = v
+        cornerShapeIndependentCache = v
         return v
     }
 
     /**
-     * 统一圆角半径 px（[TTL][UNIFIED_CORNER_TTL_MS] 节流缓存）。
-     * 返回值恒已 clamp 到 [UNIFIED_CORNER_PX_MIN]~[UNIFIED_CORNER_PX_MAX]。
+     * 四角半径千分比（[TTL][CORNER_SHAPE_TTL_MS] 节流缓存）。
+     * 每项恒 clamp 到 0..[CornerShape.PERMILLE_MAX]；解析失败回落默认值。
      */
-    fun unifiedCornerPx(api: XposedInterface?): Float {
-        if (api == null) return DEFAULT_UNIFIED_CORNER_PX
+    fun cornerShapePermille(api: XposedInterface?): CornerRadii {
+        if (api == null) return DEFAULT_CORNER_SHAPE_PERMILLE
         val now = SystemClock.uptimeMillis()
-        if (now - unifiedCornerPxCacheAtMs < UNIFIED_CORNER_TTL_MS) return unifiedCornerPxCache
-        unifiedCornerPxCacheAtMs = now
+        if (now - cornerShapePermilleCacheAtMs < CORNER_SHAPE_TTL_MS) return cornerShapePermilleCache
+        cornerShapePermilleCacheAtMs = now
         val raw = try {
-            read(api).getFloat(KEY_UNIFIED_CORNER_PX, DEFAULT_UNIFIED_CORNER_PX)
+            read(api).getString(KEY_CORNER_SHAPE_RADII, DEFAULT_CORNER_SHAPE_RADII)
         } catch (t: Throwable) {
-            Lg.w(TAG, "prefs read unified_corner_px failed, default $DEFAULT_UNIFIED_CORNER_PX", t)
-            DEFAULT_UNIFIED_CORNER_PX
+            Lg.w(TAG, "prefs read corner_shape_radii failed, default $DEFAULT_CORNER_SHAPE_RADII", t)
+            null
         }
-        val v = raw.coerceIn(UNIFIED_CORNER_PX_MIN, UNIFIED_CORNER_PX_MAX)
-        if (v != raw) Lg.w(TAG, "unified_corner_px=$raw out of range, clamp to $v")
-        unifiedCornerPxCache = v
+        val parsed = CornerRadii.parse(raw, DEFAULT_CORNER_SHAPE_PERMILLE)
+        val v = parsed.clamped(CornerShape.PERMILLE_MAX)
+        cornerShapePermilleCache = v
         return v
     }
 
@@ -1379,7 +1443,7 @@ object Prefs {
     private var notifTiltDegCacheAtMs = 0L
 
     /**
-     * 通知卡倾斜开关（[TTL][NOTIF_TILT_TTL_MS] 节流缓存，与 [unifiedCornerEnabled] 同款骨架）。
+     * 通知卡倾斜开关（[TTL][NOTIF_TILT_TTL_MS] 节流缓存，与其它开关同款骨架）。
      * 读取失败 / api 不可用 → 默认 false（= 不倾斜，零变化）。
      */
     fun notifTiltEnabled(api: XposedInterface?): Boolean {
@@ -1443,7 +1507,7 @@ object Prefs {
 
     // ---------- 抓屏模式 / 重试开关 / 区域抓屏（hook 端读取，TTL 缓存） ----------
 
-    /** 抓屏参数热路径重读 TTL（ms）：同 [UNIFIED_CORNER_TTL_MS] 模式，TTL 内零 IPC。 */
+    /** 抓屏参数热路径重读 TTL（ms）：TTL 内零 IPC。 */
     private const val CAPTURE_PARAM_TTL_MS = 500L
 
     @Volatile

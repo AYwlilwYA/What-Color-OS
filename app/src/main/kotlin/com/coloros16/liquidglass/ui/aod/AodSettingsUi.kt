@@ -6,6 +6,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -17,9 +19,11 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.StringRes
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import com.coloros16.liquidglass.R
 import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.effect.EffectDef
 import com.coloros16.liquidglass.engine.effect.EffectFamily
@@ -27,6 +31,7 @@ import com.coloros16.liquidglass.engine.effect.EffectKind
 import com.coloros16.liquidglass.engine.effect.EffectParams
 import com.coloros16.liquidglass.engine.effect.EffectResolver
 import com.coloros16.liquidglass.engine.effect.EffectSettings
+import com.coloros16.liquidglass.engine.effect.LockWallpaperPolicy
 import com.coloros16.liquidglass.log.Lg
 import kotlin.math.roundToInt
 
@@ -49,6 +54,7 @@ sealed class AodItem {
         @StringRes val descRes: Int?,
         val key: String,
         val default: Boolean,
+        val notify: Boolean = false,
     ) : AodItem()
 
     class Choice(
@@ -100,6 +106,9 @@ sealed class AodItem {
     /** 就地编辑动作；宿主没有内联编辑能力时退回 [fallbackScreenId] 页。 */
     class EditAction(val action: String, val fallbackScreenId: String) : AodItem()
 
+    /** 锁屏壁纸独立化：副标题按系统当前状态显示，点按走用户确认后执行。 */
+    object SeparateLockWallpaper : AodItem()
+
     object ResetParams : AodItem()
 }
 
@@ -109,7 +118,9 @@ sealed class AodNavAction {
 
     /** 关面板就地编辑；[editPageId] 只在宿主没有内联编辑能力时用作退路。 */
     class InlineEdit(val editPageId: String) : AodNavAction()
-    object SystemWallpaper : AodNavAction()
+
+    /** 从相册挑图做该态壁纸（不经过系统壁纸选择页）。 */
+    class PickWallpaper(val state: SceneState) : AodNavAction()
     object SystemIcons : AodNavAction()
     object PickPhoto : AodNavAction()
     object PickFramePhoto : AodNavAction()
@@ -142,6 +153,7 @@ object AodSettingsPages {
     const val PAGE_LOCK_STYLE = "lock-style"
     const val PAGE_LOCK_OTHER = "lock-other"
     const val PAGE_LOCK_EDIT = "lock-edit"
+    const val PAGE_LOCK_SP_MEDIA = "lock-sp-media"
     const val PAGE_AOD_EDIT = "aod-edit"
     const val PAGE_HOME_WALLPAPER = "home-wallpaper"
     const val PAGE_HOME_STYLE = "home-style"
@@ -153,6 +165,7 @@ object AodSettingsPages {
         PAGE_AOD_EFFECT, PAGE_AOD_STYLE, PAGE_AOD_WALLPAPER, PAGE_AOD_OTHER,
         PAGE_LOCK_EFFECT, PAGE_LOCK_WALLPAPER, PAGE_LOCK_STYLE, PAGE_LOCK_OTHER,
         PAGE_LOCK_EDIT, PAGE_AOD_EDIT,
+        PAGE_LOCK_SP_MEDIA,
         PAGE_HOME_WALLPAPER, PAGE_HOME_STYLE, PAGE_HOME_OTHER,
         PAGE_OTHER_ALL, PAGE_ADVANCED,
     )
@@ -168,6 +181,7 @@ object AodSettingsPages {
         PAGE_LOCK_STYLE -> R.string.settings_aod_style_group_lock
         PAGE_LOCK_OTHER -> R.string.settings_aod_group_other
         PAGE_LOCK_EDIT -> R.string.settings_aod_edit_title_lock
+        PAGE_LOCK_SP_MEDIA -> R.string.settings_aod_raster_media
         PAGE_AOD_EDIT -> R.string.settings_aod_edit_title_aod
         PAGE_HOME_WALLPAPER -> R.string.settings_aod_home_wallpaper
         PAGE_HOME_STYLE -> R.string.settings_aod_style
@@ -179,6 +193,9 @@ object AodSettingsPages {
 
     /** 编辑页由 [AodEditController] 单独绑定，不走声明式控件清单。 */
     fun isEditPage(id: String): Boolean = id == PAGE_LOCK_EDIT || id == PAGE_AOD_EDIT
+
+    /** 素材类页面由各自的 binder 绑定，不走声明式控件清单。 */
+    fun isCustomPage(id: String): Boolean = id == PAGE_LOCK_SP_MEDIA
 
     fun of(context: Context, id: String, styleId: String? = null): AodPage? {
         val groups = when (id) {
@@ -293,12 +310,6 @@ object AodSettingsPages {
                 R.drawable.ic_row_image,
                 AodNavAction.PickFramePhoto,
             ),
-            AodItem.Nav(
-                R.string.settings_aod_frame_crop,
-                R.string.settings_aod_frame_crop_desc,
-                R.drawable.ic_row_image,
-                AodNavAction.Push("aod-frame-crop"),
-            ),
             AodItem.Param(EffectParams.AOD_FRAME_X),
             AodItem.Param(EffectParams.AOD_FRAME_Y),
             AodItem.Param(EffectParams.AOD_FRAME_SIZE),
@@ -340,7 +351,7 @@ object AodSettingsPages {
                     R.string.settings_aod_wallpaper_pick,
                     R.string.settings_aod_wallpaper_pick_desc,
                     R.drawable.ic_row_image,
-                    AodNavAction.SystemWallpaper,
+                    AodNavAction.PickWallpaper(SceneState.AOD),
                 ),
             ),
         ),
@@ -384,6 +395,13 @@ object AodSettingsPages {
         AodGroup(
             R.string.settings_aod_other_group_display,
             listOf(
+                AodItem.PrefSwitch(
+                    R.string.settings_aod_hide_clock,
+                    R.string.settings_aod_hide_clock_desc,
+                    Prefs.KEY_AOD_CLOCK_HIDDEN,
+                    Prefs.DEFAULT_AOD_CLOCK_HIDDEN,
+                    notify = true,
+                ),
                 AodItem.Choice(
                     R.string.settings_aod_display_mode,
                     R.string.settings_aod_display_mode_desc,
@@ -418,7 +436,14 @@ object AodSettingsPages {
         ),
         AodGroup(
             R.string.settings_aod_other_group_glass,
-            listOf(AodItem.Stub(R.string.settings_aod_glass_weak)),
+            listOf(
+                AodItem.Switch(
+                    R.string.settings_aod_glass_weak,
+                    R.string.settings_aod_glass_weak_desc,
+                    { it.aodGlassWeak },
+                    { s, v -> s.aodGlassWeak = v },
+                ),
+            ),
         ),
     )
 
@@ -440,6 +465,12 @@ object AodSettingsPages {
                     EffectKind.LOCK_SPECIAL,
                     { it.lockSpecialEffect },
                     { s, v -> s.lockSpecialEffect = v },
+                ),
+                AodItem.Nav(
+                    R.string.settings_aod_raster_media,
+                    R.string.settings_aod_raster_media_desc,
+                    R.drawable.ic_row_image,
+                    AodNavAction.Push("aodui/$PAGE_LOCK_SP_MEDIA"),
                 ),
                 AodItem.Note(R.string.settings_aod_effect_lock_note),
             ),
@@ -473,8 +504,9 @@ object AodSettingsPages {
                     R.string.settings_aod_wallpaper_pick,
                     R.string.settings_aod_wallpaper_pick_desc,
                     R.drawable.ic_row_image,
-                    AodNavAction.SystemWallpaper,
+                    AodNavAction.PickWallpaper(SceneState.LOCK),
                 ),
+                AodItem.SeparateLockWallpaper,
                 AodItem.Switch(
                     R.string.settings_aod_home_follow_lock,
                     R.string.settings_aod_home_follow_lock_desc,
@@ -489,7 +521,12 @@ object AodSettingsPages {
         AodGroup(
             R.string.settings_aod_other_group_glass,
             listOf(
-                AodItem.Stub(R.string.settings_aod_glass_weak_lock),
+                AodItem.Switch(
+                    R.string.settings_aod_glass_weak_lock,
+                    R.string.settings_aod_glass_weak_lock_desc,
+                    { it.lockGlassWeak },
+                    { s, v -> s.lockGlassWeak = v },
+                ),
                 AodItem.Nav(
                     R.string.settings_aod_lock_glass_jump,
                     R.string.settings_aod_lock_glass_jump_desc,
@@ -508,7 +545,7 @@ object AodSettingsPages {
                     R.string.settings_aod_home_wallpaper,
                     R.string.settings_aod_home_wallpaper_desc,
                     R.drawable.ic_row_image,
-                    AodNavAction.SystemWallpaper,
+                    AodNavAction.PickWallpaper(SceneState.HOME),
                 ),
                 AodItem.Switch(
                     R.string.settings_aod_home_follow_lock,
@@ -643,8 +680,8 @@ object AodSettingsPages {
                         EffectKind.LOCK_WALLPAPER,
                         showHeader = false,
                     ),
-                    AodItem.Param(EffectParams.LOCK_WP_SPEED),
                     AodItem.Param(EffectParams.LOCK_WP_INTENSITY),
+                    AodItem.Param(EffectParams.LOCK_WP_BLUR),
                 ),
             ),
         )
@@ -698,7 +735,6 @@ object AodSettingsPages {
                         showHeader = false,
                     ),
                     AodItem.Param(EffectParams.HOME_ICON_DURATION),
-                    AodItem.Param(EffectParams.HOME_ICON_STAGGER),
                     AodItem.Param(EffectParams.HOME_ICON_TRAVEL),
                 ),
             ),
@@ -797,6 +833,7 @@ class AodSettingsController(
     private val styleOverride: String? = null,
     private val editAction: ((String) -> Unit)? = null,
     private val pickPhoto: ((frame: Boolean) -> Unit)? = null,
+    private val pickWallpaper: ((SceneState) -> Unit)? = null,
 ) {
 
     private companion object {
@@ -858,6 +895,7 @@ class AodSettingsController(
     private fun buildItem(plate: LinearLayout, item: AodItem, groupTitle: Int) {
         when (item) {
             is AodItem.Note -> plate.addView(noteRow(item.textRes))
+            is AodItem.SeparateLockWallpaper -> plate.addView(separateWallpaperRow())
             is AodItem.Switch -> plate.addView(switchRow(item.titleRes, item.descRes, item.get(settings)) { on ->
                 item.set(settings, on)
                 persist(allowChanged = item.titleRes == R.string.settings_aod_dynamic)
@@ -866,6 +904,7 @@ class AodSettingsController(
                 switchRow(item.titleRes, item.descRes, readBool(item.key, item.default)) { on ->
                     writeBool(item.key, on)
                     Lg.i(TAG, "aod pref ${item.key}=$on")
+                    if (item.notify) onChanged?.invoke()
                 },
             )
             is AodItem.Choice -> {
@@ -1174,14 +1213,20 @@ class AodSettingsController(
         return def.textureBased
     }
 
-    /** 选中效果对应的参数：无效果=无参数；壁纸类=速度+强度；特殊类=速度+强度（+需陀螺仪时的灵敏度）。 */
+    /** 选中效果对应的参数：无效果=无参数；壁纸类=强度；特殊类=速度+强度（+需陀螺仪时的灵敏度）。 */
     private fun effectParamIds(kind: EffectKind, selectedId: String): List<String> {
         val def = EffectCatalog.find(selectedId) ?: return emptyList()
         if (def.kind != kind) return emptyList()
         return when (kind) {
+            // 现役壁纸效果都是静态配方，没有可调速度的动画量，不摆空滑杆。
             EffectKind.LOCK_WALLPAPER ->
-                if (selectedId == EffectCatalog.LOCK_WP_NONE) emptyList()
-                else listOf(EffectParams.LOCK_WP_SPEED, EffectParams.LOCK_WP_INTENSITY)
+                when {
+                    selectedId == EffectCatalog.LOCK_WP_NONE -> emptyList()
+                    // 只有贴图档有原版 `.Blur` 参数组，其余档摆出来也没有落点
+                    com.coloros16.liquidglass.engine.effect.EffectTextureCatalog.hasTexture(selectedId) ->
+                        listOf(EffectParams.LOCK_WP_INTENSITY, EffectParams.LOCK_WP_BLUR)
+                    else -> listOf(EffectParams.LOCK_WP_INTENSITY)
+                }
             EffectKind.LOCK_SPECIAL ->
                 if (selectedId == EffectCatalog.LOCK_SP_NONE) emptyList()
                 else buildList {
@@ -1192,9 +1237,9 @@ class AodSettingsController(
             EffectKind.HOME_TRANSITION ->
                 if (selectedId == EffectCatalog.HOME_TRANSITION_NONE) emptyList()
                 else listOf(EffectParams.HOME_TRANSITION_DURATION)
+            // 图标入场按「整组网格」一个变换求值，没有逐图标相位，错峰没有落点，不摆空滑杆。
             EffectKind.HOME_ICON -> listOf(
                 EffectParams.HOME_ICON_DURATION,
-                EffectParams.HOME_ICON_STAGGER,
                 EffectParams.HOME_ICON_TRAVEL,
             )
             EffectKind.AOD_STYLE -> emptyList()
@@ -1265,6 +1310,7 @@ class AodSettingsController(
                 item.set(settings, def.id)
                 persist()
                 Lg.i(TAG, "effect grid ${item.kind} -> ${def.id}")
+                maybePromptSeparate(item.kind, def.id)
             }
         }
         card.addView(
@@ -1507,6 +1553,29 @@ class AodSettingsController(
             setPadding(dpi(16f), dpi(10f), dpi(16f), dpi(12f))
         }
 
+    /** 锁屏壁纸独立化行：副标题按系统当前状态显示「跟随桌面 / 已独立」。 */
+    private fun separateWallpaperRow(): View {
+        val row = android.view.LayoutInflater.from(context).inflate(R.layout.item_row, container, false)
+        row.findViewById<TextView>(R.id.rowTitle)?.text =
+            context.getString(R.string.settings_aod_lock_wallpaper_separate)
+        row.findViewById<TextView>(R.id.rowDesc)?.apply {
+            text = context.getString(
+                if (LockWallpaperSeparator.sharesWithHome(context, settings.homeFollowLock)) {
+                    R.string.settings_aod_lock_wallpaper_separate_following
+                } else {
+                    R.string.settings_aod_lock_wallpaper_separate_independent
+                },
+            )
+            visibility = View.VISIBLE
+        }
+        row.findViewById<android.widget.ImageView>(R.id.rowIcon)?.apply {
+            setImageResource(R.drawable.ic_row_image)
+            setColorFilter(bluedInk)
+        }
+        row.setOnClickListener { requestSeparateWallpaper() }
+        return row
+    }
+
     private fun descView(@StringRes descRes: Int): TextView =
         TextView(context).apply {
             text = context.getString(descRes)
@@ -1532,6 +1601,85 @@ class AodSettingsController(
 
     // ---------------------------------------------------------------- 行为
 
+    private var separatePromptShown = false
+    private var separatingWallpaper = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 选锁屏效果后：锁屏跟随桌面时提示一次，默认不选、不强制。 */
+    private fun maybePromptSeparate(kind: EffectKind, effectId: String) {
+        if (kind != EffectKind.LOCK_WALLPAPER && kind != EffectKind.LOCK_SPECIAL) return
+        if (effectId == EffectCatalog.LOCK_WP_NONE || effectId == EffectCatalog.LOCK_SP_NONE) return
+        if (separatePromptShown) return
+        if (!LockWallpaperSeparator.sharesWithHome(context, settings.homeFollowLock)) return
+        if (LockWallpaperSeparator.liveHomeBlocked(context)) {
+            Lg.i(TAG, "lock effect applied: separate prompt skipped reason=live-home")
+            return
+        }
+        separatePromptShown = true
+        requestSeparateWallpaper()
+    }
+
+    /** 锁屏壁纸独立化：用户确认后备份两侧，再把当前锁屏画面复制到 FLAG_LOCK。 */
+    private fun requestSeparateWallpaper() {
+        if (separatingWallpaper) return
+        if (!LockWallpaperSeparator.sharesWithHome(context, settings.homeFollowLock)) {
+            Toast.makeText(context, R.string.settings_aod_lock_wallpaper_separate_already, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (LockWallpaperSeparator.isLockIndependent(context)) {
+            // 系统里已有独立锁屏壁纸，只是模块还开着「跟随锁屏」：关开关即可，不动壁纸。
+            settings.homeFollowLock = LockWallpaperPolicy.FOLLOW_AFTER_SEPARATE
+            writeSettings(settings)
+            Toast.makeText(context, R.string.settings_aod_lock_wallpaper_separate_already, Toast.LENGTH_SHORT).show()
+            Lg.i(TAG, "lock wallpaper already independent: follow switch off")
+            rebuild()
+            onChanged?.invoke()
+            return
+        }
+        if (LockWallpaperSeparator.liveHomeBlocked(context)) {
+            Toast.makeText(context, R.string.settings_aod_lock_wallpaper_separate_live, Toast.LENGTH_LONG).show()
+            Lg.w(TAG, "lock wallpaper separate blocked reason=live-home")
+            return
+        }
+        AlertDialog.Builder(context)
+            .setTitle(R.string.settings_aod_lock_wallpaper_prompt_title)
+            .setMessage(R.string.settings_aod_lock_wallpaper_prompt_desc)
+            .setPositiveButton(R.string.settings_aod_lock_wallpaper_separate) { _, _ -> runSeparateWallpaper() }
+            .setNegativeButton(R.string.settings_aod_lock_wallpaper_prompt_keep, null)
+            .show()
+        Lg.i(TAG, "lock wallpaper separate prompt shown")
+    }
+
+    private fun runSeparateWallpaper() {
+        separatingWallpaper = true
+        Thread {
+            val result = LockWallpaperSeparator.separate(context)
+            mainHandler.post {
+                separatingWallpaper = false
+                if (result.ok) {
+                    settings.homeFollowLock = LockWallpaperPolicy.FOLLOW_AFTER_SEPARATE
+                    writeSettings(settings)
+                }
+                Toast.makeText(
+                    context,
+                    context.getString(
+                        if (result.ok) {
+                            R.string.settings_aod_lock_wallpaper_separate_ok
+                        } else {
+                            R.string.settings_aod_lock_wallpaper_separate_failed
+                        },
+                    ),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                Lg.i(TAG, "lock wallpaper separate ok=${result.ok} reason=${result.reason}")
+                if (result.ok) {
+                    rebuild()
+                    onChanged?.invoke()
+                }
+            }
+        }.apply { name = "aod-lock-separate"; isDaemon = true }.start()
+    }
+
     private fun onNav(action: AodNavAction) {
         when (action) {
             is AodNavAction.Push -> push(action.screenId)
@@ -1544,9 +1692,14 @@ class AodSettingsController(
                     push("aodui/${action.editPageId}")
                 }
             }
-            AodNavAction.SystemWallpaper -> launch(
-                Intent(Intent.ACTION_SET_WALLPAPER).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
+            is AodNavAction.PickWallpaper -> {
+                val picker = pickWallpaper
+                when {
+                    picker != null -> picker(action.state)
+                    action.state == SceneState.AOD && pickPhoto != null -> pickPhoto.invoke(false)
+                    else -> launch(galleryIntent())
+                }
+            }
             AodNavAction.SystemIcons -> launch(
                 Intent().setClassName("com.android.launcher", "com.oplus.uxdesign.icon.UxIconStyleActivity")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
@@ -1555,15 +1708,11 @@ class AodSettingsController(
             }
             AodNavAction.PickPhoto -> {
                 val picker = pickPhoto
-                if (picker != null) picker(false) else launch(
-                    Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
+                if (picker != null) picker(false) else launch(galleryIntent())
             }
             AodNavAction.PickFramePhoto -> {
                 val picker = pickPhoto
-                if (picker != null) picker(true) else launch(
-                    Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
+                if (picker != null) picker(true) else launch(galleryIntent())
             }
             AodNavAction.SakuraExample -> {
                 settings.aodFramePhoto = "sakura"
@@ -1572,6 +1721,11 @@ class AodSettingsController(
             }
         }
     }
+
+    /** 相册直选：系统图库 ACTION_PICK，避开文档选择器与系统壁纸设置页。 */
+    private fun galleryIntent(): Intent =
+        Intent(Intent.ACTION_PICK, android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     private fun launch(intent: Intent, fallback: (() -> Unit)? = null) {
         try {
@@ -1595,6 +1749,7 @@ class AodSettingsController(
             com.coloros16.liquidglass.engine.effect.panoramaAodActiveOf(effectiveStyleId()),
             hasGyro,
             false,
+            scene3dActive(),
         )
         return resolved.reason.takeIf { it != com.coloros16.liquidglass.engine.effect.EffectBlockReason.NONE }
     }
@@ -1604,6 +1759,7 @@ class AodSettingsController(
 
     private fun gateTextRes(reason: com.coloros16.liquidglass.engine.effect.EffectBlockReason): Int = when (reason) {
         com.coloros16.liquidglass.engine.effect.EffectBlockReason.UNIMPLEMENTED -> R.string.settings_aod_gate_unimplemented
+        com.coloros16.liquidglass.engine.effect.EffectBlockReason.NEEDS_STATIC_WALLPAPER -> R.string.settings_aod_gate_scene3d
         com.coloros16.liquidglass.engine.effect.EffectBlockReason.NEEDS_AOD_DYNAMIC -> R.string.settings_aod_gate_dynamic
         com.coloros16.liquidglass.engine.effect.EffectBlockReason.NEEDS_PANORAMA_AOD -> R.string.settings_aod_gate_panorama
         com.coloros16.liquidglass.engine.effect.EffectBlockReason.NEEDS_GYRO -> R.string.settings_aod_gate_gyro
@@ -1620,6 +1776,7 @@ class AodSettingsController(
             EffectParams.AOD_FRAME_Y,
             EffectParams.AOD_FRAME_SIZE,
             EffectParams.LOCK_WP_INTENSITY,
+            EffectParams.LOCK_WP_BLUR,
             EffectParams.LOCK_SP_INTENSITY,
             EffectParams.LOCK_SP_GYRO_GAIN,
             EffectParams.HOME_ICON_TRAVEL,

@@ -49,9 +49,10 @@ object KeyguardGlassHook {
     private val visibleRect=Rect() // UI-thread scratch, not allocated per glyph/frame.
     private var nativeWallpaper:WeakReference<Bitmap>?=null
     private var nativeWallpaperAt=-1000L
+    private var hwSkipAt=0L
     @Volatile private var nativeController:WeakReference<Any>?=null
     private var nativeCopy:java.lang.reflect.Method?=null
-    private class WallpaperCapture(val node:RenderNode,val width:Int,val height:Int) { var inUse=false }
+    private class WallpaperCapture(val node:RenderNode,val width:Int,val height:Int,val owner:Bitmap?=null) { var inUse=false }
     private var pendingWallpaper:WallpaperCapture?=null
     @Volatile private var ownedWallpaper:Bitmap?=null
     /** 当前锁屏壁纸缩放（系统墙面动画下发）；抓屏时记录烘焙缩放，材质按差值折算采样窗。 */
@@ -410,14 +411,28 @@ object KeyguardGlassHook {
         if(Looper.myLooper()!=Looper.getMainLooper()) { ui.post { guarded { acceptWallpaper(image) } };return }
         LockWallpaperBackdrop.accept(image)
         preferences();if(!enabled || image.isRecycled || image.width<=0 || image.height<=0)return
+        if(image.config==Bitmap.Config.HARDWARE) {
+            // 硬件位图的像素在外部 buffer 里，buffer 关闭后 isRecycled 仍为 false，绘制即原生 abort
+            val t=SystemClock.uptimeMillis()
+            if(t-hwSkipAt>=5000L) {
+                hwSkipAt=t
+                Lg.w("DreamGlass","keyguard wallpaper: skip hardware-config bitmap (external buffer may be released)")
+            }
+            return
+        }
         val now=SystemClock.uptimeMillis()
         if(nativeWallpaper?.get()===image && source!=null || now-nativeWallpaperAt<1000L)return
+        // 上游借出的位图随时可能被 recycle：录一份自有副本，生命周期跟随 node
+        val owned=try { image.copy(Bitmap.Config.ARGB_8888,false) } catch(_:Throwable) { null } ?: return
         val node=RenderNode("DreamGlass native wallpaper input")
-        node.setPosition(0,0,image.width,image.height)
-        val canvas=node.beginRecording(image.width,image.height)
-        try { canvas.drawBitmap(image,0f,0f,Paint(Paint.FILTER_BITMAP_FLAG)) } finally { node.endRecording() }
-        pendingWallpaper?.takeIf { !it.inUse }?.node?.discardDisplayList()
-        pendingWallpaper=WallpaperCapture(node,image.width,image.height)
+        node.setPosition(0,0,owned.width,owned.height)
+        val canvas=node.beginRecording(owned.width,owned.height)
+        try { canvas.drawBitmap(owned,0f,0f,Paint(Paint.FILTER_BITMAP_FLAG)) } finally { node.endRecording() }
+        pendingWallpaper?.takeIf { !it.inUse }?.let { old ->
+            old.node.discardDisplayList()
+            old.owner?.takeUnless { it.isRecycled }?.recycle()
+        }
+        pendingWallpaper=WallpaperCapture(node,owned.width,owned.height,owned)
         nativeWallpaperAt=now;nativeWallpaper=WeakReference(image)
         epoch++;source=null;ownedWallpaper=null;sourceKey="";loadedKey="";retryAt=0
         RuntimeDiagnostics.mark("keyguard_native_source","已取得 SystemUI 当前锁屏壁纸输入，不依赖文件读取权限")
@@ -749,7 +764,11 @@ object KeyguardGlassHook {
                 var rediscover=false
                 if(intent?.action==Intent.ACTION_WALLPAPER_CHANGED || intent?.action=="android.intent.action.USER_SWITCHED") {
                     epoch++;source=null;ownedWallpaper=null;sourceKey="";loadedKey="";nativeWallpaper=null;retryAt=0
-                    pendingWallpaper?.takeIf { !it.inUse }?.node?.discardDisplayList();pendingWallpaper=null
+                    pendingWallpaper?.takeIf { !it.inUse }?.let { old ->
+                        old.node.discardDisplayList()
+                        old.owner?.takeUnless { it.isRecycled }?.recycle()
+                    }
+                    pendingWallpaper=null
                     rediscover=true
                     // 壁纸切换（含动态→静态）立即重取一帧；锁屏当时不可见则有限次延迟重试兜住
                     forceRefresh=true
@@ -777,12 +796,12 @@ object KeyguardGlassHook {
             enabled=false;clock=false;date=false;cards=false;shortcuts=false;readAt=-1000L
             return
         }
-        val now=SystemClock.uptimeMillis();if(now-readAt<700)return
+        val now=SystemClock.uptimeMillis();if(now-readAt<3000)return
         readAt=now
         val prefs=api?.let(Prefs::read) ?: return
         val before=enabled
         enabled=prefs.getBoolean(Prefs.KEY_MASTER,false) && prefs.getBoolean(Prefs.KEY_GLASS_ENABLE,true) && prefs.getBoolean(KEY_ENABLE,true)
-        RuntimeDiagnostics.update("keyguard_enabled",if(enabled)"开启" else "关闭")
+        if(enabled!=before)RuntimeDiagnostics.update("keyguard_enabled",if(enabled)"开启" else "关闭")
         if(enabled && !before)ui.post { guarded { discoverWindows() } }
         clock=prefs.getBoolean(KEY_CLOCK,true);date=prefs.getBoolean(KEY_DATE,true)
         cards=prefs.getBoolean(KEY_CARDS,true);shortcuts=prefs.getBoolean(KEY_SHORTCUTS,true)
@@ -792,7 +811,7 @@ object KeyguardGlassHook {
         preferences()
         if(!enabled)return false
         val now=SystemClock.uptimeMillis()
-        if(now-powerAt>=400L) {
+        if(now-powerAt>=5000L) {
             powerAt=now
             val power=view.context.getSystemService(PowerManager::class.java)
             powerAllowed=power?.isInteractive==true && !power.isPowerSaveMode && view.display?.state==Display.STATE_ON
@@ -854,6 +873,7 @@ object KeyguardGlassHook {
             }
             finally {
                 captured?.node?.discardDisplayList()
+                captured?.owner?.takeUnless { it.isRecycled }?.recycle()
                 val published=result;val publishedRaw=raw
                 ui.post { guarded {
                     if(pendingWallpaper===captured)pendingWallpaper=null

@@ -70,6 +70,10 @@ object EffectOverlayPolicy {
 
     /** 该效果 id 是否需要预处理（与当前态无关，选中即构建）。 */
     fun needsBuild(effectId: String?, specialId: String?): Boolean =
+        hasDrawableSlot(effectId, specialId)
+
+    /** 槽位是否有可画内容：壁纸效果与特殊效果任一非「无」即算，景深可单独生效。 */
+    fun hasDrawableSlot(effectId: String?, specialId: String?): Boolean =
         (effectId != null && effectId != EffectCatalog.LOCK_WP_NONE) ||
             (specialId != null && specialId != EffectCatalog.LOCK_SP_NONE)
 }

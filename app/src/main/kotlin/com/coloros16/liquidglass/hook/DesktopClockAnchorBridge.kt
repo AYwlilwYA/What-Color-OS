@@ -1,12 +1,15 @@
 package com.coloros16.liquidglass.hook
 
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.os.Build
 import android.os.SystemClock
 import android.view.View
+import android.view.WindowManager
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.ClockAnchor
 import com.coloros16.liquidglass.engine.ClockAnchorMapper
@@ -39,6 +42,7 @@ object DesktopClockAnchorBridge {
     private const val GATE_TTL_MS = 500L
     private const val THROTTLE_MS = 2000L
     private const val STATUS_BAR_MAX_CENTER_Y = 0.2f
+    private const val STATUS_ANCHOR_TTL_MS = 30 * 60 * 1000L
 
     private val throttleAt = ConcurrentHashMap<String, Long>()
     private val receives = AtomicLong()
@@ -54,7 +58,14 @@ object DesktopClockAnchorBridge {
     @Volatile private var lastAnchor: ClockAnchor? = null
     @Volatile private var widgetAnchor: ClockAnchor? = null
     @Volatile private var statusBarAnchor: ClockAnchor? = null
+    @Volatile private var statusAnchorAtElapsedMs = 0L
+    @Volatile private var statusClockHidden = false
+    @Volatile private var lastLoggedHomeStatus: String? = null
     @Volatile private var statusClockView: WeakReference<View>? = null
+    private var cfgOrientation = Configuration.ORIENTATION_UNDEFINED
+    private var cfgDensityDpi = 0
+    private var cfgScreenW = 0
+    private var cfgScreenH = 0
 
     /** 锁屏时钟高度（缩放基准）；未接线时为 0，缩放退化为 1。 */
     @Volatile private var lockClockHeightPx = 0f
@@ -67,10 +78,15 @@ object DesktopClockAnchorBridge {
 
     private var api: XposedInterface? = null
 
-    private fun logThrottled(key: String, msg: String, intervalMs: Long = THROTTLE_MS) {
+    private fun logThrottled(
+        key: String,
+        msg: String,
+        intervalMs: Long = THROTTLE_MS,
+        force: Boolean = false,
+    ) {
         val now = SystemClock.uptimeMillis()
         val last = throttleAt[key]
-        if (last != null && now - last < intervalMs) return
+        if (!force && last != null && now - last < intervalMs) return
         throttleAt[key] = now
         if (throttleAt.size > 128) throttleAt.clear()
         Lg.i(TAG, "$key: $msg")
@@ -89,6 +105,7 @@ object DesktopClockAnchorBridge {
             Lg.e(TAG, "dc-bridge 进程 Context 为空，未注册接收器")
             return
         }
+        registerConfigWatcher(ctx)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 try {
@@ -117,6 +134,51 @@ object DesktopClockAnchorBridge {
     fun anchorOrNull(): ClockAnchor? = lastAnchor
 
     fun desktopClockVisible(): Boolean = lastVisible
+
+    private fun registerConfigWatcher(ctx: Context) {
+        try {
+            val c = ctx.resources.configuration
+            cfgOrientation = c.orientation
+            cfgDensityDpi = c.densityDpi
+            cfgScreenW = c.screenWidthDp
+            cfgScreenH = c.screenHeightDp
+            ctx.registerComponentCallbacks(object : ComponentCallbacks {
+                override fun onConfigurationChanged(newConfig: Configuration) {
+                    try {
+                        if (geometryChanged(newConfig)) invalidateStatusAnchor("config")
+                    } catch (t: Throwable) {
+                        logThrottled("dc-status-cfg-err", "配置变化处理失败 ${t.javaClass.simpleName}")
+                    }
+                }
+
+                override fun onLowMemory() {}
+            })
+            Lg.i(TAG, "dc-status 配置监听已挂 ${cfgScreenW}x${cfgScreenH} dpi=$cfgDensityDpi o=$cfgOrientation")
+        } catch (t: Throwable) {
+            Lg.e(TAG, "dc-status 配置监听失败 ${t.javaClass.simpleName}: ${t.message}", t)
+        }
+    }
+
+    private fun geometryChanged(c: Configuration): Boolean {
+        val changed = c.orientation != cfgOrientation ||
+            c.densityDpi != cfgDensityDpi ||
+            c.screenWidthDp != cfgScreenW ||
+            c.screenHeightDp != cfgScreenH
+        cfgOrientation = c.orientation
+        cfgDensityDpi = c.densityDpi
+        cfgScreenW = c.screenWidthDp
+        cfgScreenH = c.screenHeightDp
+        return changed
+    }
+
+    private fun invalidateStatusAnchor(reason: String) {
+        if (statusBarAnchor == null && !statusClockHidden) return
+        statusBarAnchor = null
+        statusAnchorAtElapsedMs = 0L
+        statusClockHidden = false
+        logThrottled("dc-status-invalidate", "状态栏时钟锚点作废 reason=$reason")
+        applyHomeAnchor("status-invalidate-$reason")
+    }
 
     /**
      * 宿主自带桌面时钟平移探针：桌面进程的灵感时钟类不在本进程 classloader 里，
@@ -216,21 +278,47 @@ object DesktopClockAnchorBridge {
         recomputeStatusBarAnchor()
     }
 
-    /** 状态栏时钟矩形刷新（SystemUI 进程内直调）：[hidden] 表示该视图已不可见/已移除。 */
-    fun onStatusBarClock(view: View, reason: String, hidden: Boolean = false) {
+    /**
+     * 状态栏时钟矩形刷新（SystemUI 进程内直调）。
+     * [hidden] = 该视图当前不可见（锁屏遮住等），锚点保留并标记 stale；
+     * [detached] = 视图已移除，才清锚点与弱引用。
+     */
+    fun onStatusBarClock(
+        view: View,
+        reason: String,
+        hidden: Boolean = false,
+        detached: Boolean = false,
+    ) {
+        if (detached) {
+            val had = statusBarAnchor != null
+            statusClockView = null
+            statusBarAnchor = null
+            statusAnchorAtElapsedMs = 0L
+            statusClockHidden = false
+            logThrottled("dc-status-detach", "状态栏时钟已移除 reason=$reason had=$had")
+            applyHomeAnchor("status-detach")
+            return
+        }
         if (!refreshGate()) return
         if (hidden) {
-            statusClockView = null
-            if (statusBarAnchor != null) {
-                statusBarAnchor = null
-                logThrottled("dc-status-hide", "状态栏时钟不可见 reason=$reason")
-                applyHomeAnchor("status-hide")
+            val had = statusBarAnchor != null
+            val wasHidden = statusClockHidden
+            statusClockHidden = true
+            if (had) {
+                if (!wasHidden) {
+                    logThrottled("dc-status-hide", "状态栏时钟不可见 reason=$reason 锚点保留")
+                    applyHomeAnchor("status-hide")
+                }
+            } else if (!wasHidden) {
+                logThrottled("dc-status-hide", "状态栏时钟不可见 reason=$reason 无锚点")
             }
             return
         }
         val anchor = measureStatusBarClock(view) ?: return
         statusClockView = WeakReference(view)
         statusBarAnchor = anchor
+        statusAnchorAtElapsedMs = SystemClock.elapsedRealtime()
+        statusClockHidden = false
         logThrottled(
             "dc-status-set",
             String.format(
@@ -248,7 +336,13 @@ object DesktopClockAnchorBridge {
             applyHomeAnchor("lock-height-noview")
             return
         }
-        statusBarAnchor = measureStatusBarClock(view)
+        val measured = measureStatusBarClock(view) ?: run {
+            applyHomeAnchor("lock-height-keep")
+            return
+        }
+        statusBarAnchor = measured
+        statusAnchorAtElapsedMs = SystemClock.elapsedRealtime()
+        statusClockHidden = false
         applyHomeAnchor("lock-height")
     }
 
@@ -262,9 +356,7 @@ object DesktopClockAnchorBridge {
         }
         val loc = IntArray(2)
         view.getLocationOnScreen(loc)
-        val root = view.rootView
-        val screenW = root.width.takeIf { it > 0 } ?: return null
-        val screenH = root.height.takeIf { it > 0 } ?: return null
+        val (screenW, screenH) = displaySizePx(view) ?: return null
         val rect = WidgetRectPx(loc[0], loc[1], loc[0] + w, loc[1] + h)
         val anchor = ClockAnchorMapper.fromTargetRect(rect, screenW, screenH, lockClockHeightPx)
         if (anchor == null) {
@@ -278,21 +370,61 @@ object DesktopClockAnchorBridge {
         return anchor
     }
 
+    /** 真实显示像素尺寸：状态栏时钟的 rootView 只有状态栏高，不能当屏高。 */
+    private fun displaySizePx(view: View): Pair<Int, Int>? {
+        val portrait = view.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val wm = view.context.getSystemService(WindowManager::class.java)
+                val bounds = wm?.currentWindowMetrics?.bounds
+                if (bounds != null) {
+                    val size = ClockAnchorMapper.saneScreenSize(bounds.width(), bounds.height(), portrait)
+                    if (size != null) return size
+                }
+            }
+        }
+        val dm = view.context.resources.displayMetrics
+        val size = ClockAnchorMapper.saneScreenSize(dm.widthPixels, dm.heightPixels, portrait)
+        if (size == null) {
+            logThrottled("dc-status-screen", "显示尺寸不可用 ${dm.widthPixels}x${dm.heightPixels}")
+        }
+        return size
+    }
+
     /** 三路优先级合并后写进状态机；widget 优先于状态栏时钟，二者皆无则淡出。 */
     private fun applyHomeAnchor(reason: String) {
+        expireStatusAnchorIfNeeded()
         val effective = ClockAnchorMapper.pickHomeAnchor(widgetAnchor, statusBarAnchor)
         machine.setAnchor(SceneState.HOME, effective, SystemClock.uptimeMillis())
         lastAnchor = effective
         lastVisible = effective.alpha > 0.001f
+        val status = when {
+            statusBarAnchor == null -> "false"
+            statusClockHidden -> "stale"
+            else -> "true"
+        }
+        val changed = status != lastLoggedHomeStatus
+        if (changed) lastLoggedHomeStatus = status
         logThrottled(
             "dc-home",
             String.format(
                 Locale.US,
-                "HOME=(%.4f,%.4f) s=%.3f a=%.1f widget=%b status=%b reason=%s",
+                "HOME=(%.4f,%.4f) s=%.3f a=%.1f widget=%b status=%s reason=%s",
                 effective.centerX, effective.centerY, effective.scale, effective.alpha,
-                widgetAnchor != null, statusBarAnchor != null, reason,
+                widgetAnchor != null, status, reason,
             ),
+            force = changed,
         )
+    }
+
+    private fun expireStatusAnchorIfNeeded() {
+        val at = statusAnchorAtElapsedMs
+        if (statusBarAnchor == null || at == 0L) return
+        if (SystemClock.elapsedRealtime() - at <= STATUS_ANCHOR_TTL_MS) return
+        statusBarAnchor = null
+        statusAnchorAtElapsedMs = 0L
+        statusClockHidden = false
+        logThrottled("dc-status-ttl", "状态栏时钟锚点超时作废")
     }
 
     private fun handle(receiver: BroadcastReceiver, intent: Intent?) {

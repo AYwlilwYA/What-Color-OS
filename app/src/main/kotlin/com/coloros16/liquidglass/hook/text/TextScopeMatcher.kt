@@ -223,6 +223,49 @@ object TextScopeMatcher {
         }
     }
 
+    /**
+     * 文字是否位于通知面板窗口内（结构判据：根视图是 shade 窗口）。
+     *
+     * 不依赖 `setPanelVisible` / 分离分数这些事件布尔：实测面板明明展开着，它们仍报 false，
+     * 取色源于是在「未压暗壁纸快照」与「可见抓图」之间来回切换，同一批文字跟着黑白乱闪。
+     */
+    fun isInShadeWindow(textView: View): Boolean {
+        return try {
+            var v: View? = textView
+            var depth = 0
+            while (v != null && depth < 32) {
+                if (isShadeContainerClass(v.javaClass.name)) {
+                    logShadeRootOnce(v.javaClass.name, textView)
+                    return true
+                }
+                val p = v.parent
+                v = if (p is View) p else null
+                depth++
+            }
+            false
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** 面板容器类名（含 QS 面板与通知面板容器）。 */
+    private fun isShadeContainerClass(name: String): Boolean =
+        name.contains("NotificationShadeWindowView") ||
+            name.contains("NotificationPanelView") ||
+            name.contains("QuickSettingsContainerView") ||
+            name.contains("QSPanel")
+
+    private val shadeRootLogged = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /** 首次命中某类容器时打一条，便于核对结构判据是否真的覆盖到面板文字。 */
+    private fun logShadeRootOnce(containerClass: String, textView: View) {
+        if (!shadeRootLogged.add(containerClass)) return
+        Lg.i(
+            TAG,
+            "text-scope panel-text: tv=${textView.javaClass.simpleName} via=${containerClass.substringAfterLast('.')}",
+        )
+    }
+
     /** heads-up 窗口内文字判定：rootView=HeadsUpLayout/HeadsUpContainerWindow（type 2017）。
      *  heads-up 卡片背景即玻璃，窗口内文字恒视为玻璃区域文字——不受 screenRegionMap 登记时序/
      *  坐标/快照刷新影响。状态栏时钟 rootView=shade 根 → 不命中。 */

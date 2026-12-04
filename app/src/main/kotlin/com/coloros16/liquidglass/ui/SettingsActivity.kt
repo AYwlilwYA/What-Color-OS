@@ -7,7 +7,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
@@ -67,11 +70,15 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.coloros16.liquidglass.App
 import com.coloros16.liquidglass.R
+import com.coloros16.liquidglass.config.CornerRadii
+import com.coloros16.liquidglass.config.CornerShape
+import com.coloros16.liquidglass.config.CornerShapePreset
 import com.coloros16.liquidglass.config.EffectConfigStore
 import com.coloros16.liquidglass.config.LayoutConfigStore
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.CameraPathSpec
 import com.coloros16.liquidglass.engine.CameraPaths
+import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.effect.EffectSettings
 import com.coloros16.liquidglass.debug.RootBallLauncher
 import com.coloros16.liquidglass.glass.GlassRegistry
@@ -80,7 +87,9 @@ import com.coloros16.liquidglass.liquidglass.LiquidGlassShader
 import com.coloros16.liquidglass.log.Lg
 import com.coloros16.liquidglass.sf.SfGlassChannel
 import com.coloros16.liquidglass.log.LogCapture
+import com.coloros16.liquidglass.provider.AodPhotoChannel
 import com.coloros16.liquidglass.ui.aod.AodConfigsController
+import com.coloros16.liquidglass.ui.aod.LockWallpaperSeparator
 import com.coloros16.liquidglass.ui.aod.AodConfigStore
 import com.coloros16.liquidglass.engine.SponsorMilestone
 import com.coloros16.liquidglass.engine.edit.EditSurface
@@ -90,7 +99,11 @@ import com.coloros16.liquidglass.ui.aod.AodEditController
 import com.coloros16.liquidglass.ui.aod.AodMenuController
 import com.coloros16.liquidglass.ui.aod.AodStyleSelection
 import com.coloros16.liquidglass.ui.aod.AodSettingsController
+import com.coloros16.liquidglass.ui.aod.REQ_WALLPAPER_MEDIA
 import com.coloros16.liquidglass.ui.aod.AodSettingsPages
+import com.coloros16.liquidglass.ui.aod.AodRasterMediaBinder
+import com.coloros16.liquidglass.ui.aod.RasterCropDialog
+import com.coloros16.liquidglass.ui.aod.RasterMediaRepository
 import com.coloros16.liquidglass.ui.sponsor.SponsorCloud
 import com.coloros16.liquidglass.update.UpdateChecker
 import com.coloros16.liquidglass.wallpaper.Lg2DWallpaperService
@@ -103,6 +116,8 @@ import com.google.android.material.snackbar.Snackbar
 import io.github.libxposed.service.XposedService
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -140,6 +155,9 @@ class SettingsActivity : AppCompatActivity() {
     private var renderedId: String? = null
     /** 各屏滚动位置记忆：离开时记、回来时还原。 */
     private val scrollMem = HashMap<String, Int>()
+
+    /** 显示设置页的预览容器，用于把权限申请结果回传给控制器。 */
+    private var aodDisplayView: View? = null
 
     /** 当前所在二级大类（null = 正在一级列表页）。 */
     private var currentCategory: String? = null
@@ -1623,7 +1641,7 @@ class SettingsActivity : AppCompatActivity() {
         ).setOnClickListener { pushScreen("classassign-corner") }
     }
 
-    /** 圆角配置页：实时预览 + 圆角大小 / 圆角自适应 / 跟随父容器。 */
+    /** 圆角配置页：实时预览 + 四角独立 + 形状预设 / 圆角自适应 / 跟随父容器。 */
     private fun bindCornerConfig(view: View) {
         val preview = view.findViewById<View>(R.id.cornerPreviewBox)
         val bg = GradientDrawable().apply {
@@ -1633,33 +1651,162 @@ class SettingsActivity : AppCompatActivity() {
         }
         preview.background = bg
 
-        val seek = view.findViewById<SeekBar>(R.id.seekCornerRadius)
-        val valueText = view.findViewById<TextView>(R.id.cornerRadiusValue)
-        val span = (Prefs.UNIFIED_CORNER_PX_MAX - Prefs.UNIFIED_CORNER_PX_MIN).toInt()
-        seek.max = span
-        fun applyUi(px: Float) {
-            valueText.text = getString(R.string.settings_corner_radius_value, px.roundToInt())
-            bg.cornerRadius = px
+        val density = resources.displayMetrics.density
+        var independent = prefBoolean(
+            Prefs.KEY_CORNER_SHAPE_INDEPENDENT, Prefs.DEFAULT_CORNER_SHAPE_INDEPENDENT,
+        )
+        var radii = CornerRadii.parse(
+            prefString(Prefs.KEY_CORNER_SHAPE_RADII, Prefs.DEFAULT_CORNER_SHAPE_RADII),
+            CornerRadii.parse(Prefs.DEFAULT_CORNER_SHAPE_RADII, CornerRadii.ZERO),
+        ).clamped(CornerShape.PERMILLE_MAX)
+        var selectedPreset = CornerShapePreset.fromIdOrNull(
+            prefString(Prefs.KEY_CORNER_SHAPE_PRESET, Prefs.DEFAULT_CORNER_SHAPE_PRESET),
+        )
+
+        fun renderPreview() {
+            val w = preview.width.toFloat()
+            val h = preview.height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val shown = if (independent) radii else CornerShapePreset.DEFAULT.radiiPermille
+            bg.setCornerRadii(CornerShape.radiiPx(shown, w, h).toArray8())
             preview.invalidate()
         }
-        val current = prefFloat(Prefs.KEY_UNIFIED_CORNER_PX, Prefs.DEFAULT_UNIFIED_CORNER_PX)
-            .coerceIn(Prefs.UNIFIED_CORNER_PX_MIN, Prefs.UNIFIED_CORNER_PX_MAX)
-        seek.progress = (current - Prefs.UNIFIED_CORNER_PX_MIN).roundToInt().coerceIn(0, span)
-        applyUi(current)
-        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
-                applyUi(Prefs.UNIFIED_CORNER_PX_MIN + progress)
-            }
+        preview.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> renderPreview() }
 
-            override fun onStartTrackingTouch(sb: SeekBar) = Unit
+        var refreshAxisEnabled: () -> Unit = {}
+        var refreshChips: () -> Unit = {}
 
-            override fun onStopTrackingTouch(sb: SeekBar) {
-                val px = Prefs.UNIFIED_CORNER_PX_MIN + sb.progress
-                writePrefFloat(Prefs.KEY_UNIFIED_CORNER_PX, px)
-                writePrefBoolean(Prefs.KEY_UNIFIED_CORNER_ENABLE, true)
-                Lg.i(TAG_NAV, "corner radius -> ${px.roundToInt()}px (unified enabled)")
+        val independentSwitch = view.findViewById<Switch>(R.id.switchCornerIndependent)
+        independentSwitch.setOnCheckedChangeListener(null)
+        independentSwitch.isChecked = independent
+        independentSwitch.setOnCheckedChangeListener { _, checked ->
+            independent = checked
+            writePrefBoolean(Prefs.KEY_CORNER_SHAPE_INDEPENDENT, checked)
+            refreshAxisEnabled()
+            renderPreview()
+            Lg.i(TAG_NAV, "corner independent -> $checked")
+        }
+
+        val axisRows = view.findViewById<LinearLayout>(R.id.cornerAxisRows)
+        val axisSeeks = ArrayList<SeekBar>()
+        val axisValues = ArrayList<TextView>()
+        val axisGetters = ArrayList<(CornerRadii) -> Float>()
+        val axisDefs = listOf(
+            Triple(R.string.settings_corner_tl, { r: CornerRadii -> r.leftTop }, { r: CornerRadii, v: Float -> r.copy(leftTop = v) }),
+            Triple(R.string.settings_corner_tr, { r: CornerRadii -> r.rightTop }, { r: CornerRadii, v: Float -> r.copy(rightTop = v) }),
+            Triple(R.string.settings_corner_br, { r: CornerRadii -> r.rightBottom }, { r: CornerRadii, v: Float -> r.copy(rightBottom = v) }),
+            Triple(R.string.settings_corner_bl, { r: CornerRadii -> r.leftBottom }, { r: CornerRadii, v: Float -> r.copy(leftBottom = v) }),
+        )
+        fun refreshAxisTexts() {
+            for (i in axisSeeks.indices) {
+                axisValues[i].text = getString(
+                    R.string.settings_corner_side_value, axisGetters[i](radii) / 10f,
+                )
             }
-        })
+        }
+        val dividerHeight = maxOf(1, (1 * density).roundToInt())
+        for ((index, def) in axisDefs.withIndex()) {
+            if (index > 0) {
+                axisRows.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dividerHeight)
+                    setBackgroundResource(R.drawable.bg_seam_line_inset)
+                })
+            }
+            val rowView = layoutInflater.inflate(R.layout.view_corner_axis_row, axisRows, false)
+            val label = rowView.findViewById<TextView>(R.id.cornerAxisLabel)
+            val value = rowView.findViewById<TextView>(R.id.cornerAxisValue)
+            val seekBar = rowView.findViewById<SeekBar>(R.id.seekCornerAxis)
+            label.setText(def.first)
+            seekBar.max = CornerShape.PERMILLE_MAX.toInt()
+            seekBar.progress = def.second(radii).roundToInt().coerceIn(0, seekBar.max)
+            val getter = def.second
+            val setter = def.third
+            seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    radii = setter(radii, progress.toFloat())
+                    selectedPreset = null
+                    refreshAxisTexts()
+                    refreshChips()
+                    renderPreview()
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar) = Unit
+
+                override fun onStopTrackingTouch(sb: SeekBar) {
+                    writePrefString(Prefs.KEY_CORNER_SHAPE_RADII, radii.serialize())
+                    writePrefString(Prefs.KEY_CORNER_SHAPE_PRESET, "")
+                    writePrefBoolean(Prefs.KEY_CORNER_SHAPE_INDEPENDENT, true)
+                    independent = true
+                    independentSwitch.isChecked = true
+                    refreshAxisEnabled()
+                    refreshChips()
+                    renderPreview()
+                    Lg.i(TAG_NAV, "corner radii -> ${radii.serialize()}")
+                }
+            })
+            axisRows.addView(rowView)
+            axisSeeks.add(seekBar)
+            axisValues.add(value)
+            axisGetters.add(getter)
+        }
+        refreshAxisTexts()
+
+        val chipRow = view.findViewById<LinearLayout>(R.id.cornerShapeChips)
+        val chipViews = LinkedHashMap<CornerShapePreset, TextView>()
+        val chipPadH = (12 * density).roundToInt()
+        val chipPadV = (6 * density).roundToInt()
+        fun applyPreset(preset: CornerShapePreset) {
+            radii = preset.radiiPermille
+            selectedPreset = preset
+            independent = true
+            independentSwitch.isChecked = true
+            writePrefString(Prefs.KEY_CORNER_SHAPE_RADII, radii.serialize())
+            writePrefString(Prefs.KEY_CORNER_SHAPE_PRESET, preset.id)
+            writePrefBoolean(Prefs.KEY_CORNER_SHAPE_INDEPENDENT, true)
+            for (i in axisSeeks.indices) {
+                axisSeeks[i].progress = axisGetters[i](radii).roundToInt().coerceIn(0, axisSeeks[i].max)
+            }
+            refreshAxisTexts()
+            refreshAxisEnabled()
+            refreshChips()
+            renderPreview()
+            Lg.i(TAG_NAV, "corner preset -> ${preset.id} ${radii.serialize()}")
+        }
+        for (preset in CornerShapePreset.entries) {
+            val chip = TextView(this).apply {
+                text = getString(cornerPresetLabel(preset))
+                textSize = 13f
+                setTextColor(getColor(R.color.lg_ink_300))
+                background = getDrawable(R.drawable.bg_chip)
+                setPadding(chipPadH, chipPadV, chipPadH, chipPadV)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginEnd = (8 * density).roundToInt() }
+                setOnClickListener { applyPreset(preset) }
+            }
+            chipRow.addView(chip)
+            chipViews[preset] = chip
+        }
+        refreshChips = {
+            val selectedTint = getColor(R.color.lg_blued_ink)
+            for ((preset, chip) in chipViews) {
+                val selected = preset == selectedPreset
+                chip.setTextColor(if (selected) selectedTint else getColor(R.color.lg_ink_300))
+                chip.backgroundTintList = ColorStateList.valueOf(
+                    if (selected) (selectedTint and 0x00FFFFFF) or 0x33000000 else Color.TRANSPARENT,
+                )
+            }
+        }
+        refreshAxisEnabled = {
+            axisRows.alpha = if (independent) 1f else 0.4f
+            for (seekBar in axisSeeks) seekBar.isEnabled = independent
+        }
+
+        refreshAxisEnabled()
+        refreshChips()
+        renderPreview()
 
         val adaptive = view.findViewById<Switch>(R.id.switchCornerAdaptive)
         val adaptiveListener = CompoundButton.OnCheckedChangeListener { _, checked ->
@@ -1676,6 +1823,16 @@ class SettingsActivity : AppCompatActivity() {
         followParent.setOnCheckedChangeListener(null)
         followParent.isChecked = readCornerSwitchGlobal(Prefs.KEY_CORNER_SYNC_EXTERNAL_OFF)
         followParent.setOnCheckedChangeListener(followListener)
+    }
+
+    /** 形状预设 → 显示名。 */
+    private fun cornerPresetLabel(preset: CornerShapePreset): Int = when (preset) {
+        CornerShapePreset.DEFAULT -> R.string.settings_corner_shape_default
+        CornerShapePreset.WINDOW -> R.string.settings_corner_shape_window
+        CornerShapePreset.DIAMOND -> R.string.settings_corner_shape_diamond
+        CornerShapePreset.SQUARE -> R.string.settings_corner_shape_square
+        CornerShapePreset.SMOOTH -> R.string.settings_corner_shape_smooth
+        CornerShapePreset.ROUND -> R.string.settings_corner_shape_round
     }
 
     /** 全局圆角开关状态：关闭名单为空 = 全部开启。 */
@@ -1910,8 +2067,7 @@ class SettingsActivity : AppCompatActivity() {
                 assignGlassClass(cls, target)
             }
             AssignMode.CORNER -> {
-                val px = if (optionIndex <= 0) 0f
-                else prefFloat(Prefs.KEY_UNIFIED_CORNER_PX, Prefs.DEFAULT_UNIFIED_CORNER_PX)
+                val px = if (optionIndex <= 0) 0f else Prefs.DEFAULT_CORNER_ASSIGN_PX
                 writeCornerOverride(cls, px)
                 Lg.i(TAG_NAV, "assign corner class ${cls.substringAfterLast('.')} px=$px")
             }
@@ -2281,10 +2437,10 @@ class SettingsActivity : AppCompatActivity() {
                 bindCategory(id.removePrefix("cat/"))
             } else if (id.startsWith("aodui/")) {
                 val pageId = id.removePrefix("aodui/")
-                if (AodSettingsPages.isEditPage(pageId)) {
-                    bindAodEditPage(view, pageId)
-                } else {
-                    bindAodSettingsPage(view, pageId)
+                when {
+                    AodSettingsPages.isEditPage(pageId) -> bindAodEditPage(view, pageId)
+                    AodSettingsPages.isCustomPage(pageId) -> bindAodRasterMediaPage(view, pageId)
+                    else -> bindAodSettingsPage(view, pageId)
                 }
             } else {
                 logNavThrottled("bind-skip", "bind skipped: screen $id has no binder")
@@ -3497,6 +3653,19 @@ class SettingsActivity : AppCompatActivity() {
         bindGlassSwitch(view, R.id.switchAliveAodGlass, Prefs.KEY_ALIVE_AOD_GLASS, Prefs.DEFAULT_ALIVE_AOD_GLASS)
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_WALLPAPER_MEDIA) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            (aodDisplayView?.tag as? AodDisplayController)?.onWallpaperMediaResult(granted)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         if (currentCategory == "log" || topScreen() == "diagpage") {
@@ -3892,6 +4061,7 @@ class SettingsActivity : AppCompatActivity() {
         bindGlassSwitch(view, R.id.switchSeedlingAnchorFollow, Prefs.KEY_SEEDLING_ANCHOR_FOLLOW, Prefs.DEFAULT_SEEDLING_ANCHOR_FOLLOW)
         bindGlassSwitch(view, R.id.switchSeedlingCardWrap, Prefs.KEY_SEEDLING_CARD_WRAP_CUTOUT, Prefs.DEFAULT_SEEDLING_CARD_WRAP_CUTOUT)
         bindGlassSwitch(view, R.id.switchSeedlingTakeoverLyrics, Prefs.KEY_SEEDLING_TAKEOVER_LYRICS, Prefs.DEFAULT_SEEDLING_TAKEOVER_LYRICS)
+        bindGlassSwitch(view, R.id.switchSeedlingHeadsUpSuppress, Prefs.KEY_SEEDLING_HEADS_UP_SUPPRESS, Prefs.DEFAULT_SEEDLING_HEADS_UP_SUPPRESS)
         bindGlassSwitch(view, R.id.switchSeedlingKindMedia, Prefs.KEY_SEEDLING_KIND_MEDIA, Prefs.DEFAULT_SEEDLING_KIND_MEDIA)
         bindGlassSwitch(view, R.id.switchSeedlingKindCall, Prefs.KEY_SEEDLING_KIND_CALL, Prefs.DEFAULT_SEEDLING_KIND_CALL)
         bindGlassSwitch(view, R.id.switchSeedlingKindTimer, Prefs.KEY_SEEDLING_KIND_TIMER, Prefs.DEFAULT_SEEDLING_KIND_TIMER)
@@ -3913,6 +4083,139 @@ class SettingsActivity : AppCompatActivity() {
             fromProgress = { p -> 0.4f + p / 100f },
             toProgress = { v -> ((v - 0.4f) * 100f).roundToInt().coerceIn(0, 160) },
             format = { v -> String.format(java.util.Locale.US, "%.2f×", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingCardMargin), valueText = view.findViewById(R.id.seedlingCardMarginValue),
+            key = Prefs.KEY_SEEDLING_CARD_MARGIN_DP, default = Prefs.DEFAULT_SEEDLING_CARD_MARGIN_DP,
+            fromProgress = { p -> 4f + p / 10f },
+            toProgress = { v -> ((v - 4f) * 10f).roundToInt().coerceIn(0, 200) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingPadEnd), valueText = view.findViewById(R.id.seedlingPadEndValue),
+            key = Prefs.KEY_SEEDLING_PAD_END_DP, default = Prefs.DEFAULT_SEEDLING_PAD_END_DP,
+            fromProgress = { p -> 4f + p / 10f },
+            toProgress = { v -> ((v - 4f) * 10f).roundToInt().coerceIn(0, 280) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingSatGap), valueText = view.findViewById(R.id.seedlingSatGapValue),
+            key = Prefs.KEY_SEEDLING_SATELLITE_GAP_DP, default = Prefs.DEFAULT_SEEDLING_SATELLITE_GAP_DP,
+            fromProgress = { p -> p / 10f },
+            toProgress = { v -> (v * 10f).roundToInt().coerceIn(0, 160) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingCardRadius), valueText = view.findViewById(R.id.seedlingCardRadiusValue),
+            key = Prefs.KEY_SEEDLING_CARD_RADIUS_DP, default = Prefs.DEFAULT_SEEDLING_CARD_RADIUS_DP,
+            fromProgress = { p -> p / 10f },
+            toProgress = { v -> (v * 10f).roundToInt().coerceIn(0, 320) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingCardHoleGap), valueText = view.findViewById(R.id.seedlingCardHoleGapValue),
+            key = Prefs.KEY_SEEDLING_CARD_HOLE_GAP_DP, default = Prefs.DEFAULT_SEEDLING_CARD_HOLE_GAP_DP,
+            fromProgress = { p -> p / 10f },
+            toProgress = { v -> (v * 10f).roundToInt().coerceIn(0, 240) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingMediaTitleSp), valueText = view.findViewById(R.id.seedlingMediaTitleSpValue),
+            key = Prefs.KEY_SEEDLING_MEDIA_TITLE_SP, default = Prefs.DEFAULT_SEEDLING_MEDIA_TITLE_SP,
+            fromProgress = { p -> 10f + p / 10f },
+            toProgress = { v -> ((v - 10f) * 10f).roundToInt().coerceIn(0, 140) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f sp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingMediaSubtitleSp), valueText = view.findViewById(R.id.seedlingMediaSubtitleSpValue),
+            key = Prefs.KEY_SEEDLING_MEDIA_SUBTITLE_SP, default = Prefs.DEFAULT_SEEDLING_MEDIA_SUBTITLE_SP,
+            fromProgress = { p -> 8f + p / 10f },
+            toProgress = { v -> ((v - 8f) * 10f).roundToInt().coerceIn(0, 120) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f sp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingMediaTitleBaseline), valueText = view.findViewById(R.id.seedlingMediaTitleBaselineValue),
+            key = Prefs.KEY_SEEDLING_MEDIA_TITLE_BASELINE_DP, default = Prefs.DEFAULT_SEEDLING_MEDIA_TITLE_BASELINE_DP,
+            fromProgress = { p -> 16f + p / 10f },
+            toProgress = { v -> ((v - 16f) * 10f).roundToInt().coerceIn(0, 440) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingMediaSubtitleBaseline), valueText = view.findViewById(R.id.seedlingMediaSubtitleBaselineValue),
+            key = Prefs.KEY_SEEDLING_MEDIA_SUBTITLE_BASELINE_DP, default = Prefs.DEFAULT_SEEDLING_MEDIA_SUBTITLE_BASELINE_DP,
+            fromProgress = { p -> 28f + p / 10f },
+            toProgress = { v -> ((v - 28f) * 10f).roundToInt().coerceIn(0, 520) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingMediaTextOffsetX), valueText = view.findViewById(R.id.seedlingMediaTextOffsetXValue),
+            key = Prefs.KEY_SEEDLING_MEDIA_TEXT_OFFSET_X_DP, default = Prefs.DEFAULT_SEEDLING_MEDIA_TEXT_OFFSET_X_DP,
+            fromProgress = { p -> (p - 160f) / 10f },
+            toProgress = { v -> (v * 10f + 160f).roundToInt().coerceIn(0, 320) },
+            format = { v -> String.format(java.util.Locale.US, "%+.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingMediaTextOffsetY), valueText = view.findViewById(R.id.seedlingMediaTextOffsetYValue),
+            key = Prefs.KEY_SEEDLING_MEDIA_TEXT_OFFSET_Y_DP, default = Prefs.DEFAULT_SEEDLING_MEDIA_TEXT_OFFSET_Y_DP,
+            fromProgress = { p -> (p - 120f) / 10f },
+            toProgress = { v -> (v * 10f + 120f).roundToInt().coerceIn(0, 240) },
+            format = { v -> String.format(java.util.Locale.US, "%+.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingCompactTextOffsetX), valueText = view.findViewById(R.id.seedlingCompactTextOffsetXValue),
+            key = Prefs.KEY_SEEDLING_COMPACT_TEXT_OFFSET_X_DP, default = Prefs.DEFAULT_SEEDLING_COMPACT_TEXT_OFFSET_X_DP,
+            fromProgress = { p -> (p - 160f) / 10f },
+            toProgress = { v -> (v * 10f + 160f).roundToInt().coerceIn(0, 320) },
+            format = { v -> String.format(java.util.Locale.US, "%+.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingCompactTextOffsetY), valueText = view.findViewById(R.id.seedlingCompactTextOffsetYValue),
+            key = Prefs.KEY_SEEDLING_COMPACT_TEXT_OFFSET_Y_DP, default = Prefs.DEFAULT_SEEDLING_COMPACT_TEXT_OFFSET_Y_DP,
+            fromProgress = { p -> (p - 120f) / 10f },
+            toProgress = { v -> (v * 10f + 120f).roundToInt().coerceIn(0, 240) },
+            format = { v -> String.format(java.util.Locale.US, "%+.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingLyricSp), valueText = view.findViewById(R.id.seedlingLyricSpValue),
+            key = Prefs.KEY_SEEDLING_LYRIC_SP, default = Prefs.DEFAULT_SEEDLING_LYRIC_SP,
+            fromProgress = { p -> 8f + p / 10f },
+            toProgress = { v -> ((v - 8f) * 10f).roundToInt().coerceIn(0, 80) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f sp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingLyricOffset), valueText = view.findViewById(R.id.seedlingLyricOffsetValue),
+            key = Prefs.KEY_SEEDLING_LYRIC_OFFSET_DP, default = Prefs.DEFAULT_SEEDLING_LYRIC_OFFSET_DP,
+            fromProgress = { p -> 8f + p / 10f },
+            toProgress = { v -> ((v - 8f) * 10f).roundToInt().coerceIn(0, 220) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingStackLayers), valueText = view.findViewById(R.id.seedlingStackLayersValue),
+            key = Prefs.KEY_SEEDLING_STACK_LAYERS, default = Prefs.DEFAULT_SEEDLING_STACK_LAYERS,
+            fromProgress = { p -> 1f + p / 10f },
+            toProgress = { v -> ((v - 1f) * 10f).roundToInt().coerceIn(0, 20) },
+            format = { v -> String.format(java.util.Locale.US, "%.0f 层", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingStackPeek), valueText = view.findViewById(R.id.seedlingStackPeekValue),
+            key = Prefs.KEY_SEEDLING_STACK_PEEK_DP, default = Prefs.DEFAULT_SEEDLING_STACK_PEEK_DP,
+            fromProgress = { p -> 8f + p / 10f },
+            toProgress = { v -> ((v - 8f) * 10f).roundToInt().coerceIn(0, 80) },
+            format = { v -> String.format(java.util.Locale.US, "%.1f dp", v) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingStackScale), valueText = view.findViewById(R.id.seedlingStackScaleValue),
+            key = Prefs.KEY_SEEDLING_STACK_SCALE, default = Prefs.DEFAULT_SEEDLING_STACK_SCALE,
+            fromProgress = { p -> 0.8f + p / 1000f },
+            toProgress = { v -> ((v - 0.8f) * 1000f).roundToInt().coerceIn(0, 200) },
+            format = { v -> String.format(java.util.Locale.US, "%.0f%%", v * 100f) },
+        )
+        bindFloatSeekBar(
+            seek = view.findViewById(R.id.seekSeedlingStackFade), valueText = view.findViewById(R.id.seedlingStackFadeValue),
+            key = Prefs.KEY_SEEDLING_STACK_FADE, default = Prefs.DEFAULT_SEEDLING_STACK_FADE,
+            fromProgress = { p -> p / 1000f },
+            toProgress = { v -> (v * 1000f).roundToInt().coerceIn(0, 400) },
+            format = { v -> String.format(java.util.Locale.US, "%.0f%%", v * 100f) },
         )
         bindSeedlingTestButtons(view)
         val previewView = view.findViewById<SeedlingIslandPreviewView>(R.id.seedlingIslandPreview)
@@ -3962,14 +4265,17 @@ class SettingsActivity : AppCompatActivity() {
             seedlingTestExpanded = false
             send("hide")
         }
-        view.findViewById<View>(R.id.btnSeedlingTestRecording)?.setOnClickListener { send("demo-recording") }
+        view.findViewById<View>(R.id.btnSeedlingTestRecording)?.setOnClickListener { send("sample-recording") }
         view.findViewById<View>(R.id.btnSeedlingTestRecall)?.setOnClickListener { send("recall") }
-        view.findViewById<View>(R.id.btnSeedlingTestCharging)?.setOnClickListener { send("demo-charging") }
-        view.findViewById<View>(R.id.btnSeedlingTestHeadset)?.setOnClickListener { send("demo-headset") }
-        view.findViewById<View>(R.id.btnSeedlingTestMedia)?.setOnClickListener { send("demo-media") }
-        view.findViewById<View>(R.id.btnSeedlingTestTimer)?.setOnClickListener { send("demo-timer") }
-        view.findViewById<View>(R.id.btnSeedlingTestMsg)?.setOnClickListener { send("demo-msg") }
-        view.findViewById<View>(R.id.btnSeedlingTestDelivery)?.setOnClickListener { send("demo-delivery") }
+        view.findViewById<View>(R.id.btnSeedlingTestCharging)?.setOnClickListener { send("sample-charging") }
+        view.findViewById<View>(R.id.btnSeedlingTestHeadset)?.setOnClickListener { send("sample-headset") }
+        view.findViewById<View>(R.id.btnSeedlingTestMedia)?.setOnClickListener { send("sample-media") }
+        view.findViewById<View>(R.id.btnSeedlingTestTimer)?.setOnClickListener { send("sample-timer") }
+        view.findViewById<View>(R.id.btnSeedlingTestMsg)?.setOnClickListener { send("sample-msg") }
+        view.findViewById<View>(R.id.btnSeedlingTestDelivery)?.setOnClickListener { send("sample-delivery") }
+        view.findViewById<View>(R.id.btnSeedlingTestStopwatch)?.setOnClickListener { send("sample-stopwatch") }
+        view.findViewById<View>(R.id.btnSeedlingTestCall)?.setOnClickListener { send("sample-call") }
+        view.findViewById<View>(R.id.btnSeedlingTestAll)?.setOnClickListener { send("sample-all") }
         view.findViewById<View>(R.id.btnSeedlingTestClear)?.setOnClickListener {
             seedlingTestRealMedia = false
             seedlingTestExpanded = false
@@ -4039,9 +4345,23 @@ class SettingsActivity : AppCompatActivity() {
                 }
             },
             pickPhoto = { frame -> launchAodPhotoPicker(frame) },
+            pickWallpaper = { state -> launchWallpaperPicker(state) },
         )
         view.tag = controller
         controller.bind()
+    }
+
+    /** 光栅图片页：封面 / 光栅图 1 / 光栅图 2 三槽，选图后统一进裁剪框。 */
+    private fun bindAodRasterMediaPage(view: View, pageId: String) {
+        val existing = view.tag as? AodRasterMediaBinder
+        if (existing != null) {
+            existing.refresh()
+            return
+        }
+        val binder = AodRasterMediaBinder(this, view) { slot -> launchRasterPicker(slot) }
+        view.tag = binder
+        binder.bind()
+        Lg.i(TAG_NAV, "bind raster media page=$pageId")
     }
 
     /** 锁屏 / 息屏编辑页：画布手势 + 布局配置落盘。 */
@@ -4119,6 +4439,7 @@ class SettingsActivity : AppCompatActivity() {
 
     /** 显示设置：三态编辑器（预览 + 三态条 + 样式/壁纸/效果三钮）。 */
     private fun bindAodDisplay(view: View) {
+        aodDisplayView = view
         val existing = view.tag as? AodDisplayController
         if (existing != null) {
             existing.refresh()
@@ -4138,6 +4459,7 @@ class SettingsActivity : AppCompatActivity() {
             readLayout = { target -> readLayoutSettings(target) },
             writeLayout = { target, settings -> writeLayoutSettings(target, settings) },
             pickPhoto = { frame -> launchAodPhotoPicker(frame) },
+            pickWallpaper = { state -> launchWallpaperPicker(state) },
             openScreen = { screenId -> pushScreen(screenId) },
         )
         view.tag = controller
@@ -4188,6 +4510,12 @@ class SettingsActivity : AppCompatActivity() {
             s.setOnCheckedChangeListener(listener)
             refreshBooleanSwitch(s, listener, Prefs.KEY_CAPTURE_INCLUDE_ALL, Prefs.DEFAULT_CAPTURE_INCLUDE_ALL)
         }
+        bindGlassSwitch(
+            view,
+            R.id.switchAliveAodStageV2,
+            Prefs.KEY_ALIVE_AOD_STAGE_V2,
+            Prefs.DEFAULT_ALIVE_AOD_STAGE_V2,
+        )
     }
 
     /** 日志页：一键抓取 / 一键结束两个按钮，开关由按钮代管。 */
@@ -4453,14 +4781,51 @@ class SettingsActivity : AppCompatActivity() {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (_: Throwable) {
         }
-        val settings = readEffectSettings()
-        if (pendingAodPhotoFrame) settings.aodFramePhoto = uri.toString() else settings.aodPhoto = uri.toString()
-        writeEffectSettings(settings)
-        Lg.i(TAG, "aod photo picked frame=$pendingAodPhotoFrame uri=$uri")
+        importAodPhoto(uri)
     }
 
+    /** 相册结果：ACTION_PICK 不回传持久权限，导入时按字节复制，不需要。 */
+    private val aodGalleryLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val uri = result.data?.data
+        if (result.resultCode != android.app.Activity.RESULT_OK || uri == null) {
+            Lg.w(TAG, "aod photo pick dropped code=${result.resultCode} uri=$uri")
+            return@registerForActivityResult
+        }
+        importAodPhoto(uri)
+    }
+
+    private fun importAodPhoto(uri: Uri) {
+        val frame = pendingAodPhotoFrame
+        val slot = if (frame) AodPhotoChannel.SLOT_FRAME else AodPhotoChannel.SLOT_STYLE
+        Thread {
+            val channelUri = AodPhotoChannel.import(this, slot, uri)
+            runOnUiThread {
+                val settings = readEffectSettings()
+                if (frame) settings.aodFramePhoto = channelUri ?: uri.toString()
+                else settings.aodPhoto = channelUri ?: uri.toString()
+                writeEffectSettings(settings)
+                Lg.i(TAG, "aod photo picked frame=$frame channel=${channelUri != null} uri=$uri")
+                if (channelUri != null) (currentPage()?.tag as? AodDisplayController)?.refresh()
+            }
+        }.apply { name = "aod-photo-import"; isDaemon = true }.start()
+    }
+
+    /** 先开相册直选，仅在没有图库接单时才退回文档选择器。 */
     private fun launchAodPhotoPicker(frame: Boolean) {
         pendingAodPhotoFrame = frame
+        val gallery = Intent(Intent.ACTION_PICK, android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        val hasGallery = runCatching { gallery.resolveActivity(packageManager) }.getOrNull() != null
+        if (hasGallery) {
+            try {
+                aodGalleryLauncher.launch(gallery)
+                Lg.i(TAG, "aod photo picker gallery frame=$frame")
+                return
+            } catch (t: Throwable) {
+                Lg.w(TAG, "aod gallery picker failed", t)
+            }
+        }
         try {
             aodPhotoLauncher.launch(arrayOf("image/*"))
         } catch (t: Throwable) {
@@ -4468,14 +4833,200 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    /** 光栅图片目标槽位：cover / img1 / img2。 */
+    private var pendingRasterSlot: String? = null
+
+    private val rasterGalleryLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val slot = pendingRasterSlot
+        val uri = result.data?.data
+        if (slot == null || result.resultCode != android.app.Activity.RESULT_OK || uri == null) {
+            Lg.w(TAG, "raster pick dropped slot=$slot code=${result.resultCode} uri=$uri")
+            return@registerForActivityResult
+        }
+        importRasterPick(slot, uri)
+    }
+
+    private val rasterDocLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val slot = pendingRasterSlot
+        if (slot == null || uri == null) return@registerForActivityResult
+        importRasterPick(slot, uri)
+    }
+
+    /** 先开相册直选，没有图库接单才退回文档选择器。 */
+    private fun launchRasterPicker(slot: String) {
+        pendingRasterSlot = slot
+        val gallery = Intent(Intent.ACTION_PICK, android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        val hasGallery = runCatching { gallery.resolveActivity(packageManager) }.getOrNull() != null
+        if (hasGallery) {
+            try {
+                rasterGalleryLauncher.launch(gallery)
+                Lg.i(TAG, "raster picker gallery slot=$slot")
+                return
+            } catch (t: Throwable) {
+                Lg.w(TAG, "raster gallery picker failed", t)
+            }
+        }
+        try {
+            rasterDocLauncher.launch(arrayOf("image/*"))
+        } catch (t: Throwable) {
+            Lg.w(TAG, "raster picker failed", t)
+            Toast.makeText(this, getString(R.string.settings_aod_wallpaper_picker_missing), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 解码所选图片 → 裁剪框（可旋转 90°）→ 编码回同一槽位。 */
+    private fun importRasterPick(slot: String, uri: Uri) {
+        Thread({
+            val bitmap = RasterMediaRepository.decodePicked(this, uri)
+            runOnUiThread {
+                if (bitmap == null) {
+                    Toast.makeText(this, getString(R.string.settings_aod_raster_failed), Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                val metrics = resources.displayMetrics
+                val aspect = if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                    metrics.widthPixels.toFloat() / metrics.heightPixels
+                } else {
+                    1080f / 2376f
+                }
+                RasterCropDialog.show(this, bitmap, aspect) { cropped ->
+                    val binder = currentPage()?.tag as? AodRasterMediaBinder
+                    if (binder != null) binder.accept(slot, cropped) else cropped.recycle()
+                }
+            }
+        }, "raster-pick-decode").apply { isDaemon = true }.start()
+    }
+
+    /** 三态壁纸选择目标：AOD 走模块通道，锁屏/桌面写系统壁纸。 */
+    private var pendingWallpaperState: SceneState? = null
+
+    private val wallpaperGalleryLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val state = pendingWallpaperState
+        pendingWallpaperState = null
+        val uri = result.data?.data
+        if (state == null || result.resultCode != android.app.Activity.RESULT_OK || uri == null) {
+            Lg.w(TAG, "wallpaper pick dropped state=$state code=${result.resultCode} uri=$uri")
+            return@registerForActivityResult
+        }
+        when (state) {
+            SceneState.AOD -> {
+                pendingAodPhotoFrame = false
+                importAodPhoto(uri)
+            }
+            SceneState.LOCK -> applySystemWallpaper(uri, WallpaperManager.FLAG_LOCK, "lock")
+            SceneState.HOME -> applySystemWallpaper(uri, WallpaperManager.FLAG_SYSTEM, "home")
+        }
+    }
+
+    /** 相册直选该态壁纸；AOD 回模块通道，锁屏/桌面写系统壁纸。 */
+    private fun launchWallpaperPicker(state: SceneState) {
+        pendingWallpaperState = state
+        val gallery = Intent(Intent.ACTION_PICK, android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        val hasGallery = runCatching { gallery.resolveActivity(packageManager) }.getOrNull() != null
+        if (hasGallery) {
+            try {
+                wallpaperGalleryLauncher.launch(gallery)
+                Lg.i(TAG, "wallpaper picker state=$state gallery")
+                return
+            } catch (t: Throwable) {
+                Lg.w(TAG, "wallpaper gallery picker failed", t)
+            }
+        }
+        if (state == SceneState.AOD) {
+            try {
+                aodPhotoLauncher.launch(arrayOf("image/*"))
+                return
+            } catch (t: Throwable) {
+                Lg.w(TAG, "wallpaper picker failed", t)
+            }
+        }
+        Toast.makeText(this, getString(R.string.settings_aod_wallpaper_picker_missing), Toast.LENGTH_SHORT).show()
+    }
+
+    /** 写系统壁纸前先备份原图；跟随锁屏时锁屏壁纸同时写桌面。 */
+    private fun applySystemWallpaper(uri: Uri, flag: Int, label: String) {
+        val follow = readEffectSettings().homeFollowLock
+        Thread {
+            val ok = try {
+                val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                if (bmp == null) {
+                    false
+                } else {
+                    var flags = flag
+                    if (flag == WallpaperManager.FLAG_LOCK && follow) {
+                        flags = flags or WallpaperManager.FLAG_SYSTEM
+                    }
+                    // 桌面是动态壁纸时不能跟随覆盖：组件与设置无法从位图备份还原，宁可整次不写。
+                    val liveHome = flag == WallpaperManager.FLAG_LOCK && follow &&
+                        WallpaperManager.getInstance(this).wallpaperInfo != null
+                    if (liveHome) {
+                        Lg.w(TAG, "wallpaper apply skipped state=$label reason=live-home")
+                        bmp.recycle()
+                        false
+                    } else {
+                        // 跟随锁屏会同时改桌面图：两侧都先备份，任一侧失败就不写，避免桌面原图不可恢复。
+                        val backedUp = backupWallpaper(flag, label) &&
+                            (flags and WallpaperManager.FLAG_SYSTEM == 0 ||
+                                flag == WallpaperManager.FLAG_SYSTEM ||
+                                backupWallpaper(WallpaperManager.FLAG_SYSTEM, "home"))
+                        if (!backedUp) {
+                            bmp.recycle()
+                            false
+                        } else {
+                            WallpaperManager.getInstance(this).setBitmap(bmp, null, true, flags)
+                            bmp.recycle()
+                            true
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Lg.e(TAG, "wallpaper apply failed state=$label", t)
+                false
+            }
+            runOnUiThread {
+                Lg.i(TAG, "wallpaper apply state=$label ok=$ok follow=$follow")
+                Toast.makeText(
+                    this,
+                    getString(
+                        if (ok) R.string.settings_aod_wallpaper_applied else R.string.settings_aod_wallpaper_failed,
+                    ),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }.apply { name = "aod-wallpaper-apply"; isDaemon = true }.start()
+    }
+
+    /** 写系统壁纸前先备份原图：优先拷原始壁纸文件（无损），拿不到再栅格化 Drawable。 */
+    private fun backupWallpaper(flag: Int, label: String): Boolean =
+        LockWallpaperSeparator.backup(this, flag, label)
+
     // ------------------------------------------------------------ 壁纸服务 ------------------------------------------------------------
 
     /** 3D 场景选择：选场景后相机由场景驱动，曲线下拉置灰并给出改回方法。 */
     private fun bindWallpaperScene(view: View, curveSpinner: Spinner) {
-        val sceneIds = listOf(WallpaperSettings.SCENE_NONE, WallpaperSettings.SCENE_SNOW_MOUNTAIN)
+        val sceneIds = listOf(
+            WallpaperSettings.SCENE_NONE,
+            WallpaperSettings.SCENE_SNOW_MOUNTAIN,
+            WallpaperSettings.SCENE_MOON,
+            WallpaperSettings.SCENE_EARTH,
+            WallpaperSettings.SCENE_MARS,
+            WallpaperSettings.SCENE_SATURN,
+            WallpaperSettings.SCENE_GEOMETRY,
+        )
         val sceneLabels = listOf(
             getString(R.string.wp_3d_scene_none),
             getString(R.string.wp_3d_scene_snow),
+            getString(R.string.wp_3d_scene_moon),
+            getString(R.string.wp_3d_scene_earth),
+            getString(R.string.wp_3d_scene_mars),
+            getString(R.string.wp_3d_scene_saturn),
+            getString(R.string.wp_3d_scene_geometry),
         )
         val spinner = view.findViewById<Spinner>(R.id.spinnerCameraScene)
         spinner.adapter = ArrayAdapter(
@@ -5403,7 +5954,7 @@ class SettingsActivity : AppCompatActivity() {
         val githubRow = view.findViewById<View>(R.id.aboutGithubRow)
         githubRow.setOnClickListener {
             try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/AYwlilwYA/What-Color-OS")))
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL)))
             } catch (t: Throwable) {
                 Lg.w(TAG, "about open github failed, fallback copy", t)
                 bindCopyRow(githubRow, getString(R.string.about_github))
@@ -5523,6 +6074,8 @@ class SettingsActivity : AppCompatActivity() {
      */
     private fun maybeShowSponsorPrompt() {
         if (isFinishing || isDestroyed) return
+        // 声明未确认时让位，不消费档位（下次启动再弹）
+        if (!xmlPrefs.getBoolean(XML_KEY_DECLARED, false)) return
         val count = xmlPrefs.getInt(XML_KEY_OPEN_COUNT, 0)
         val milestone = SponsorMilestone.forCount(count) ?: return
         if (xmlPrefs.getInt(XML_KEY_SPONSOR_MILESTONE, 0) >= milestone) return

@@ -78,7 +78,7 @@ object QsSurfaceHook {
                 .intercept { chain ->
                     val owner = iconBackgrounds[chain.getThisObject()]?.get()
                     if (owner != null && hasWideTileParent(owner) && enabled()) {
-                        logThrottled("qs-icon-bg", "横向按钮独立图标底层已跳过；保留图标和状态色")
+                        logThrottled("qs-icon-bg", "横向按钮独立图标底层已跳过（隐藏二级玻璃或双层玻璃关闭）；保留图标和状态色")
                         null
                     } else chain.proceed()
                 }

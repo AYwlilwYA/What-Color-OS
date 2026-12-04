@@ -66,14 +66,16 @@ class ZeroConsumptionVerdictContractTest {
         assertTrue("speed>0 必须继续转", SailLensMotion.spin(a, 0.5f, 1f) < a)
     }
 
-    /** 展开边继续自转是与官方有意的差异（用户要求「转着转着放大归位」）。 */
+    /** 展开边继续自转（放大归位期间保持转动）；进息屏边按进度加速。 */
     @Test
     fun expandEdgesKeepSpinningByDesign() {
         val gate = com.coloros16.liquidglass.engine.AodSpinGate
         assertTrue("展开边必须继续转", gate.active(true, true, SceneState.AOD, TransitionEdge.AOD_TO_LOCK))
         assertTrue("展开边必须继续转", gate.active(true, true, SceneState.AOD, TransitionEdge.AOD_TO_HOME))
-        assertFalse("收缩边必冻结", gate.active(true, true, SceneState.LOCK, TransitionEdge.LOCK_TO_AOD))
-        assertFalse("进息屏收缩边必冻结", gate.active(true, true, SceneState.HOME, TransitionEdge.HOME_TO_AOD))
+        assertTrue("进息屏边放行", gate.active(true, true, SceneState.LOCK, TransitionEdge.LOCK_TO_AOD))
+        assertTrue("进息屏边放行", gate.active(true, true, SceneState.HOME, TransitionEdge.HOME_TO_AOD))
+        assertEquals("进息屏起点速度为 0", 0f, gate.speedFactor(TransitionEdge.LOCK_TO_AOD, 0f), 1e-6f)
+        assertEquals("离场边维持满速", 1f, gate.speedFactor(TransitionEdge.AOD_TO_LOCK, 0f), 1e-6f)
     }
 
     /** expandedScale 是输入量：两侧都调函数，Pose 里的回写是冗余不是缺口。 */
@@ -141,12 +143,14 @@ class ZeroConsumptionVerdictContractTest {
         val body = funBody(catalog, "forStyle")
         assertTrue("forStyle 抽取为空，判据失效", body.isNotEmpty())
         val calls = Regex("AodSceneSpec\\(").findAll(body).map { callText(body, it.range.first) }.toList()
-        assertTrue("forStyle 至少要构造三种场景，实际 ${calls.size}", calls.size >= 3)
+        assertTrue("forStyle 至少要构造四种场景，实际 ${calls.size}", calls.size >= 4)
         for (call in calls) {
             assertTrue(
-                "每个场景必须属于已实现族（lens / handPaintStyle / photo 三者之一）；" +
+                "每个场景必须属于已实现族（lens / handPaintStyle / photo / portrait / moon 五者之一）；" +
                     "落到天空默认分支前必须先在真机验过并对齐 lock↔home 缩放口径。实际：$call",
-                call.contains("lens = true") || call.contains("handPaintStyle =") || call.contains("photo ="),
+                call.contains("lens = true") || call.contains("handPaintStyle =") ||
+                    call.contains("photo =") || call.contains("portrait = true") ||
+                    call.contains("moon = true"),
             )
         }
         // 阳性对照：裸 SceneSpec（天空）必须被判红
@@ -159,7 +163,8 @@ class ZeroConsumptionVerdictContractTest {
         val skyCall = Regex("AodSceneSpec\\(").findAll(sky).map { callText(sky, it.range.first) }.first()
         assertFalse(
             "阳性对照：裸场景必须被判定为不在已实现族里",
-            skyCall.contains("lens = true") || skyCall.contains("handPaintStyle =") || skyCall.contains("photo ="),
+            skyCall.contains("lens = true") || skyCall.contains("handPaintStyle =") ||
+                skyCall.contains("photo =") || skyCall.contains("portrait = true"),
         )
     }
 

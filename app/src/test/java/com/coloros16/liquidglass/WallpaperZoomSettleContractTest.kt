@@ -175,7 +175,7 @@ class WallpaperZoomSettleContractTest {
     fun previewStartsSettleOnLanding() {
         val b = body("render")
         assertTrue("边内清补间", b.contains("zoomSettleFrom = 0f"))
-        assertTrue("落位起补间", b.contains("startZoomSettle(prevEdge, scene)"))
+        assertTrue("落位起补间", b.contains("startZoomSettle(prevEdge, prevT, scene)"))
         assertTrue("拖动中清补间", body("renderScrub").contains("zoomSettleFrom = 0f"))
         assertTrue("换款清补间", body("applyStyle").contains("zoomSettleFrom = 0f"))
     }
@@ -184,7 +184,7 @@ class WallpaperZoomSettleContractTest {
     @Test
     fun settleReadsBothEndsFromEngine() {
         val b = body("startZoomSettle")
-        assertTrue("边末取引擎", b.contains("SystemSceneMotion.sample(prevEdge, 1f, settleFromLayers)"))
+        assertTrue("边末取引擎", b.contains("SystemSceneMotion.sample(prevEdge, progress, settleFromLayers)"))
         assertTrue("静止取引擎", b.contains("SystemSceneMotion.sampleStatic(target, settleToLayers)"))
         assertTrue("按差值判是否补", b.contains("WallpaperZoomSettle.needed"))
         assertFalse("不得硬编 1.1", b.contains("1.1f"))
@@ -197,7 +197,7 @@ class WallpaperZoomSettleContractTest {
         val src = preview()
         val raw = src.lines().filter { it.contains("layers.wallpaperScale") }
         assertEquals("只允许 wallpaperZoom 自身读原始分层：$raw", 1, raw.size)
-        assertTrue("那一处就是取值件", raw[0].contains("return layers.wallpaperScale"))
+        assertTrue("那一处就是取值件", raw[0].contains("return WallpaperZoomSettle.edgeZoom(effEdge, effT, layers.wallpaperScale)"))
         assertTrue("底图与效果层同取值", body("drawEffectBackdrop").contains("wallpaperZoom()"))
         assertTrue("软底同取值", body("drawBlurClearLayer").contains("wallpaperZoom()"))
     }
@@ -360,7 +360,10 @@ class WallpaperZoomSettleContractTest {
     @Test
     fun scrubLandingAlsoStartsSettle() {
         val src = preview()
-        assertTrue("拖动必须记下所在边", body("renderScrub").contains("scrubEdge = SceneTimeline.edgeAt(scrubP)"))
+        assertTrue(
+            "拖动必须记下所在有向边",
+            body("renderScrub").contains("scrubEdge = nextEdge"),
+        )
         assertTrue(
             "落位取边必须兜到拖动边",
             body("render").contains("val prevEdge = this.edge ?: scrubEdge"),
@@ -371,23 +374,23 @@ class WallpaperZoomSettleContractTest {
     }
 
     /**
-     * ★兜底 scrubEdge 不得顺带打开时钟补尾：拖动只有两条 forward 边，终点都不是息屏。
+     * ★兜底 scrubEdge 不得顺带打开时钟补尾：拖动朝息屏时落位边就是息屏进场边。
      *
-     * `render` 里 prevEdge 同时供补间与时钟补尾两个分支用，扩了来源要核另一个分支。
+     * `render` 里 prevEdge 同时供补间与时钟补尾两个分支用，拖动落位只能要补间。
      */
     @Test
-    fun scrubEdgeNeverOpensClockTail() {
-        for (p in listOf(0f, 0.25f, 0.49f, 0.5f, 0.75f, 1f)) {
-            val e = SceneTimeline.edgeAt(p)
-            assertFalse(
-                "拖动边 $e（p=$p）终点不是息屏，不得触发时钟补尾",
+    fun scrubLandingNeverOpensClockTail() {
+        val body = body("render")
+        assertTrue("拖动落位必须与播放落位区分", body.contains("val fromScrub = this.edge == null && scrubEdge != null"))
+        assertTrue("时钟补尾必须排除拖动落位", body.contains("!fromScrub &&"))
+        assertTrue("阳性对照：补尾判据仍在", body.contains("AodClockEntry.entering(prevEdge)"))
+        for (p in listOf(0.1f, 0.25f, 0.49f)) {
+            val e = SceneTimeline.scrubEdgeAt(p, towardAod = true)
+            assertTrue(
+                "朝息屏拖动确实会经过息屏进场边 p=$p e=$e",
                 com.coloros16.liquidglass.engine.AodClockEntry.entering(e),
             )
         }
-        assertTrue(
-            "阳性对照：真正的息屏进场边必须判 true",
-            com.coloros16.liquidglass.engine.AodClockEntry.entering(TransitionEdge.LOCK_TO_AOD),
-        )
     }
 
     /** 阳性对照：只认 this.edge 时拖动落位取到 null，补间永不触发。 */

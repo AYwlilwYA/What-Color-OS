@@ -57,6 +57,21 @@ object HomeLayout {
     const val HOTSEAT_FILL_BRIGHT_WP = 0x1E000000
     const val HOTSEAT_STROKE_COLOR = 0x2EFFFFFF.toInt()
 
+    /** 底图平均亮度达到该值（0..255）即按亮壁纸配色。 */
+    const val WALLPAPER_BRIGHT_MIN_LUMINANCE = 128
+
+    /** 亮壁纸用深色标签，暗壁纸保持浅色。 */
+    fun labelColorFor(brightWallpaper: Boolean): Int =
+        if (brightWallpaper) LABEL_COLOR_BRIGHT_WP else LABEL_COLOR_DARK_WP
+
+    /** 亮壁纸用深色低透 Dock 底，暗壁纸保持白色半透。 */
+    fun hotseatFillFor(brightWallpaper: Boolean): Int =
+        if (brightWallpaper) HOTSEAT_FILL_BRIGHT_WP else HOTSEAT_FILL_DARK_WP
+
+    /** 平均亮度是否达到亮壁纸门槛。 */
+    fun isBrightWallpaper(averageLuminance: Int): Boolean =
+        averageLuminance >= WALLPAPER_BRIGHT_MIN_LUMINANCE
+
     /** 单元格内容高度：图标 + 间距 + 文字行高。 */
     fun contentHeightPx(iconPx: Float, drawablePaddingPx: Float, textHeightPx: Float): Float =
         iconPx + drawablePaddingPx + textHeightPx

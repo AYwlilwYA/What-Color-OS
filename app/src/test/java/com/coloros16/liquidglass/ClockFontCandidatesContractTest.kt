@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** 时钟字型设备候选契约：厂商原件不随包分发，候选顺序与形态必须稳定。 */
 class ClockFontCandidatesContractTest {
@@ -89,5 +90,13 @@ class ClockFontCandidatesContractTest {
         val apkPaths = all.filter { it.fromApk }.map { it.path }.toSet()
         val filePaths = all.filter { !it.fromApk }.map { it.path }.toSet()
         assertTrue(apkPaths.intersect(filePaths).isEmpty())
+    }
+
+    /** 厂商时钟原件已从包内移除，字体只从设备取。 */
+    @Test
+    fun noVendorClockFontsShippedInAssets() {
+        val dir = File("src/main/assets/aod")
+        assertFalse(File(dir, "clock_thin.ttf").exists())
+        assertFalse(File(dir, "clock_prop.ttf").exists())
     }
 }

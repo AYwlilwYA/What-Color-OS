@@ -403,4 +403,56 @@ class ClockHomeAnchorWiringContractTest {
             body(bridge(), "applyHomeAnchor").contains("ClockAnchorMapper.pickHomeAnchor(widgetAnchor, statusBarAnchor)"),
         )
     }
+
+    @Test
+    fun hiddenKeepsStatusAnchorUntilDetach() {
+        val on = body(bridge(), "onStatusBarClock")
+        val detachAt = on.indexOf("if (detached)")
+        val hiddenAt = on.indexOf("if (hidden)")
+        val clearAt = on.indexOf("statusBarAnchor = null")
+        assertTrue("隐藏分支标记 stale 而非清锚点", on.contains("statusClockHidden = true"))
+        assertTrue("隐藏分支保留锚点", on.contains("锚点保留"))
+        assertTrue("detach 与 hidden 分支都存在且顺序正确", detachAt >= 0 && hiddenAt > detachAt)
+        assertTrue("清锚点只发生在 detach 分支", clearAt in detachAt until hiddenAt)
+    }
+
+    @Test
+    fun homeLogDistinguishesStaleAnchor() {
+        val home = body(bridge(), "applyHomeAnchor")
+        assertTrue("状态栏锚点仍参与合并", home.contains("ClockAnchorMapper.pickHomeAnchor(widgetAnchor, statusBarAnchor)"))
+        assertTrue("stale 可被日志判出", home.contains("\"stale\""))
+        assertTrue("日志带 status", home.contains("status=%s"))
+        assertTrue("状态切换不被节流吞掉", home.contains("lastLoggedHomeStatus"))
+    }
+
+    @Test
+    fun staleAnchorExpiresByTimeOrGeometry() {
+        val src = bridge()
+        assertTrue("存在锚点 TTL 常量", src.contains("STATUS_ANCHOR_TTL_MS"))
+        assertTrue(
+            "消费时判超时且用墙钟",
+            body(src, "expireStatusAnchorIfNeeded").let {
+                it.contains("STATUS_ANCHOR_TTL_MS") && it.contains("SystemClock.elapsedRealtime()")
+            },
+        )
+        assertTrue("监听配置变化", src.contains("registerComponentCallbacks"))
+        assertTrue("只对几何变化作废", src.contains("geometryChanged(newConfig)"))
+    }
+
+    @Test
+    fun statusBarAnchorMeasuresRealScreenNotStatusBarRootHeight() {
+        val src = bridge()
+        assertTrue("优先真实窗口尺寸", src.contains("currentWindowMetrics"))
+        assertTrue("回落显示指标", src.contains("resources.displayMetrics"))
+        assertTrue("竖屏宽高纠正走引擎", src.contains("ClockAnchorMapper.saneScreenSize("))
+        assertFalse("不得拿 rootView 高度当屏高", src.contains("root.height"))
+    }
+
+    @Test
+    fun detachHookPassesDetachedFlag() {
+        val hook = File(
+            "src/main/kotlin/com/coloros16/liquidglass/hook/StatusBarClockAnchorHook.kt",
+        ).readText()
+        assertTrue("onDetachedFromWindow 必须传 detached=true", hook.contains("detached = true"))
+    }
 }

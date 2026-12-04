@@ -73,6 +73,15 @@ class SeedlingShakeTransformContractTest {
     }
 
     @Test
+    fun pressAndReleaseContinueFromCurrentScale() {
+        val mid = SeedlingCardTransform.pressScaleAt(1f, 0.96f, 45)
+        assertTrue(mid > 0.96f && mid < 1f)
+        assertEquals(mid, SeedlingCardTransform.pressScaleAt(mid, 1f, 0), 0f)
+        assertTrue(SeedlingCardTransform.pressScaleAt(mid, 1f, 80) > mid)
+        assertEquals(1f, SeedlingCardTransform.pressScaleAt(mid, 1f, 165), 0f)
+    }
+
+    @Test
     fun pressScaleClamped() {
         assertEquals(0.96f, SeedlingCardTransform.pressScale(true), 1e-4f)
         assertEquals(1f, SeedlingCardTransform.pressScale(false), 1e-4f)
@@ -81,18 +90,38 @@ class SeedlingShakeTransformContractTest {
     }
 
     @Test
-    fun capsulePhaseNoCardTransform() {
-        for (u in listOf(0f, 0.2f, 0.5f)) {
+    fun restingEndpointsNoCardTransform() {
+        for (u in listOf(0f, 1f)) {
             val t = SeedlingCardTransform.enterProgress(u)
-            assertEquals("胶囊相位入场完成度必为 1", 1f, t, 1e-4f)
-            assertEquals("胶囊态入场 scale 必为 1", 1f, SeedlingCardTransform.enterScale(t), 1e-4f)
-            assertEquals("胶囊态 drop 必为 0", 0f, SeedlingCardTransform.enterDropPx(t, 4f, 3f), 1e-4f)
+            assertEquals("静止端点入场完成度必为 1", 1f, t, 1e-4f)
+            assertEquals("静止端点入场 scale 必为 1", 1f, SeedlingCardTransform.enterScale(t), 1e-4f)
+            assertEquals("静止端点 drop 必为 0", 0f, SeedlingCardTransform.enterDropPx(t, 4f, 3f), 1e-4f)
         }
-        val t = SeedlingCardTransform.enterProgress(0.75f)
-        assertEquals("过渡中点 scale=0.98", 0.98f, SeedlingCardTransform.enterScale(t), 1e-4f)
-        assertEquals("过渡中点 drop=6px", 6f, SeedlingCardTransform.enterDropPx(t, 4f, 3f), 1e-4f)
-        assertEquals("满展开 scale=1", 1f, SeedlingCardTransform.enterScale(SeedlingCardTransform.enterProgress(1f)), 1e-4f)
-        assertEquals("满展开 drop=0", 0f, SeedlingCardTransform.enterDropPx(SeedlingCardTransform.enterProgress(1f), 4f, 3f), 1e-4f)
+        val tMid = SeedlingCardTransform.enterProgress(0.5f)
+        assertEquals("中点完成度为 0", 0f, tMid, 1e-4f)
+        assertEquals("中点 scale=0.96", 0.96f, SeedlingCardTransform.enterScale(tMid), 1e-4f)
+        assertEquals("中点 drop=12px", 12f, SeedlingCardTransform.enterDropPx(tMid, 4f, 3f), 1e-4f)
+        assertEquals("四分之三处完成度为 0.25", 0.25f, SeedlingCardTransform.enterProgress(0.75f), 1e-4f)
+    }
+
+    @Test
+    fun enterProgressContinuousAcrossMorph() {
+        var prevT = SeedlingCardTransform.enterProgress(0f)
+        var prevScale = SeedlingCardTransform.enterScale(prevT)
+        var prevDrop = SeedlingCardTransform.enterDropPx(prevT, 4f, 3f)
+        for (i in 1..1000) {
+            val u = i / 1000f
+            val t = SeedlingCardTransform.enterProgress(u)
+            val s = SeedlingCardTransform.enterScale(t)
+            val d = SeedlingCardTransform.enterDropPx(t, 4f, 3f)
+            assertTrue("enterProgress 越界 u=$u t=$t", t in 0f..1f)
+            assertTrue("enterProgress 在 u=$u 发生阶跃跳变", kotlin.math.abs(t - prevT) < 0.01f)
+            assertTrue("enterScale 在 u=$u 发生阶跃跳变", kotlin.math.abs(s - prevScale) < 0.005f)
+            assertTrue("enterDropPx 在 u=$u 发生阶跃跳变", kotlin.math.abs(d - prevDrop) < 0.2f)
+            prevT = t
+            prevScale = s
+            prevDrop = d
+        }
     }
 
     @Test

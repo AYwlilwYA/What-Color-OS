@@ -62,4 +62,29 @@ object BrightnessGrid {
         if (k < 0 || k >= g.size) return -1
         return g[k]
     }
+
+
+    /**
+     * 屏幕坐标是否落在快照覆盖区域内。
+     * 区域快照只覆盖一小块，落在区域外的查询若被夹到边缘格会取到与背景无关的亮度，
+     * 故调用方必须先过这道判定，越界按「无数据」处理。
+     * 区域非法（宽高 ≤0，即整屏快照未登记区域）时一律视为覆盖。
+     */
+    fun covers(x: Int, y: Int, left: Float, top: Float, regionW: Float, regionH: Float): Boolean {
+        if (regionW <= 0f || regionH <= 0f) return true
+        return x >= left && x < left + regionW && y >= top && y < top + regionH
+    }
+
+    /**
+     * 屏幕坐标 → 网格坐标。快照常是降采样的（屏 1080x2376、位图 270x594），
+     * 网格按位图尺寸分格，不折算就会越界夹到边缘格。
+     * region 非法（宽高 ≤0）时按「位图与屏幕同尺寸」原样返回。
+     */
+    fun toGridCoords(x: Int, y: Int, left: Float, top: Float, regionW: Float, regionH: Float, w: Int, h: Int): IntArray {
+        if (regionW <= 0f || regionH <= 0f || w <= 0 || h <= 0) return intArrayOf(x, y)
+        return intArrayOf(
+            ((x - left) * w / regionW).toInt(),
+            ((y - top) * h / regionH).toInt(),
+        )
+    }
 }

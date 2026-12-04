@@ -31,13 +31,15 @@ class SeedlingShake(
 
 /**
  * 大卡入场/按压变换（纯 JVM）：t=入场完成度 0→1，scale 0.96→1、drop 4dp→0；
- * 胶囊（morphU≤0.5）t 恒 1（无变换）；按压 scale 0.9~1.0 真值 clamp。
+ * morphU 0 与 1 两端无变换、中段连续平滑微沉；按压 scale 0.9~1.0 真值 clamp。
  */
 object SeedlingCardTransform {
 
-    /** morphU→入场完成度：胶囊（≤0.5）恒 1（无变换）；大卡 0.5→1 从 0 升满（0.96→1）。 */
-    fun enterProgress(morphU: Float): Float =
-        if (morphU <= 0.5f) 1f else ((morphU - 0.5f) * 2f).coerceIn(0f, 1f)
+    /** morphU→入场完成度：0 与 1 两端均为 1，中段平滑微沉再回正，全区间连续无阶跃。 */
+    fun enterProgress(morphU: Float): Float {
+        val u = morphU.coerceIn(0f, 1f)
+        return 1f - 4f * u * (1f - u)
+    }
 
     fun enterScale(t: Float, enterScaleStart: Float = 0.96f): Float {
         val u = t.coerceIn(0f, 1f)
@@ -51,4 +53,11 @@ object SeedlingCardTransform {
 
     fun pressScale(pressed: Boolean, pressScale: Float = 0.96f): Float =
         if (pressed) pressScale.coerceIn(0.9f, 1.0f) else 1f
+
+    fun pressScaleAt(from: Float, target: Float, elapsedMs: Long): Float {
+        val duration = if (target < from) 95f else 165f
+        val t = (elapsedMs / duration).coerceIn(0f, 1f)
+        val eased = t * t * (3f - 2f * t)
+        return from + (target - from) * eased
+    }
 }

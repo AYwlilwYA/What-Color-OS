@@ -1,6 +1,5 @@
 package com.coloros16.liquidglass
 
-import com.coloros16.liquidglass.engine.SeedlingAction
 import com.coloros16.liquidglass.engine.SeedlingNotifPolicy
 import com.coloros16.liquidglass.engine.SeedlingSymbolCoverage
 import org.junit.Assert.assertTrue
@@ -38,10 +37,8 @@ class SeedlingSymbolCoverageContractTest {
     }
 
     @Test
-    fun infoIsIntentionalFallback() {
-        // INFO 是有意兜底圆点（未知动作），不算缺口
+    fun genericActionHasInfoGlyph() {
         assertTrue(SeedlingSymbolCoverage.hasDistinctGlyph("INFO"))
-        assertTrue("INFO 不在专属绘制集（兜底）", "INFO" !in SeedlingSymbolCoverage.DRAWN_SYMBOLS)
     }
 
     @Test

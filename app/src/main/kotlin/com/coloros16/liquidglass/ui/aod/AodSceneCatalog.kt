@@ -1,9 +1,12 @@
 package com.coloros16.liquidglass.ui.aod
 
 import com.coloros16.liquidglass.engine.ClockAnchor
+import com.coloros16.liquidglass.engine.ContentAnchor
+import com.coloros16.liquidglass.engine.FullAodMotion
 import com.coloros16.liquidglass.engine.HandPaintSource
 import com.coloros16.liquidglass.engine.PhotoStyle
 import com.coloros16.liquidglass.engine.PhotoStyleMotion
+import com.coloros16.liquidglass.engine.PortraitSource
 import com.coloros16.liquidglass.engine.SceneContract
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.SailLensMotion
@@ -20,6 +23,9 @@ class AodSceneSpec(
     val photo: PhotoStyle? = null,
     val sky: Boolean = false,
     val handPaintStyle: Int = 0,
+    val contentAnchor: ContentAnchor? = null,
+    val portrait: Boolean = false,
+    val moon: Boolean = false,
 )
 
 /** 场景样式目录：只有声明为 SCENE 的样式在这里提供世界与时钟锚点。 */
@@ -34,12 +40,23 @@ object AodSceneCatalog {
         SceneState.HOME to ClockAnchor(centerX = 0.42f, centerY = 0.105f, scale = 0.46f, alpha = 0f),
     )
 
-    /** 照片类样式：特效以息屏时钟为圆心，展开后铺满整屏。 */
+    /** 照片类样式的时钟三态锚点。 */
     private val photoClockAnchors = sailClockAnchors
 
     /** 手绘：花在中心偏上，时钟落在花下方，展开后与锁屏同位。 */
     private val handPaintClockAnchors = mapOf(
         SceneState.AOD to ClockAnchor(centerX = 0.50f, centerY = 0.72f, scale = 0.86f),
+        SceneState.LOCK to ClockAnchor(centerX = 0.36f, centerY = 0.155f, scale = 0.62f),
+        SceneState.HOME to ClockAnchor(centerX = 0.42f, centerY = 0.105f, scale = 0.46f, alpha = 0f),
+    )
+
+    /**
+     * 人像绘影：AOD 时钟按官方左上布局（20dp / 93dp），锁屏与桌面沿用标准位。
+     *
+     * 字号 0.53 ≈ 54dp / (1080 短边 × 0.26)，与 `PortraitSource.TIME_TEXT_SIZE_DP` 同源。
+     */
+    private val portraitClockAnchors = mapOf(
+        SceneState.AOD to ClockAnchor(centerX = 0.223f, centerY = 0.147f, scale = 0.53f),
         SceneState.LOCK to ClockAnchor(centerX = 0.36f, centerY = 0.155f, scale = 0.62f),
         SceneState.HOME to ClockAnchor(centerX = 0.42f, centerY = 0.105f, scale = 0.46f, alpha = 0f),
     )
@@ -55,6 +72,11 @@ object AodSceneCatalog {
 
     fun durationOf(styleId: String, edge: TransitionEdge): Long {
         if (styleId == AodStyleCatalog.ID_SAIL) return SailLensMotion.durationMs(edge)
+        if (styleId == AodStyleCatalog.ID_FULLSCREEN) return FullAodMotion.durationMs(edge)
+        if (styleId == AodStyleCatalog.ID_PORTRAIT) {
+            if (HomeTransitionOverride.governs(edge)) return PortraitSource.TRANSITION_MS
+            return SystemSceneMotion.durationOf(edge)
+        }
         if (handPaintOf(styleId) > 0) return SystemSceneMotion.durationOf(edge)
         val photo = photoOf(styleId) ?: return SystemSceneMotion.durationOf(edge)
         return PhotoStyleMotion.durationMs(photo, edge)
@@ -67,13 +89,42 @@ object AodSceneCatalog {
         return durationOf(styleId, edge)
     }
 
+    /**
+     * 预览自播时长：锁屏↔桌面两条边真机由系统泵按系统时长驱动，预览无泵必须同口径。
+     *
+     * 样式时长（如启航款 3840）是真机无泵时的兜底；预览照它自播会把内容层拉成慢动作。
+     * 锁屏→桌面在真机由解锁动画驱动，时长与三态转场表值不同，预览按解锁动画时长播。
+     */
+    fun previewDurationOf(styleId: String, edge: TransitionEdge, settings: EffectSettings): Long {
+        val override = HomeTransitionOverride.durationMs(edge, settings)
+        if (override > 0L) return override
+        if (styleId == AodStyleCatalog.ID_PORTRAIT && HomeTransitionOverride.governs(edge)) {
+            return PortraitSource.TRANSITION_MS
+        }
+        if (HomeTransitionOverride.governs(edge)) {
+            if (edge == TransitionEdge.LOCK_TO_HOME) return SystemSceneMotion.SYSTEM_UNLOCK_MS
+            return SystemSceneMotion.durationOf(edge)
+        }
+        return durationOf(styleId, edge)
+    }
+
     /** 手绘款号：增强版完整重放，轨迹运行时从设备息屏应用取。 */
     fun handPaintOf(styleId: String): Int =
         if (styleId == AodStyleCatalog.ID_HANDPAINT) HandPaintSource.DEFAULT_STYLE else 0
 
     fun forStyle(styleId: String): AodSceneSpec? {
         if (styleId == AodStyleCatalog.ID_SAIL) {
-            return AodSceneSpec(sailContract, sailClockAnchors, lens = true)
+            return AodSceneSpec(
+                sailContract, sailClockAnchors, lens = true,
+                contentAnchor = ContentAnchor(0.50f, 0.435f),
+            )
+        }
+        if (styleId == AodStyleCatalog.ID_PORTRAIT) {
+            return AodSceneSpec(
+                contract = SceneContract("aod.portrait"),
+                clockAnchors = portraitClockAnchors,
+                portrait = true,
+            )
         }
         val handPaint = handPaintOf(styleId)
         if (handPaint > 0) {
@@ -83,11 +134,20 @@ object AodSceneCatalog {
                 handPaintStyle = handPaint,
             )
         }
+        if (styleId == AodStyleCatalog.ID_WALLPAPER) {
+            return AodSceneSpec(
+                contract = SceneContract("aod.scene.wallpaper"),
+                clockAnchors = sailClockAnchors,
+                contentAnchor = ContentAnchor(0.50f, 0.435f),
+                moon = true,
+            )
+        }
         val photo = photoOf(styleId) ?: return null
         return AodSceneSpec(
             contract = SceneContract("aod.photo.${photo.folder}"),
             clockAnchors = photoClockAnchors,
             photo = photo,
+            contentAnchor = ContentAnchor(0.50f, 0.435f),
         )
     }
 }

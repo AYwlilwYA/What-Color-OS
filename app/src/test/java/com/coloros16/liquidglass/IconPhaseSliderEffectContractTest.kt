@@ -30,7 +30,7 @@ class IconPhaseSliderEffectContractTest {
     private fun alphaAt(elapsed: Long): Float {
         val out = IconEntranceState()
         HomeMotion.iconEntrance(
-            EffectCatalog.HOME_ICON_FOREGROUND_FLY, 0, 24, elapsed, 420f, 28f, 100f, out,
+            EffectCatalog.HOME_ICON_FOREGROUND_FLY, elapsed, 420f, 100f, out,
         )
         return out.alpha
     }

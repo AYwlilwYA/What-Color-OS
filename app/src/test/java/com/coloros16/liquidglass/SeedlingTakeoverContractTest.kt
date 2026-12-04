@@ -83,12 +83,17 @@ class SeedlingTakeoverContractTest {
     }
 
     @Test
-    fun shadeExpandedHidesByDefault() {
-        val show = SeedlingKindPolicy.shouldShow(
+    fun shadeExpandedShowsByDefaultAndHidesWhenConfigured() {
+        val defaultShow = SeedlingKindPolicy.shouldShow(
             SeedlingKind.MEDIA, SeedlingKindSwitches(), SeedlingDisplayRules(),
             SeedlingSceneState(shadeExpanded = true),
         )
-        assertFalse(show)
+        assertTrue(defaultShow)
+        val hiddenShow = SeedlingKindPolicy.shouldShow(
+            SeedlingKind.MEDIA, SeedlingKindSwitches(), SeedlingDisplayRules(hideOnShade = true),
+            SeedlingSceneState(shadeExpanded = true),
+        )
+        assertFalse(hiddenShow)
     }
 
     @Test
@@ -202,6 +207,19 @@ class SeedlingTakeoverContractTest {
         assertEquals(1f, start.u, 1e-3f)
         assertEquals(0f, end.u, 1e-3f)
         assertEquals(400f, end.widthPx, 1f)
+    }
+
+    @Test
+    fun capsuleAndCardContentFadeAcrossMorph() {
+        val begin = SeedlingTakeoverMotion.contentAlpha(0f)
+        val overlap = SeedlingTakeoverMotion.contentAlpha(0.45f)
+        val end = SeedlingTakeoverMotion.contentAlpha(1f)
+        assertEquals(1f, begin.capsule, 0f)
+        assertEquals(0f, begin.card, 0f)
+        assertTrue(overlap.capsule in 0.001f..0.999f)
+        assertTrue(overlap.card in 0.001f..0.999f)
+        assertEquals(0f, end.capsule, 0f)
+        assertEquals(1f, end.card, 0f)
     }
 
     @Test

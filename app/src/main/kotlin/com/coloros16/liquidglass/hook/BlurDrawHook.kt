@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.hook
 
+import android.animation.ValueAnimator
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Matrix
@@ -31,9 +32,12 @@ import android.view.ViewParent
 import android.view.WindowManager
 import android.widget.TextView
 import com.coloros16.liquidglass.config.ConfigStore
+import com.coloros16.liquidglass.config.CornerRadii
+import com.coloros16.liquidglass.config.CornerShape
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.debug.DebugElement
 import com.coloros16.liquidglass.debug.DebugOverlay
+import com.coloros16.liquidglass.engine.PanelExpandedTruth
 import com.coloros16.liquidglass.engine.PressGlow
 import com.coloros16.liquidglass.engine.SafetyFuse
 import com.coloros16.liquidglass.engine.VolumeTrackGeometry
@@ -264,6 +268,8 @@ object BlurDrawHook {
     /** [2026-08-14 CPU 修复] 持续抓屏「sfc 长期无效 → 停止」阈值：shade 不在渲染（sfc 拿不到 = 面板已收起）
      *  持续超过此值 → 停止持续抓屏（兜底 panelExpansionActive 卡 true 时 120Hz 空转耗电）。 */
     private const val CONTINUOUS_CAPTURE_STOP_SFC_STALE_MS = 500L
+    /** 区域快照覆盖判定容差 px：元素屏幕区必须完全落在快照 region 内才允许采样，否则回退整屏。 */
+    private const val REGION_CONTAIN_EPS = 0.5f
     /** 整屏快照抓屏任务 id（worker 队列唯一任务；Int.MIN_VALUE 不可能与真实 drawable identityHashCode 冲突） */
     private const val SNAPSHOT_ID = Int.MIN_VALUE
     /** 区域级抓屏任务 id（瞬态元素并集 bbox 快照；与 SNAPSHOT_ID 共用同一 worker 队列串行消费） */
@@ -317,6 +323,8 @@ object BlurDrawHook {
     private const val VOLUME_SFC_NEG_CACHE_MS = 300L
     /** 长按菜单承载窗 sfc 解析失败负缓存毫秒：无菜单期间直接返回 null 不重复遍历。 */
     private const val MENU_PANEL_SFC_NEG_CACHE_MS = 300L
+    /** 岛窗 sfc 解析失败负缓存毫秒：岛不可见期间不重复反射。 */
+    private const val ISLAND_SFC_NEG_CACHE_MS = 300L
     /** [2026-08-13 captureDisplay 开始延迟优化] 抓屏热路径远程 Prefs（LibXposed 框架侧存储，跨进程 IPC）
      *  时间节流缓存毫秒：≥此值才重读一次，配置改动 ≤1s 生效；热路径零 IPC。 */
     private const val CAPTURE_PREFS_CACHE_MS = 1000L
@@ -591,6 +599,8 @@ object BlurDrawHook {
     internal const val METHOD_IS_HEADS_UP_VIEW = "isHeadsUpView"
     /** 系统黑白通道发布/查询类（文字反色复用系统判定）。 */
     internal const val CLASS_QS_COLOR_UTIL = "com.oplus.systemui.qs.base.util.QsColorUtil"
+    /** 系统状态图标取色分发器（球与文字跟随系统色）。 */
+    internal const val CLASS_DARK_ICON_DISPATCHER = "com.android.systemui.statusbar.phone.DarkIconDispatcherImpl"
     /** 文字链 hook 目标类。 */
     internal const val CLASS_TEXT_VIEW = "android.widget.TextView"
     /** [spec/19] heads-up 窗口类型 = TYPE_STATUS_BAR_SUB_PANEL（HeadsUpContainerWindow lp type，反编译实证） */
@@ -784,11 +794,11 @@ object BlurDrawHook {
         /** [方案 B] 宿主 View 弱引用（NC↔CC/锁屏展开容器缩放变换追踪用；
          *  渲染侧沿父链找有变换的容器，把 region 映射到实际绘制坐标；null=跳过变换，回退现状） */
         val hostViewRef: WeakReference<View>? = null,
-        /** [doc/spec/101 统一界面圆角] 是否落在「统一圆角」白名单作用域内。
+        /** [doc/spec/101 圆角覆盖] 是否落在圆角覆盖白名单作用域内。
          *  注册期由 [isUnifiedCornerScope] 判定一次并写入（注册三链在能拿到 hostViewName/layerName 处算）。
          *  **带默认值 false = 构造点零改动**：未显式传入的元素（LauncherHook 无关、seedling 大卡、
          *  侧滑按钮、胶囊/媒体横幅等）恒 false → computeGeometry 走原路径 = 逐像素零变化。
-         *  开关（Prefs.KEY_UNIFIED_CORNER_ENABLE）另在渲染期读，与本标记是「与」关系：
+         *  开关（[Prefs.cornerShapeIndependent]）另在渲染期读，与本标记是「与」关系：
          *  两者都真才重算圆角，任一为假即维持元素自身圆角。 */
         val unifiedScope: Boolean = false,
         /** 注册链身份（map/swipe/capsule/capsule-shard/capsuleEar/mediaCarousel/notifCard/seedling；
@@ -812,6 +822,10 @@ object BlurDrawHook {
          */
         @Volatile
         var clipBounds: Rect? = null
+
+        /** 系统自身的非均匀四角（null=均匀/读不到）：模块四角关闭时渲染侧跟随系统形状。 */
+        @Volatile
+        var systemCornerRadii: CornerRadii? = null
 
         /**
          * 精修材质判定（注册期用真实宿主 View 算出并缓存；true 后保持）。
@@ -970,6 +984,8 @@ object BlurDrawHook {
         val srcRect: RectF,
         /** true=整屏快照源（0.5 降采样）；false=全局 onBlurReady 原图（已移除，恒 true） */
         val isElementSource: Boolean,
+        /** 实际采样来源：region=区域快照，full=整屏快照（判面板展开期是否误用区域源的硬判据） */
+        val sourceKind: String,
     )
 
     /** 每元素上一帧成功 srcRect 记忆（滑入超屏塌缩帧回退用）：srcRect + 快照身份（region/尺寸）+ 时刻 */
@@ -983,6 +999,9 @@ object BlurDrawHook {
 
     /** 塌缩回退记忆表：id → 上一帧成功 srcRect（快照几何未换即可用，年龄只作日志分级） */
     private val lastGoodSrcRectById = ConcurrentHashMap<Int, LastGoodSrcRect>()
+
+    /** 每元素上次采样来源（region/full），只在翻转时打诊断。 */
+    private val lastSrcKindById = ConcurrentHashMap<Int, String>()
 
     /** 整屏快照（@Volatile：worker 线程写入，渲染线程读取；内容变化时重抓，静止不抓） */
     @Volatile
@@ -1132,6 +1151,9 @@ object BlurDrawHook {
     private var shadeVisibleAuthoritative = false
     @Volatile
     private var shadeVisibleKnown = false
+    /** 展开真值最近一次判为展开的时刻（收起尾窗口基准；只由事件真值推进，不由抓屏自身刷新）。 */
+    @Volatile
+    private var lastShadeExpandedAtMs = 0L
     /** 权威态惰性校准的上次读取时刻与最小间隔。 */
     @Volatile
     private var qsExpandedReadAtMs = 0L
@@ -1169,6 +1191,10 @@ object BlurDrawHook {
     private var mExtImpClickAlpha: Field? = null
     private var mExtImpStackedMuskColor: Field? = null    // [任务 T] MixColorTileDrawable.maskColor 字段（读状态色判 z；字段反射失败则恒走玻璃拦截兜底）
     private var mTileMaskColor: Field? = null
+    /** MixColorTileDrawable.animator（覆盖层动画期系统自行补画玻璃底座） */
+    private var mTileAnimator: Field? = null
+    /** MixColorTileDrawable.isDeforming()（形变期系统自行补画玻璃底座） */
+    private var mTileIsDeforming: Method? = null
     // ---- 任务 spec/14 补映射：宿主类私有 viewBlurProxy / replacedDrawable 字段反射（独立 try-catch）----
     private var mCapsuleHelperViewBlurProxy: Field? = null
     private var mCapsuleHelperReplacedDrawable: Field? = null
@@ -1210,8 +1236,13 @@ object BlurDrawHook {
     private var mBlurConfigGetRadiusWeight: Method? = null   // [spec/18] BlurConfig.getRadiusWeight()（setSmoothCorner 信号）
     /** BlurConfig.isFullScreen 字段：true = 整层背景，玻璃化会盖掉系统自身的背景材质。 */
     private var mBlurConfigIsFullScreenField: Field? = null
-    /** 整层背景门控是否启用（OS17 资源在场；安装期一次判定，运行期只读）。 */
-    @Volatile private var fullScreenBackdropGateEnabled = false
+    /**
+     * 整层背景门控状态：0=未判定 / 1=开 / 2=关。
+     * 安装期宿主 Context 未必就绪（getIdentifier 会 miss），故判据改用版本池（SystemUI major≥17），
+     * 只有版本读成功才落 1/2，读不到保持 0 留待下次访问再判；判定完本进程只读。
+     */
+    @Volatile private var fullScreenBackdropGateState = 0
+    private val fullScreenBackdropGateLock = Any()
     private var mCornerTypeConic: Any? = null    // CornerType.CONIC 枚举常量（判等用；null=反射失败降级圆弧）
     private var mBaseRoundRectPathProviderClass: Class<*>? = null
     private var mBaseRoundRectPathProviderGetMaxRadius: Method? = null
@@ -1279,9 +1310,10 @@ object BlurDrawHook {
                     return
                 }
                 // 活跃玻璃宿主（shade 展开 / heads-up 活跃）才全树重扫，否则零成本跳过。
+                // 展开真值走事件态：展开高度会被钳到最小基线（收起后仍 >0），拿它当门控会永久空转全树。
                 // [spec/62 锁屏耗电优化 2026-08-26] 锁屏不再作活跃宿主——锁屏无需更新文字
                 //（spec/62 决策 28 用户硬约束）。门控命中（锁屏 + 无 heads-up + 面板收起）打节流日志便于真机验证。
-                if (panelExpansionActive || isHeadsUpHostActive()) {
+                if (isShadeActiveNow() || isHeadsUpHostActive()) {
                     requestForceRefreshTextColors()
                 } else if (isKeyguardLockedNow()) {
                     logThrottled("lg-batt-text-lock-skip", Log.DEBUG) { "lg-batt: text refresh lock-screen skip" }
@@ -1656,6 +1688,55 @@ object BlurDrawHook {
         return v
     }
 
+    /** 屏幕空闲（熄屏 / 息屏显示 Dozing）状态缓存（volatile 读零开销；≥[DISPLAY_IDLE_STATE_CACHE_MS] 才重查 Binder） */
+    @Volatile
+    private var cachedDisplayIdle = false
+    @Volatile
+    private var cachedDisplayIdleAt = 0L
+
+    /** 屏幕空闲判定缓存毫秒（周期循环每 tick 读缓存零 Binder 开销；熄屏/亮屏切换 ≤500ms 生效） */
+    private const val DISPLAY_IDLE_STATE_CACHE_MS = 500L
+
+    /**
+     * 熄屏 / 息屏显示（Dozing）判定：屏幕不可交互时没有任何玻璃元素消费背景源，整屏抓屏纯耗电。
+     * `PowerManager.isInteractive` 覆盖息屏与 Doze；显示状态 `STATE_DOZE/DOZE_SUSPEND/OFF`
+     * 兜底 OEM 自绘息屏（交互态与显示状态可能不同步）。
+     * **探测失败一律返回 false（= 照常抓屏）**：少抓会让玻璃背景冻结，宁多抓不误停。
+     */
+    private fun isDisplayIdleForCapture(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (now - cachedDisplayIdleAt < DISPLAY_IDLE_STATE_CACHE_MS) return cachedDisplayIdle
+        val v = try {
+            val ctx = systemUiContext()
+            if (ctx == null) {
+                false
+            } else {
+                val pm = ctx.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+                val interactive = pm?.isInteractive ?: true
+                val state = try {
+                    (ctx.getSystemService(android.content.Context.DISPLAY_SERVICE)
+                        as? android.hardware.display.DisplayManager)
+                        ?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+                        ?.state ?: android.view.Display.STATE_UNKNOWN
+                } catch (t: Throwable) {
+                    android.view.Display.STATE_UNKNOWN
+                }
+                val dozing = state == android.view.Display.STATE_DOZE ||
+                    state == android.view.Display.STATE_DOZE_SUSPEND ||
+                    state == android.view.Display.STATE_OFF
+                !interactive || dozing
+            }
+        } catch (t: Throwable) {
+            logThrottled("lg-batt-display-idle-throw", Log.WARN) {
+                "lg-batt: display idle probe ${t.javaClass.simpleName} fallback false"
+            }
+            false
+        }
+        cachedDisplayIdle = v
+        cachedDisplayIdleAt = now
+        return v
+    }
+
     /** [spec/62 锁屏耗电优化 2026-08-26] 注册锁屏状态缓存失效广播：屏幕开/关、用户解锁时把
      *  [cachedKeyguardLockedAt] 置 0（缓存过期 → 下次读取强制实测 KeyguardManager），消除
      *  [KEYGUARD_STATE_CACHE_MS] 竞态窗口（锁屏/解锁切换 ≤500ms 内门控误判）。
@@ -1802,6 +1883,23 @@ object BlurDrawHook {
                         val action = intent?.action ?: return
                         // 缓存置过期 → 下次 isKeyguardLockedNow 强制实测（不直接写死状态值）
                         cachedKeyguardLockedAt = 0L
+                        // 屏幕空闲缓存同步失效；亮屏立即重排周期抓屏（熄屏期走长间隔，等满一轮会延迟恢复）
+                        cachedDisplayIdleAt = 0L
+                        if (action == android.content.Intent.ACTION_SCREEN_OFF) {
+                            // 灭屏即作废亮度：熄屏期可能一次抓屏都不发生，留着旧值会在亮屏瞬间被当成本轮实测
+                            invalidateBrightnessState()
+                            if (moduleLogEnabled) Lg.d(TAG, "text-contrast: screen off, brightness invalidated")
+                        }
+                        if (action == android.content.Intent.ACTION_SCREEN_ON) {
+                            screenOnAtMs = SystemClock.uptimeMillis()
+                            invalidateBrightnessState()
+                            mainHandler().removeCallbacks(periodicCaptureRunnable)
+                            periodicCapturePosted = false
+                            kickPeriodicCapture()
+                            // 熄屏期快照被冻结 → 亮屏立即补一帧，避免锁屏/桌面玻璃短暂显示旧背景
+                            triggerBackgroundCapture(contentChange = false)
+                            if (moduleLogEnabled) Lg.d(TAG, "text-contrast: screen on, wake settle ${WAKE_SETTLE_MS}ms armed")
+                        }
                         if (moduleLogEnabled) Lg.d(TAG, "lg-batt: keyguard cache invalidated by broadcast $action")
                     } catch (t: Throwable) {
                         Lg.e(TAG, "lg-batt: keyguard broadcast onReceive error", t)
@@ -1900,6 +1998,7 @@ object BlurDrawHook {
             appliedUniformsMap.clear()
             geometryCache.clear()
             cornerRadiusCache.clear()
+            systemRadiiCache.clear()
             lastRenderScreenRegion.clear()
             ambiguousUntil.clear()
             LowResTier.clear()
@@ -2709,6 +2808,14 @@ object BlurDrawHook {
     /** 长按菜单 popup sfc 解析失败负缓存截止时刻。 */
     @Volatile
     private var menuPopupSfcMissAt = 0L
+    /** 岛自绘窗口根 View；换实例（窗口重建）即清 sfc 缓存。 */
+    private var islandSfcRoot: View? = null
+    /** 岛自绘窗口根 sfc 缓存（防区域快照拍进我方玻璃自采样）。 */
+    @Volatile
+    private var islandSfcCache: SurfaceControl? = null
+    /** 岛窗 sfc 解析失败负缓存截止时刻。 */
+    @Volatile
+    private var islandSfcMissAt = 0L
 
     // ---- [doc/spec/135] 长按菜单玻璃状态 ----
     /** COUIPopupListWindow.show hook 是否已挂（install 幂等） */
@@ -2890,9 +2997,13 @@ object BlurDrawHook {
     @Volatile
     private var cachedTileOnBlueGlassTimeMs = 0L
     @Volatile
+    private var tileOnBlueGlassLogged = false
+    @Volatile
     private var cachedDoubleLayerGlass = Prefs.DEFAULT_DOUBLE_LAYER_GLASS
     @Volatile
     private var cachedDoubleLayerGlassTimeMs = 0L
+    @Volatile
+    private var doubleLayerGlassLogged = false
     /** [2026-09-16 面板材质底色] BlurConfig.get/setPlatformMixConfig（替换为 None 用） */
     private var mBlurConfigGetPlatformMixConfig: Method? = null
     private var mBlurConfigSetPlatformMixConfig: Method? = null
@@ -3222,6 +3333,7 @@ object BlurDrawHook {
         // [spec/48 过渡修复 2026-08-13] hook ScrimView.setViewAlpha 捕获 behind_scrim 真实动画 alpha
         //（AutoBlurDrawable.setAlpha 空实现恒 255 → 原黑 tint 读 drawable.alpha 永远=1 无过渡）。
         mountScrimViewAlpha(api, classLoader)
+        mountStatusBarTintHook(api, classLoader)
         mountOnBlurReady(api, classLoader)
         mountAddBlurDrawable(api, classLoader)
         // [spec/114] 16.00.14 旧架构：无 onDrawContent → 挂 drawBlur 作等价兜底（现役直接返回）
@@ -3291,7 +3403,7 @@ object BlurDrawHook {
         QsSurfaceHook.install(
             api, classLoader,
             { Prefs.glassEnabled(api) && !isPowerSaveGlassOff() },
-            { qsHideSecondaryGlassEnabled() },
+            { qsHideSecondaryGlassEnabled() || !doubleLayerGlassEnabled() },
         )
         // [doc/spec/09] 音量条液态玻璃化（hook COUIVerticalSeekBar.draw 盖玻璃，默认关）
         mountVolumeSeekBarGlass(api, classLoader)
@@ -3576,14 +3688,54 @@ object BlurDrawHook {
 
     private object EffectQsNeedLight : HookEngine.HookEffect {
         override fun intercept(chain: XposedInterface.Chain): Any? {
-            val brightness = qsPanelBrightness
-            if (textContrastEnabled && brightness >= 0) {
-                return brightness <= TEXT_CONTRAST_BRIGHTNESS_THRESHOLD
+            // 这是系统级「文字要不要浅色」的全局判定，影响整个下拉面板与通知区，
+            // 不能拿「玻璃区域文字强制白」这个局部开关替它做决定；有实测亮度按亮度答。
+            //
+            // 已经答过就沿用上次答复：交还系统会让系统按自己的值把文字写回黑色，
+            // 我们下一次判色再翻白，来回就是「文字一变颜色就变回黑色」的闪。
+            val ready = visibleBrightnessAvailable() && colorDecisionReady()
+            // 面板刚下拉、含 shade 的可见图还没回来：先用渲染快照（面板底下那层内容）作答。
+            // 交还系统会让它按自己的旧值把整面板先写成黑字，等我们抓完图再翻白。
+            val brightness = when {
+                ready -> visiblePanelBrightness
+                colorDataTrusted() && qsPanelBrightness >= 0 -> qsPanelBrightness
+                else -> -1
             }
-            if (textForceWhiteEnabled) return true
-            return if (brightness < 0) chain.proceed() else brightness <= TEXT_CONTRAST_BRIGHTNESS_THRESHOLD
+            if (brightness < 0) {
+                return when (lastQsNeedLightAnswer) {
+                    1 -> true
+                    2 -> false
+                    else -> chain.proceed()
+                }
+            }
+            val previous = when (lastQsNeedLightAnswer) {
+                1 -> 0xFFFFFFFF.toInt()
+                2 -> 0xFF000000.toInt()
+                else -> 0
+            }
+            val rawDark = com.coloros16.liquidglass.engine.TextTintHysteresis.wantDarkText(
+                brightness, TEXT_CONTRAST_BRIGHTNESS_THRESHOLD, previous,
+            )
+            val needLight = !qsNeedLightGuard.decide(
+                rawDark,
+                android.os.SystemClock.uptimeMillis(),
+                seed = when (lastQsNeedLightAnswer) {
+                    1 -> false
+                    2 -> true
+                    else -> null
+                },
+            )
+            lastQsNeedLightAnswer = if (needLight) 1 else 2
+            return needLight
         }
     }
+
+    /** 上一次对「文字是否要浅色」的答复：0=未答 / 1=要浅色 / 2=要深色（滞回用）。 */
+    @Volatile
+    private var lastQsNeedLightAnswer = 0
+
+    /** 面板级黑白判定的翻转守卫：转场中间帧不把整面板文字翻色。 */
+    private val qsNeedLightGuard = com.coloros16.liquidglass.engine.FlipGuard()
 
     private object EffectQsStatePublish : HookEngine.HookEffect {
         override fun intercept(chain: XposedInterface.Chain): Any? {
@@ -4099,17 +4251,6 @@ object BlurDrawHook {
                 Lg.i(TAG, "BlurConfig.isFullScreen 字段缺失，整层背景门控关闭")
                 null
             }
-            fullScreenBackdropGateEnabled = try {
-                val ctx = systemUiContext()
-                val res = ctx?.resources
-                val id = res?.getIdentifier(DIMEN_VOLUME_ROW_RADIUS_OS17, "dimen", ctx.packageName) ?: 0
-                val on = id > 0 && mBlurConfigIsFullScreenField != null
-                Lg.i(TAG, "fullscreen-backdrop gate enabled=$on (os17 dimen id=$id)")
-                on
-            } catch (t: Throwable) {
-                Lg.i(TAG, "fullscreen-backdrop gate probe failed, stays off")
-                false
-            }
             if (mBlurConfigGetPathProvider == null) {
                 logLegacyAlt("BlurConfig.getPathProvider", "BaseDrawable.pathProvider 字段")
             }
@@ -4186,39 +4327,68 @@ object BlurDrawHook {
         } catch (t: Throwable) {
             Lg.e(TAG, "Hook B resolve BaseRoundRectPathProvider.getMaxRadius() failed, smooth-round pathProvider 圆角级跳过", t)
         }
-        // [doc/spec/143 缺口 A] BaseRoundRectPathProvider 族写口：基类 final setCornerRadii/getCornerRadii/
-        // setWeight/getWeight（RoundRectPathProvider/SmoothRoundRectPathProvider/AutoRoundRectPathProvider 全子类通用）
-        // + BaseDrawable.updatePath(boolean)（写后强制重建，绕开 setPathProvider 同实例早退）。独立 try-catch。
+        // [doc/spec/143 缺口 A] BaseRoundRectPathProvider 族写口。分三组独立 try：
+        // 写口缺 weight 不能连坐数组写口，updatePath 缺失也不能反污读口。
+        // 组 1（必需）：写 + 读配对，缺一不写。
         try {
             val prCls = mBaseRoundRectPathProviderClass
                 ?: Class.forName(CLASS_BASE_ROUND_RECT_PATH_PROVIDER, false, classLoader)
-            mBaseRoundRectSetCornerRadii = prCls.getMethod(
+            mBaseRoundRectPathProviderClass = prCls
+            val setSingle = prCls.getMethod(
                 METHOD_SET_CORNER_RADII, Float::class.javaPrimitiveType, Float::class.javaPrimitiveType,
             )
-            mBaseRoundRectSetCornerRadiiArray = prCls.getMethod(METHOD_SET_CORNER_RADII, FloatArray::class.java)
-            mBaseRoundRectGetCornerRadii = prCls.getMethod(METHOD_GET_CORNER_RADII)
-            mBaseRoundRectSetWeight = prCls.getMethod(METHOD_SET_WEIGHT, Float::class.javaPrimitiveType)
-            mBaseRoundRectGetWeight = prCls.getMethod(METHOD_GET_WEIGHT)
-            // 独立 try：失败只关闭「smooth-round → CONIC」分支，不影响写口
-            try {
-                mSmoothRoundRectPathProviderClass =
-                    Class.forName(CLASS_SMOOTH_ROUND_RECT_PATH_PROVIDER, false, classLoader)
-                Lg.i(TAG, "Hook B SmoothRoundRectPathProvider resolved (squircle path provider)")
-            } catch (t: Throwable) {
-                mSmoothRoundRectPathProviderClass = null
-                Lg.e(TAG, "Hook B resolve SmoothRoundRectPathProvider failed, squircle 判定降级圆弧", t)
-            }
-            val baseCls = Class.forName(CLASS_BASE_DRAWABLE, false, classLoader)
-            mBaseDrawableUpdatePath = baseCls.getMethod(METHOD_UPDATE_PATH, Boolean::class.javaPrimitiveType)
-            Lg.i(TAG, "lg-hook: BaseRoundRectPathProvider.setCornerRadii/weight + BaseDrawable.updatePath resolved (缺口 A 写口)")
+            val setArray = prCls.getMethod(METHOD_SET_CORNER_RADII, FloatArray::class.java)
+            val getArray = prCls.getMethod(METHOD_GET_CORNER_RADII)
+            mBaseRoundRectSetCornerRadii = setSingle
+            mBaseRoundRectSetCornerRadiiArray = setArray
+            mBaseRoundRectGetCornerRadii = getArray
+            Lg.i(TAG, "lg-hook: BaseRoundRectPathProvider.setCornerRadii/getCornerRadii resolved (缺口 A 必需组)")
         } catch (t: Throwable) {
-            Lg.w(TAG, "lg-hook: BaseRoundRect write reflect resolve failed, base-round provider not unified", t)
+            Lg.w(TAG, "lg-hook: BaseRoundRect corner-radii reflect resolve failed, provider write disabled", t)
             mBaseRoundRectSetCornerRadii = null
             mBaseRoundRectSetCornerRadiiArray = null
             mBaseRoundRectGetCornerRadii = null
+        }
+        // 组 2（可选）：weight 只用于影子诊断，还原不回写；缺失保持 null。
+        try {
+            val prCls = mBaseRoundRectPathProviderClass
+                ?: Class.forName(CLASS_BASE_ROUND_RECT_PATH_PROVIDER, false, classLoader)
+            mBaseRoundRectSetWeight = prCls.getMethod(METHOD_SET_WEIGHT, Float::class.javaPrimitiveType)
+            mBaseRoundRectGetWeight = prCls.getMethod(METHOD_GET_WEIGHT)
+            Lg.i(TAG, "lg-hook: BaseRoundRectPathProvider weight resolved (缺口 A 可选组)")
+        } catch (t: Throwable) {
             mBaseRoundRectSetWeight = null
             mBaseRoundRectGetWeight = null
-            mBaseDrawableUpdatePath = null
+            Lg.i(TAG, "lg-hook: BaseRoundRect weight absent (${t.javaClass.simpleName}), optional group skipped")
+        }
+        // 组 3（独立）：写后强制重建 path；缺失时调用方不写 provider。
+        // C16 在 BaseDrawable，C15 PRE_AGSL 在根包 BlurDrawable（public final updatePath）。
+        try {
+            val baseCls = Class.forName(CLASS_BASE_DRAWABLE, false, classLoader)
+            mBaseDrawableUpdatePath = baseCls.getMethod(METHOD_UPDATE_PATH, Boolean::class.javaPrimitiveType)
+            Lg.i(TAG, "lg-hook: BaseDrawable.updatePath resolved (缺口 A 重建组)")
+        } catch (t: Throwable) {
+            mBaseDrawableUpdatePath = try {
+                val legacyCls = Class.forName(CLASS_PRE_AGSL_BLUR_DRAWABLE, false, classLoader)
+                legacyCls.getMethod(METHOD_UPDATE_PATH, Boolean::class.javaPrimitiveType)
+            } catch (t2: Throwable) {
+                mBaseDrawableUpdatePath = null
+                null
+            }
+            if (mBaseDrawableUpdatePath != null) {
+                Lg.i(TAG, "lg-hook: BlurDrawable.updatePath resolved (缺口 A 重建组, C15 PRE_AGSL)")
+            } else {
+                Lg.w(TAG, "lg-hook: updatePath resolve failed (BaseDrawable/BlurDrawable), provider write disabled", t)
+            }
+        }
+        // 独立 try：失败只关闭「smooth-round → CONIC」分支，不影响写口
+        try {
+            mSmoothRoundRectPathProviderClass =
+                Class.forName(CLASS_SMOOTH_ROUND_RECT_PATH_PROVIDER, false, classLoader)
+            Lg.i(TAG, "Hook B SmoothRoundRectPathProvider resolved (squircle path provider)")
+        } catch (t: Throwable) {
+            mSmoothRoundRectPathProviderClass = null
+            Lg.e(TAG, "Hook B resolve SmoothRoundRectPathProvider failed, squircle 判定降级圆弧", t)
         }
         // 侧滑按钮真实圆角：SystemUI R.dimen.notification_corner_radius（16dp，dimens.xml:3027 实证；
         // NotificationMenuRowMetaBallController2.getBlurMenuCornerRadius() line 35-36 读它做按钮圆角）。
@@ -4301,6 +4471,14 @@ object BlurDrawHook {
             mTileMaskColor = mix.getDeclaredField("maskColor").apply { isAccessible = true }
         } catch (t: Throwable) {
             Lg.w(TAG, "Hook B resolve MixColorTileDrawable.maskColor field failed, tile mask skip uses z-less path", t)
+        }
+        // 蓝色透明开启态：判断系统原 draw 是否自行补画底座（动画/形变期），避免手动补画双画
+        try {
+            val mix = Class.forName(CLASS_MIX_COLOR_TILE_DRAWABLE, false, classLoader)
+            mTileAnimator = mix.getDeclaredField("animator").apply { isAccessible = true }
+            mTileIsDeforming = mix.getMethod("isDeforming")
+        } catch (t: Throwable) {
+            Lg.w(TAG, "Hook B resolve MixColorTileDrawable.animator/isDeforming failed, blue overlay base may double-draw during animation", t)
         }
         // 任务 spec/14 补映射：胶囊/胶囊耳/媒体横幅宿主私有字段反射（各自独立 try-catch：
         // 失败只禁用对应控件映射，不影响其他 hook；字段名以 16.1 反编译核对）
@@ -4565,6 +4743,8 @@ object BlurDrawHook {
         val weight: Float?,
         /** 我们最后一次写入的统一半径（判定「系统是否又改过」与跳过重复写） */
         var lastWritten: Float,
+        /** 我们最后一次写入的四角半径（四角模式；null = 单半径模式） */
+        var lastWrittenRadii: CornerRadii? = null,
         /** 本影子对应写入是否为按类圆角覆盖（覆盖删除 / 总开关关时单条还原的判据） */
         var fromOverride: Boolean = false,
     )
@@ -4706,7 +4886,7 @@ object BlurDrawHook {
         // notificationshade，排除词 keyguard/lockscreen 只有在父链里真出现带这两个词的类名时才拦得住；
         // 方案 A 会**写系统参数**，不加这道门锁屏卡片会被实打实改掉（违背「只有这两页」的硬约束）。
         // 只在缓存 miss 时判定；实时门控另在写侧（applyUnifiedCornerToProxy）与渲染侧
-        // （resolveUnifiedCornerRadius）各有一道，防「解锁时判定、锁屏时复用」的缓存冻结。
+        // （resolveCornerBaseRadius）各有一道，防「解锁时判定、锁屏时复用」的缓存冻结。
         if (isKeyguardLockedNow()) return false
         val sb = StringBuilder(256)
         // ① SurfaceControl 层名（addBlurDrawable hook 采集；拿不到就跳过，下面靠 View 类名链兜底）
@@ -4756,41 +4936,26 @@ object BlurDrawHook {
     }
 
     /**
-     * [doc/spec/101] 作用域内元素的**最终本体圆角**（统一界面圆角规则，防误伤核心）：
-     *
-     *     最终圆角 = min( max(统一半径, 元素自身已解析圆角), min(w, h) / 2 )
-     *
-     * - 矩形卡片（自身角 < 统一半径）→ 抬到统一半径；
-     * - 圆形磁贴（自身角 = min/2）→ `max(U, min/2)=min/2`（U ≤ min/2 时）→ 保持圆形不被压扁；
-     * - 药丸滑杆（自身角 = 半高）→ 同理保持药丸；
-     * - 小元素（统一半径 > 短边一半）→ 被 min(w,h)/2 封顶，不越几何上限。
-     *
-     * **开关关 / 不在作用域 → 原样返回基准圆角**。
-     * CONIC 标志与权重不在本函数处理：白名单内通知卡是 CONIC，统一只改 r、保留 CONIC 标志
-     * （shader 侧仍按 1.5×r + sdBezierDistance 画 CONIC 角）。
-     *
-     * 基准圆角先取按类圆角基准（[GlassRegistry.glassCornerBaseFor]：渲染轨分流——外部同步开 →
-     * 跟外部实测；关 → 覆盖值按「圆角自适应」钳短边一半 / 原样），未命中回落 [ownRadius]。
+     * 元素本体的渲染基准圆角：按类圆角基准（[GlassRegistry.glassCornerBaseFor]：渲染轨分流——
+     * 外部同步开 → 跟外部实测；关 → 覆盖值按「圆角自适应」钳短边一半 / 原样），未命中回落 [ownRadius]。
      * 写穿轨请用 [resolveWriteThroughCorner]（写侧基准只看自适应钳，与外部同步开关无关）。
      *
      * @param ownRadius 元素自身已解析圆角（RegionEntry.cornerRadius；0 = 反射失败方角）
      * @param elementId 元素 identityHashCode（查按类圆角覆盖表）
      * @param w / @param h 元素 viewport 宽高 px（>0，调用方保证）
      */
-    private fun resolveUnifiedCornerRadius(
-        entry: RegionEntry,
+    private fun resolveCornerBaseRadius(
         ownRadius: Float,
         elementId: Int,
         w: Float,
         h: Float,
     ): Float {
-        val base = GlassRegistry.glassCornerBaseFor(elementId, w, h) ?: ownRadius
-        return applyUnifiedCornerOverlay(entry, base, w, h)
+        return GlassRegistry.glassCornerBaseFor(elementId, w, h) ?: ownRadius
     }
 
     /** 写穿轨 desired 唯一收口：所有写穿腿（layerB / layerA-reg / Launcher 对齐口径）都经此钳制，
      *  不许腿内自带 desired。钳制公式统一走 [GlassRegistry.clampCornerByShape]，形状档 =
-     *  spec 显式档 > BlurConfig 半径几何判定 > 不判（unknown，不钳 + 节流日志），再叠统一圆角规则。 */
+     *  spec 显式档 > BlurConfig 半径几何判定 > 不判（unknown，不钳 + 节流日志）。 */
     private fun resolveWriteThroughCorner(
         entry: RegionEntry,
         ov: Float,
@@ -4817,7 +4982,7 @@ object BlurDrawHook {
             }
             base = clamped
         }
-        return applyUnifiedCornerOverlay(entry, base, w, h)
+        return base
     }
 
     /** 形状档判定：spec 显式档之外的运行时判定——BlurConfig 半径几何 > unknown（实测半径腿预留未接线）。
@@ -4846,29 +5011,23 @@ object BlurDrawHook {
         }
     }
 
-    /** 统一界面圆角叠加：作用域内 + 开关开 + 非锁屏 → min(max(U, base), min(w,h)/2)；否则 base 原样。 */
-    private fun applyUnifiedCornerOverlay(
-        entry: RegionEntry,
-        base: Float,
-        w: Float,
-        h: Float,
-    ): Float {
-        if (!entry.unifiedScope) return base
-        if (!Prefs.unifiedCornerEnabled(api)) return base
-        // [doc/spec/106] 锁屏态不统一，与写侧门控同口径：写侧已停写系统参数，渲染侧若仍统一
-        // 会出现「我们画 U、系统画原值」的角部错位。放在开关判断之后 → 默认关路径逐位不变。
-        if (isKeyguardLockedNow()) return base
-        return Prefs.unifiedCornerRadius(Prefs.unifiedCornerPx(api), base, w, h)
+    /** 四角独立圆角：作用域内 + 独立开关开 + 非锁屏 → 逐元素短边缩放的 px 半径。
+     *  任一条件不满足返回 null = 走元素自身圆角路径（逐像素零变化）。 */
+    private fun resolveCornerRadii(entry: RegionEntry, w: Float, h: Float): CornerRadii? {
+        if (!entry.unifiedScope) return null
+        if (!Prefs.cornerShapeIndependent(api)) return null
+        if (isKeyguardLockedNow()) return null
+        return CornerShape.radiiPx(Prefs.cornerShapePermille(api), w, h)
     }
 
-    // ------------------------------------------------------------ [doc/spec/106 方案 A] 统一圆角写穿 ------------------------------------------------------------
+    // ------------------------------------------------------------ [doc/spec/106 方案 A] 圆角写穿 ------------------------------------------------------------
     //
     // 挂点：ViewBlurProxy.applyConfigToPlatformBlur()（系统改圆角/模糊力度/类型都会经过它，
-    // 时机天然正确），hookBefore 写入 → proceed 时 PlatformBlurDrawable.applyBlurConfig 读到的就是 U
-    // → **系统回退模糊（drawBitmapContent）也按 U 画**，正是「只改我们绘制的」补不上的那块。
+    // 时机天然正确），hookBefore 写入 → proceed 时 PlatformBlurDrawable.applyBlurConfig 读到的就是新值
+    // → **系统回退模糊（drawBitmapContent）也按新值画**，正是「只改我们绘制的」补不上的那块。
     //
-    // 三道门控（缺一不可，顺序不可换）：
-    //  1) Prefs.unifiedCornerEnabled —— 关 = 纯 return（只做 OFF 边沿检测，未写穿时零分配零日志）；
+    // 门控（缺一不可，顺序不可换）：
+    //  1) Prefs.cornerShapeIndependent —— 关 = 纯 return（只做 OFF 边沿回写，未写穿时零分配零日志）；
     //  2) isUnifiedCornerScope —— 白名单/排除清单与注册链同一份判定；
     //  3) isKeyguardLockedNow —— 锁屏态一律不写（实时判定，不走 scope 缓存）。
     // 任一不过 / 反射拿不到可信原值 → 不写（宁可不生效也不误伤，spec/101 §七）。
@@ -4956,9 +5115,9 @@ object BlurDrawHook {
                 restoreCornerOverrideShadow(vbp)
             }
         }
-        // 门 1：开关。OFF → 只做 OFF 边沿回写；从未写穿时 [restoreUnifiedCornerIfApplied]
-        // 第一行布尔判断即返回 = 纯 return（零新分配、零新日志，spec/101 §七 回归保证第 1 条）。
-        if (!Prefs.unifiedCornerEnabled(api)) {
+        // 门 1：四角独立开关。OFF → 只做 OFF 边沿回写；从未写穿时 [restoreUnifiedCornerIfApplied]
+        // 第一行布尔判断即返回 = 纯 return（零新分配、零新日志）。
+        if (!Prefs.cornerShapeIndependent(api)) {
             restoreUnifiedCornerIfApplied("gate1")
             return false
         }
@@ -5033,43 +5192,49 @@ object BlurDrawHook {
             val key = System.identityHashCode(cfg)
             val curLeftTop = reflectFloatGetter(mBlurConfigGetLeftTopCornerRadius, cfg)
             val existing = unifiedCornerShadow[key]
-            if (existing != null && curLeftTop == existing.lastWritten) {
-                // 系统没再改过圆角：只在 U 变了（用户调半径 / 元素尺寸变化改 cap）时重写
-                val u = Prefs.unifiedCornerRadius(Prefs.unifiedCornerPx(api), existing.ownBase, w, h)
-                if (u == existing.lastWritten) return false
-                logThrottled("lg-ucorner-rewrite", Log.INFO) {
-                    "unified-corner: radius change ${existing.lastWritten} -> $u (${view.javaClass.name})"
+            // 四角逐项写穿；单值字段取四角最小值（宿主若仍按单值裁剪，最小值不会裁掉更大的角）。
+            if (mBlurConfigGetLeftTopCornerRadius == null || mBlurConfigGetRightTopCornerRadius == null ||
+                mBlurConfigGetRightBottomCornerRadius == null || mBlurConfigGetLeftBottomCornerRadius == null
+            ) {
+                logThrottled("lg-ucorner-radii-noreflect", Log.WARN) {
+                    "unified-corner: radii getters not resolved, nothing written"
                 }
-                val providerWritten = writeUnifiedCornerToConfig(cfg, u, existing, target)
-                reportProviderWriteResult(cfg, providerWritten, "uc-layerB")
-                existing.lastWritten = u
-                unifiedCornerApplied = true
-                return providerWritten
+                return false
             }
-            // 首次写穿 / 系统又改过圆角 → 重新采集原值（沿用旧影子会把系统的新原值弄丢）
+            val desiredRadii = CornerShape.radiiPx(Prefs.cornerShapePermille(api), w, h)
+            if (existing != null) {
+                val curRadii = CornerRadii(
+                    curLeftTop,
+                    reflectFloatGetter(mBlurConfigGetRightTopCornerRadius, cfg),
+                    reflectFloatGetter(mBlurConfigGetRightBottomCornerRadius, cfg),
+                    reflectFloatGetter(mBlurConfigGetLeftBottomCornerRadius, cfg),
+                )
+                if (curRadii == existing.lastWrittenRadii) {
+                    if (desiredRadii == existing.lastWrittenRadii) return false
+                    logThrottled("lg-ucorner-radii-rewrite", Log.INFO) {
+                        "unified-corner: radii change ${existing.lastWrittenRadii} -> $desiredRadii (${view.javaClass.name})"
+                    }
+                    val providerWritten = writeUnifiedCornerRadiiToConfig(cfg, desiredRadii, existing, target)
+                    reportProviderWriteResult(cfg, providerWritten, "uc-layerB")
+                    existing.lastWritten = desiredRadii.minRadius
+                    existing.lastWrittenRadii = desiredRadii
+                    unifiedCornerApplied = true
+                    return providerWritten
+                }
+            }
             val info = if (existing != null) {
-                // 系统改过：先把**整表**回写到系统原状（连自己一起还原，不留「config 已是新值、
-                // 共享 provider 还挂着我们的 U」的半拉子状态），再按当前存储值重采一份干净影子。
-                // 其余 config 的影子已清 → 它们下次 applyConfigToPlatformBlur 会自动重写。
-                restoreUnifiedCornerIfApplied("uc-resync")
+                restoreUnifiedCornerIfApplied("uc-radii-resync")
                 cornerRadiusCache.remove(System.identityHashCode(vbp))
                 resolveCornerRadiusUncached(vbp, bounds, view)
             } else {
                 resolveCornerRadius(vbp, bounds, view)
             }
-            if (info.radius <= 0f || info.source == "default") {
-                // 读不到可信原值（反射链全挂 / 兜底默认值）→ 不写
-                logThrottled("lg-ucorner-noown", Log.WARN) {
-                    "unified-corner: no trustworthy own radius (src=${info.source}), skip (${view.javaClass.name})"
-                }
-                return false
+            val shadow = captureUnifiedCornerShadow(key, cfg, vbp, info, curLeftTop, desiredRadii.minRadius)
+            shadow.lastWrittenRadii = desiredRadii
+            logThrottled("lg-ucorner-radii-write", Log.INFO) {
+                "unified-corner: write-through radii ${view.javaClass.name} -> $desiredRadii w=${w.toInt()}h=${h.toInt()}"
             }
-            val u = Prefs.unifiedCornerRadius(Prefs.unifiedCornerPx(api), info.radius, w, h)
-            val shadow = captureUnifiedCornerShadow(key, cfg, vbp, info, curLeftTop, u)
-            logThrottled("lg-ucorner-write", Log.INFO) {
-                "unified-corner: write-through ${view.javaClass.name} own=${info.radius}(${info.source}) -> U=$u cap=${minOf(w, h) / 2f} w=${w.toInt()}h=${h.toInt()}"
-            }
-            val providerWritten = writeUnifiedCornerToConfig(cfg, u, shadow, target)
+            val providerWritten = writeUnifiedCornerRadiiToConfig(cfg, desiredRadii, shadow, target)
             reportProviderWriteResult(cfg, providerWritten, "uc-layerB")
             unifiedCornerApplied = true
             return providerWritten
@@ -5447,6 +5612,81 @@ object BlurDrawHook {
             }
         } catch (t: Throwable) {
             logThrottled("lg-ucorner-pp-fail", Log.WARN) { "unified-corner: pathProvider write failed ${t.javaClass.simpleName}" }
+            false
+        }
+    }
+
+    /** 四角独立圆角写穿：BlurConfig 四角 + 单值最小值 + RoundRectOutlineProvider(8 值) /
+     *  BaseRoundRectPathProvider(8 值)。CONIC 描边角保持系统原值（单半径无法表达四角）。
+     *  @return true = 改了 pathProvider（共享实例，需 proceed 后强制重建 path） */
+    private fun writeUnifiedCornerRadiiToConfig(
+        cfg: Any,
+        radii: CornerRadii,
+        shadow: UnifiedCornerShadow,
+        drawable: Any?,
+    ): Boolean {
+        mBlurConfigSetCornerRadius?.invoke(cfg, radii.minRadius)
+        mBlurConfigSetLeftTopCornerRadius?.invoke(cfg, radii.leftTop)
+        mBlurConfigSetRightTopCornerRadius?.invoke(cfg, radii.rightTop)
+        mBlurConfigSetRightBottomCornerRadius?.invoke(cfg, radii.rightBottom)
+        mBlurConfigSetLeftBottomCornerRadius?.invoke(cfg, radii.leftBottom)
+        val pp = try {
+            mBlurConfigGetPathProvider?.invoke(cfg)
+        } catch (t: Throwable) {
+            null
+        }
+        return try {
+            if (pp != null && mRoundRectOutlineProviderClass?.isInstance(pp) == true) {
+                val upd = mRoundRectOutlineProviderUpdateRadii
+                val captured = captureProviderShadowIfAbsent(pp)
+                if (!captured || upd == null) {
+                    logThrottled("lg-ucorner-radii-pp-noshadow", Log.WARN) {
+                        "unified-corner: radii provider shadow unavailable, provider NOT written " +
+                            "(updateRadiiResolved=${upd != null})"
+                    }
+                    false
+                } else {
+                    upd.invoke(pp, radii.toArray8(), shadow.weight)
+                    // update(float[], Float) 会把 cornerRadius 写成 radii[0] → 精修回最小值
+                    mRoundRectOutlineProviderCornerRadiusField?.setFloat(pp, radii.minRadius)
+                    true
+                }
+            } else if (pp != null && mBaseRoundRectPathProviderClass?.isInstance(pp) == true) {
+                val setter = mBaseRoundRectSetCornerRadiiArray
+                val captured = captureProviderShadowIfAbsent(pp)
+                if (!captured || setter == null || mBaseDrawableUpdatePath == null) {
+                    logThrottled("lg-ucorner-radii-pp-noshadow", Log.WARN) {
+                        "unified-corner: radii base-round provider NOT written " +
+                            "(setterResolved=${setter != null} updatePathResolved=${mBaseDrawableUpdatePath != null})"
+                    }
+                    false
+                } else {
+                    val changed = try {
+                        setter.invoke(pp, radii.toArray8()) as? Boolean ?: false
+                    } catch (t: Throwable) {
+                        logThrottled("lg-ucorner-radii-pp-fail", Log.WARN) {
+                            "unified-corner: BaseRoundRect.setCornerRadii(float[]) failed ${t.javaClass.simpleName}"
+                        }
+                        false
+                    }
+                    if (changed && drawable != null) {
+                        try {
+                            mBaseDrawableUpdatePath?.invoke(drawable, false)
+                        } catch (t: Throwable) {
+                            logThrottled("lg-ucorner-radii-pp-fail", Log.WARN) {
+                                "unified-corner: BaseDrawable.updatePath failed ${t.javaClass.simpleName}"
+                            }
+                        }
+                    }
+                    true
+                }
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            logThrottled("lg-ucorner-radii-pp-fail", Log.WARN) {
+                "unified-corner: radii pathProvider write failed ${t.javaClass.simpleName}"
+            }
             false
         }
     }
@@ -5937,6 +6177,7 @@ object BlurDrawHook {
         )
         val key = System.identityHashCode(target)
         val corner = resolveCornerRadius(cornerProxy, bounds, hostView, target)
+        val systemRadii = resolveSystemCornerRadiiForProxy(cornerProxy)
         val entry = RegionEntry(
             region, bounds, hostView.javaClass.simpleName, corner.radius, corner.source,
             cornerIsConic = corner.isConic, cornerWeight = corner.weight,
@@ -5947,6 +6188,7 @@ object BlurDrawHook {
             sourceTag = logTag,
         )
         val previous = screenRegionMap[key]
+        applySystemCornerRadii(entry, previous, systemRadii)
         val platformSeenMs = SystemClock.uptimeMillis()
         entry.lastSeenMs = platformSeenMs
         previous?.lastSeenMs = platformSeenMs
@@ -5982,8 +6224,15 @@ object BlurDrawHook {
             } catch (t: Throwable) {
                 Lg.e(TAG, "MixColorTileDrawable.draw: intercept error", t)
             }
-            // 开启态蓝色透明：保留系统状态色覆盖层，不做跳过
-            if (tileOnBlueGlassEnabled()) return chain.proceed()
+            // 开启态蓝色透明：玻璃底座 + 系统状态色覆盖层
+            if (tileOnBlueGlassEnabled()) {
+                try {
+                    drawTileGlassBaseBeforeStateColor(chain)
+                } catch (t: Throwable) {
+                    Lg.e(TAG, "MixColorTileDrawable.draw: blue overlay base error", t)
+                }
+                return chain.proceed()
+            }
             // [任务 T] 移除玻璃之上的 maskColor 磨砂覆盖层（仅 z=true 时干预；失败回退原始含磨砂）
             var handled = false
             try {
@@ -6191,11 +6440,6 @@ object BlurDrawHook {
      * @return true = 已拦截（玻璃已画、maskColor 覆盖层已跳过）；false = 未处理（调用方应 proceed）
      */
     private fun skipTileMaskColorLayer(chain: XposedInterface.Chain): Boolean {
-        // 双层玻璃渲染关闭：内层这一层整层不渲染
-        if (!doubleLayerGlassEnabled()) {
-            logThrottled("tile-double-layer-off", Log.DEBUG) { "tile: double-layer glass disabled, inner layer skipped" }
-            return true
-        }
         val mix = try {
             chain.getThisObject()
         } catch (t: Throwable) {
@@ -6206,26 +6450,8 @@ object BlurDrawHook {
         } catch (t: Throwable) {
             Lg.e(TAG, "tile: getArg(0) failed", t); null
         } ?: return false
-        // 仅 z=true 才需干预：复刻 draw 内 z 判定（maskColor alpha 与 drawable alpha 合成后非透明）
-        val maskColorField = mTileMaskColor
-        if (maskColorField != null) {
-            val z = try {
-                val maskColor = maskColorField.getInt(mix)
-                val alpha = (mix as? Drawable)?.alpha ?: 255
-                val maskAlpha = (maskColor ushr 24) and 0xFF
-                if (maskAlpha == 0 || alpha == 0) {
-                    false
-                } else {
-                    // (maskAlpha * (alpha + (alpha shr 7))) shr 8 —— 与反编译 `i2 >>> 24 != 0` 等价
-                    val compAlpha = (maskAlpha * (alpha + (alpha shr 7))) shr 8
-                    (compAlpha and 0xFF) != 0
-                }
-            } catch (t: Throwable) {
-                Lg.e(TAG, "tile: read maskColor failed, treat as inactive (no skip)", t)
-                false
-            }
-            if (!z) return false
-        }
+        // 仅 z=true 才需干预：z=false 系统本来就不画覆盖层
+        if (tileMaskActive(mix) == false) return false
         val inner = try {
             mTileWrapperGetDrawable?.invoke(mix) as? Drawable
         } catch (t: Throwable) {
@@ -6238,6 +6464,68 @@ object BlurDrawHook {
             true
         } catch (t: Throwable) {
             Lg.e(TAG, "tile: direct glass draw failed, fallback original (with mask layer)", t)
+            false
+        }
+    }
+
+    /** 系统状态色覆盖层是否会画：maskColor 与 drawable alpha 合成后非 0。null = 字段反射失败（沿用恒拦截兜底）。 */
+    private fun tileMaskActive(mix: Any): Boolean? {
+        val maskColorField = mTileMaskColor ?: return null
+        return try {
+            val maskColor = maskColorField.getInt(mix)
+            val alpha = (mix as? Drawable)?.alpha ?: 255
+            val maskAlpha = (maskColor ushr 24) and 0xFF
+            if (maskAlpha == 0 || alpha == 0) {
+                false
+            } else {
+                // (maskAlpha * (alpha + (alpha shr 7))) shr 8 —— 与反编译 `i2 >>> 24 != 0` 等价
+                val compAlpha = (maskAlpha * (alpha + (alpha shr 7))) shr 8
+                (compAlpha and 0xFF) != 0
+            }
+        } catch (t: Throwable) {
+            Lg.e(TAG, "tile: read maskColor failed, treat as inactive (no skip)", t)
+            false
+        }
+    }
+
+    /** 蓝色透明开启态：系统在 z=true 稳态只画覆盖层不画底座，这里补画玻璃底座。 */
+    private fun drawTileGlassBaseBeforeStateColor(chain: XposedInterface.Chain) {
+        val mix = try {
+            chain.getThisObject()
+        } catch (t: Throwable) {
+            Lg.e(TAG, "tile-blue: getThisObject failed", t); return
+        } ?: return
+        val canvas = try {
+            chain.getArg(0) as? Canvas
+        } catch (t: Throwable) {
+            Lg.e(TAG, "tile-blue: getArg(0) failed", t); return
+        } ?: return
+        if (tileMaskActive(mix) != true) return
+        if (tileOriginalDrawsGlassBase(mix)) return
+        val inner = try {
+            mTileWrapperGetDrawable?.invoke(mix) as? Drawable
+        } catch (t: Throwable) {
+            Lg.e(TAG, "tile-blue: getDrawable failed", t); null
+        } ?: return
+        try {
+            inner.draw(canvas)
+            logThrottled("tile-blue-base", Log.DEBUG) { "tile: glass base drawn under state color (id=${System.identityHashCode(inner)})" }
+        } catch (t: Throwable) {
+            Lg.e(TAG, "tile-blue: glass base draw failed, system overlay only", t)
+        }
+    }
+
+    /** 原 draw 自行补画底座的时机（覆盖层动画 / 形变）：命中时不再手动补，避免双画。 */
+    private fun tileOriginalDrawsGlassBase(mix: Any): Boolean {
+        val animatorRunning = try {
+            (mTileAnimator?.get(mix) as? ValueAnimator)?.isRunning == true
+        } catch (t: Throwable) {
+            false
+        }
+        if (animatorRunning) return true
+        return try {
+            mTileIsDeforming?.invoke(mix) == true
+        } catch (t: Throwable) {
             false
         }
     }
@@ -6467,6 +6755,7 @@ object BlurDrawHook {
         // 本体角 = raw 64 也与掩码圆弧 64 同角不切边。非 swipe 保持原语义（CONIC shader ×1.5 / 圆弧原值）。
         val bodyCornerRadius = corner.radius
         val bodyCornerSource = corner.source
+        val systemRadii = if (logTag == "swipe") null else resolveSystemCornerRadiiForProxy(proxy)
         // [侧滑按钮掩码] swipe 按钮：MetaBallBlurDrawable.setBounds 左右各扩 boundsExtension（真机 69px）
         // → viewport 含扩张区。掩码矩形 = 按钮实际区域（hostView 尺寸，viewport 局部坐标），扩张区
         // 之外 alpha=0（对齐系统 mix_c 裁剪语义）。其他 drawable 不裁剪（maskRect=null，shader 默认全视口）。
@@ -6490,6 +6779,7 @@ object BlurDrawHook {
             }
         }
         val previous = screenRegionMap[key]
+        applySystemCornerRadii(entry, previous, systemRadii)
         val coreSeenMs = SystemClock.uptimeMillis()
         entry.lastSeenMs = coreSeenMs
         previous?.lastSeenMs = coreSeenMs
@@ -7156,7 +7446,7 @@ object BlurDrawHook {
 
     /** 绘制侧判定：drawable 自身的 ViewBlurProxy 是否标记为整层背景。 */
     private fun isFullScreenBackdropDrawable(drawable: Any): Boolean {
-        if (!fullScreenBackdropGateEnabled) return false
+        if (!fullScreenBackdropGateOn()) return false
         val getProxy = mAutoGetViewBlurProxy ?: return false
         val proxy = try {
             getProxy.invoke(drawable)
@@ -7167,11 +7457,40 @@ object BlurDrawHook {
     }
 
     /**
+     * 整层背景门控总闸：SystemUI major≥17 且 BlurConfig.isFullScreen 字段可读才启用。
+     * 该口径的证据链全部取自 17.99.02；C16 落到 major<17 ⇒ 门控关，行为逐字不变。
+     * 版本读不到（安装早期宿主 Context 未就绪）不落判定，下次访问再判；判定完只读，零轮询。
+     */
+    private fun fullScreenBackdropGateOn(): Boolean {
+        val state = fullScreenBackdropGateState
+        if (state != 0) return state == 1
+        synchronized(fullScreenBackdropGateLock) {
+            if (fullScreenBackdropGateState != 0) return fullScreenBackdropGateState == 1
+            val ver = try {
+                VersionPool.readVersion(VersionPool.PKG_SYSTEMUI)
+            } catch (t: Throwable) {
+                -1L
+            }
+            if (ver <= 0L) return false
+            val major = try {
+                VersionPool.query(VersionPool.PKG_SYSTEMUI, ver).major
+            } catch (t: Throwable) {
+                Lg.w(TAG, "fullscreen-backdrop gate query failed ver=$ver ${t.javaClass.simpleName}")
+                0
+            }
+            val hasField = mBlurConfigIsFullScreenField != null
+            val on = hasField && major >= 17
+            fullScreenBackdropGateState = if (on) 1 else 2
+            Lg.i(TAG, "fullscreen-backdrop gate enabled=$on (systemui ver=$ver major=$major field=$hasField)")
+            return on
+        }
+    }
+
+    /**
      * 该层是否为系统标记的整层背景（BlurConfig.isFullScreen=true）——此类层不玻璃化。
-     * 仅 OS17 资源在场时启用：该口径的证据链全部取自 17.99.02，旧版保持原行为不动。
      */
     private fun isFullScreenBackdrop(proxy: Any?): Boolean {
-        if (!fullScreenBackdropGateEnabled) return false
+        if (!fullScreenBackdropGateOn()) return false
         val f = mBlurConfigIsFullScreenField ?: return false
         val get = mViewProxyGetBlurConfig ?: return false
         return try {
@@ -7334,6 +7653,7 @@ object BlurDrawHook {
         // [任务 D] 真实圆角半径（反射 BlurConfig / 启发式）；hostView=bgView 供 seekbar 级 6 兜底判定。
         // [spec/18 修正] 通知卡 CONIC 本体判定（gradientStrokeCornerParam.type=CONIC → isConic=true）
         val corner = resolveCornerRadius(proxy, bounds, bgView, target)
+        val systemRadii = resolveSystemCornerRadiiForProxy(proxy)
         val entry = RegionEntry(
             region, bounds, "NotificationBackgroundView",
             corner.radius, corner.source,
@@ -7345,6 +7665,7 @@ object BlurDrawHook {
             sourceTag = "notifCard",
         )
         val previous = screenRegionMap[key]
+        applySystemCornerRadii(entry, previous, systemRadii)
         val notifSeenMs = SystemClock.uptimeMillis()
         entry.lastSeenMs = notifSeenMs
         previous?.lastSeenMs = notifSeenMs
@@ -7708,6 +8029,7 @@ object BlurDrawHook {
                         if (expansion > 0f) {
                             // [2026-08-13 延迟调查·竞争暂停] 面板展开中 → heads-up 连抓/持续 worker 暂停
                             // （避免与下拉抓屏并发锤 captureDisplay，SF 串行 → 主抓屏被排队拖后）
+                            if (!panelExpansionActive) invalidateVisibleBrightness()
                             panelExpansionActive = true
                             // [2026-08-14 用户方案·移除主动持续抓屏 120Hz] 展开期背景抓屏改由 onBlurReady
                             //（系统重模糊 = 底层内容变化）驱动，不再按控件运动 120Hz 空转（降的是抓屏，
@@ -7730,6 +8052,7 @@ object BlurDrawHook {
                             kickPeriodicCapture()
                         } else {
                             // 面板收起 → 记录状态，下次下拉再触发首帧抓屏；heads-up worker 恢复抓屏
+                            if (panelExpansionActive) invalidateVisibleBrightness()
                             panelWasCollapsed = true
                             panelExpansionActive = false
                             // [spec/87 修复 4] 面板完全收起（expansion<=0）= 此刻不存在缩放动画，
@@ -7798,6 +8121,7 @@ object BlurDrawHook {
                             // setExpansionHeight 首帧回调晚多久（系统三重门控 30-150ms 延迟实证）
                             // [spec/59 追加 2026-08-14] state 附带 panelWasCollapsed（本次分支判定前值）
                             diagHookLog("onExpansionStarted", state = "panelWasCollapsed=$panelWasCollapsed")
+                            if (!panelExpansionActive) invalidateVisibleBrightness()
                             panelExpansionActive = true
                             // [2026-08-14 用户方案·移除主动持续抓屏 120Hz] 同上：onBlurReady 驱动抓屏，
                             // 首帧由 triggerBackgroundCaptureOnMainThread（主线程同步）立即抓。
@@ -11572,6 +11896,58 @@ object BlurDrawHook {
      * **强制**启动持续抓屏（force=true 跳过活跃/keyguard 判定：此刻就是横幅出现，立即刷新）。
      * 字符串类名比较快路径（全局高频方法，未命中立即 proceed）；ExceptionMode.PROTECTIVE + try-catch。
      */
+    private var darkIconDispatcherMounted = false
+
+    /** 状态栏自绘球跟随系统图标色：挂分发器逐帧推进入口，拿到实例与当前色后直落球体。 */
+    private fun mountStatusBarTintHook(api: XposedInterface, classLoader: ClassLoader) {
+        if (darkIconDispatcherMounted) return
+        try {
+            val cls = Class.forName(CLASS_DARK_ICON_DISPATCHER, false, classLoader)
+            val method = cls.getDeclaredMethod("applyDarkIntensity", Float::class.javaPrimitiveType)
+            val tintField = cls.getDeclaredField("mIconTint").apply { isAccessible = true }
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    try {
+                        val inst = chain.getThisObject()
+                        val tint = tintField.getInt(inst)
+                        com.coloros16.liquidglass.hook.statusbar.StatusBarDuoHost.onSystemTint(inst, tint)
+                    } catch (t: Throwable) {
+                    }
+                    result
+                }
+            // 认领入口之二：每个图标注册都走 addDarkReceiver，比 applyDarkIntensity 早且必然发生。
+            // 只挂 applyDarkIntensity 时，若挂载早于第一次变色，球会一直取不到分发器（实测回退白）。
+            try {
+                val add = cls.declaredMethods.firstOrNull { it.name == "addDarkReceiver" && it.parameterCount == 1 }
+                if (add != null) {
+                    api.hook(add)
+                        .setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val result = chain.proceed()
+                            try {
+                                val inst = chain.getThisObject()
+                                com.coloros16.liquidglass.hook.statusbar.StatusBarDuoHost
+                                    .onSystemTint(inst, tintField.getInt(inst))
+                            } catch (t: Throwable) {
+                            }
+                            result
+                        }
+                    Lg.i(TAG, "statusbar: addDarkReceiver mounted (duo adopts dispatcher early)")
+                } else {
+                    Lg.w(TAG, "statusbar: addDarkReceiver not found, duo relies on applyDarkIntensity")
+                }
+            } catch (t: Throwable) {
+                Lg.e(TAG, "statusbar: addDarkReceiver mount FAILED", t)
+            }
+            darkIconDispatcherMounted = true
+            Lg.i(TAG, "statusbar: $CLASS_DARK_ICON_DISPATCHER#applyDarkIntensity mounted (duo follows system tint)")
+        } catch (t: Throwable) {
+            Lg.e(TAG, "statusbar: dark icon dispatcher mount FAILED", t)
+        }
+    }
+
     private fun mountSimpleBannerAttachHook(api: XposedInterface, classLoader: ClassLoader) {
         // [2026-08-15 诊断] 无条件入口日志：确认函数被调用 + 提前 return 原因（enabled/mounted 值）。
         // 此前真机 install 日志缺失「Simple banner attach hook mounted」且无 FAILED → 函数疑似未执行到
@@ -11741,6 +12117,7 @@ object BlurDrawHook {
         val now = SystemClock.uptimeMillis()
         if (now - cachedTileOnBlueGlassTimeMs < CAPTURE_PREFS_CACHE_MS) return cachedTileOnBlueGlass
         val a = api ?: return Prefs.DEFAULT_TILE_ON_BLUE_GLASS
+        val before = cachedTileOnBlueGlass
         val v = try {
             Prefs.read(a).getBoolean(Prefs.KEY_TILE_ON_BLUE_GLASS, Prefs.DEFAULT_TILE_ON_BLUE_GLASS)
         } catch (t: Throwable) {
@@ -11749,6 +12126,10 @@ object BlurDrawHook {
         }
         cachedTileOnBlueGlass = v
         cachedTileOnBlueGlassTimeMs = now
+        if (v != before || !tileOnBlueGlassLogged) {
+            tileOnBlueGlassLogged = true
+            Lg.i(TAG, "tile-blue: switch ${Prefs.KEY_TILE_ON_BLUE_GLASS} = $v")
+        }
         return v
     }
 
@@ -11757,6 +12138,7 @@ object BlurDrawHook {
         val now = SystemClock.uptimeMillis()
         if (now - cachedDoubleLayerGlassTimeMs < CAPTURE_PREFS_CACHE_MS) return cachedDoubleLayerGlass
         val a = api ?: return Prefs.DEFAULT_DOUBLE_LAYER_GLASS
+        val before = cachedDoubleLayerGlass
         val v = try {
             Prefs.read(a).getBoolean(Prefs.KEY_DOUBLE_LAYER_GLASS, Prefs.DEFAULT_DOUBLE_LAYER_GLASS)
         } catch (t: Throwable) {
@@ -11765,6 +12147,10 @@ object BlurDrawHook {
         }
         cachedDoubleLayerGlass = v
         cachedDoubleLayerGlassTimeMs = now
+        if (v != before || !doubleLayerGlassLogged) {
+            doubleLayerGlassLogged = true
+            Lg.i(TAG, "tile-double: switch ${Prefs.KEY_DOUBLE_LAYER_GLASS} = $v")
+        }
         return v
     }
 
@@ -12504,6 +12890,8 @@ object BlurDrawHook {
     private fun applyLocalTextContrast(chain: XposedInterface.Chain): Any? {
         // 防自循环：onDraw/快照更新重采样直接调 setTextColor(injected) 时跳过（见 maybeResampleTextContrast）
         if (textContrastResampling) return chain.proceed()
+        // 面板运动中不判色：亮度帧是中间态，跟着手势翻色就是「所有文字疯狂变色」；缓存登记保持不动
+        if (!textDecisionSettled()) return chain.proceed()
         val textView = try {
             chain.getThisObject() as? TextView
         } catch (t: Throwable) {
@@ -12517,6 +12905,9 @@ object BlurDrawHook {
         // [2026-08-13 状态栏排除] 状态栏文字（PhoneStatusBarView / StatusBarWindowView / KeyguardStatusBarView
         // 等祖先容器内，含时钟/日期/图标等）**绝不参与文字变色**（保持系统原样）。
         if (TextScopeMatcher.isInStatusBarArea(textView)) {
+            logThrottled("text-skip-statusbar", Log.INFO) {
+                "text-contrast skip status-bar text tv=${textView.javaClass.name}"
+            }
             textContrastCache.remove(textView)
             return chain.proceed()
         }
@@ -12538,20 +12929,30 @@ object BlurDrawHook {
             } catch (t: Throwable) {
                 return chain.proceed()
             }
+            val prevInjected = textContrastCache[textView]?.injectedColor ?: 0
             val injected = TextColorPolicy.resolveReadableTextColor(
                 textView, color,
-                loc[0] + textView.width / 2, loc[1] + textView.height / 2
+                loc[0] + textView.width / 2, loc[1] + textView.height / 2,
+                prevInjected,
             ) ?: run {
                 textContrastCache.remove(textView)
                 return chain.proceed()
             }
-            val snap = screenSnapshot
-            val snapshotId = snap?.let { System.identityHashCode(it.bitmap) } ?: -1
+            val snapshotId = brightnessGridGen
             if (textContrastCache.size > TEXT_CONTRAST_CACHE_MAX) textContrastCache.clear()
             textContrastCache[textView] = TextContrastCacheEntry(
                 snapshotId, loc[0], loc[1], color, injected, SystemClock.uptimeMillis()
             )
             if (injected == color) return chain.proceed()
+            // 判定没变、系统又把原色写回来：直接落注入色，不起过渡。
+            // 起过渡的话系统每次回写都会重放一遍 200ms 淡变，实测同一个文字每 2.5s 黑↔白闪一次。
+            if (prevInjected == injected) {
+                textColorAnimators.remove(textView)?.cancel()
+                textColorAnimTargets.remove(textView)
+                return chain.proceed(arrayOf<Any?>(injected))
+            }
+            // 正在向同一目标过渡：吞掉本次系统覆盖，否则颜色被拉回原色再渐变（闪一下）
+            if (textColorAnimators.containsKey(textView) && textColorAnimTargets[textView] == injected) return null
             // 先按系统原色放行，再过渡到注入色（直接改入参是硬切）
             val result = chain.proceed()
             applyTextColorAnimated(textView, injected)
@@ -12573,10 +12974,18 @@ object BlurDrawHook {
     /** 正在做变色过渡的 TextView → 动画。同一视图重复触发起新一次时先取消上一次。 */
     private val textColorAnimators = java.util.WeakHashMap<TextView, android.animation.ValueAnimator>()
 
+    /** 正在过渡的 TextView → 目标色。 */
+    private val textColorAnimTargets = java.util.WeakHashMap<TextView, Int>()
+
     /** 注入文字色：颜色不同则做一次短过渡，避免黑↔白硬切。 */
     private fun applyTextColorAnimated(textView: TextView, to: Int) {
+        // 已在向同一目标过渡：不重启，否则系统每次重设原色都会把动画拉回起点（表现为闪）
+        if (textColorAnimators.containsKey(textView) && textColorAnimTargets[textView] == to) return
         val from = textView.currentTextColor
-        if (from == to) return
+        if (from == to) {
+            textColorAnimTargets.remove(textView)
+            return
+        }
         logThrottled("text-color-anim", Log.DEBUG) {
             "text-contrast anim ${Integer.toHexString(from)} → ${Integer.toHexString(to)} ${TEXT_COLOR_ANIM_MS}ms"
         }
@@ -12597,10 +13006,14 @@ object BlurDrawHook {
             }
             anim.addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (textColorAnimators[textView] === animation) textColorAnimators.remove(textView)
+                    if (textColorAnimators[textView] === animation) {
+                        textColorAnimators.remove(textView)
+                        textColorAnimTargets.remove(textView)
+                    }
                 }
             })
             textColorAnimators[textView] = anim
+            textColorAnimTargets[textView] = to
             anim.start()
         } catch (t: Throwable) {
             textContrastResampling = true
@@ -12618,6 +13031,8 @@ object BlurDrawHook {
      *  防自循环：[textContrastResampling] 标志 + 直接调 setTextColor（不递归）。 */
     private fun maybeResampleTextContrast(textView: TextView) {
         if (textContrastResampling) return
+        // 面板运动中不判色：保持当前色，等停稳后的实测亮度再重采样
+        if (!textDecisionSettled()) return
         val entry = textContrastCache[textView] ?: return  // 未登记 → O(1) 快速跳过
         // [2026-08-13 状态栏排除] 状态栏文字绝不参与文字变色（保持系统原样）
         if (TextScopeMatcher.isInStatusBarArea(textView)) {
@@ -12639,21 +13054,29 @@ object BlurDrawHook {
             entry.lastCheckMs = now
             return
         }
+        // 亮度网格与文字位置都没变 ⇒ 判定结果必然相同，无需重算（onDraw 只作变更检测，不做定时轮询）。
+        // 位置容差 1px：布局抖动不触发，真正移动（展开/滚动/动画）必触发。
+        if (entry.snapshotId == brightnessGridGen &&
+            kotlin.math.abs(entry.x - loc[0]) <= 1 && kotlin.math.abs(entry.y - loc[1]) <= 1
+        ) {
+            entry.lastCheckMs = now
+            return
+        }
         val original = entry.originalColor
         // [spec/63 统一注入通道] 统一计算注入色（文字强制白 / heads-up 跟随 / 文字反转取色单一入口）
         val injected = TextColorPolicy.resolveReadableTextColor(
             textView, original,
-            loc[0] + textView.width / 2, loc[1] + textView.height / 2
+            loc[0] + textView.width / 2, loc[1] + textView.height / 2,
+            entry.injectedColor,
         )
         entry.lastCheckMs = now
         if (injected == null) {
             // 不再需要注入（移出玻璃区域 / 相关开关关）→ 仅更新缓存注入色为原色，不强制改回（保持现状语义）
-            val sid = screenSnapshot?.let { System.identityHashCode(it.bitmap) } ?: -1
+            val sid = brightnessGridGen
             textContrastCache[textView] = TextContrastCacheEntry(sid, loc[0], loc[1], original, original, now)
             return
         }
-        val snap = screenSnapshot
-        val snapshotId = snap?.let { System.identityHashCode(it.bitmap) } ?: -1
+        val snapshotId = brightnessGridGen
         textContrastCache[textView] = TextContrastCacheEntry(snapshotId, loc[0], loc[1], original, injected, now)
         if (injected != entry.injectedColor) applyTextColorAnimated(textView, injected)
     }
@@ -12799,10 +13222,10 @@ object BlurDrawHook {
         // [spec/63 统一注入通道] 统一计算注入色（文字强制白 / heads-up 跟随 / 文字反转取色单一入口）
         val injected = TextColorPolicy.resolveReadableTextColor(
             textView, original,
-            loc[0] + textView.width / 2, loc[1] + textView.height / 2
+            loc[0] + textView.width / 2, loc[1] + textView.height / 2,
+            entry?.injectedColor ?: 0,
         ) ?: return
-        val snap = screenSnapshot
-        val snapshotId = snap?.let { System.identityHashCode(it.bitmap) } ?: -1
+        val snapshotId = brightnessGridGen
         if (textContrastCache.size > TEXT_CONTRAST_CACHE_MAX) textContrastCache.clear()
         textContrastCache[textView] = TextContrastCacheEntry(
             snapshotId, loc[0], loc[1], original, injected, SystemClock.uptimeMillis()
@@ -12835,39 +13258,299 @@ object BlurDrawHook {
         }
     }
 
+    /** 一次亮度扫描的结果：整图均值 + 局部网格 + 网格对应的屏幕区域。 */
+    private class BrightnessScan(
+        val avg: Int,
+        val grid: IntArray?,
+        val w: Int,
+        val h: Int,
+        val region: android.graphics.RectF,
+    )
+
+    /** 扫描位图（O(N/16) 步进，getPixels 单次 native 调用）；**只允许在持 [qsPixelBufLock] 时调用**。 */
+    private fun scanBrightnessLocked(bmp: android.graphics.Bitmap, region: android.graphics.RectF): BrightnessScan? {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return null
+        // [doc/spec/105 P2-1] 像素缓冲复用：原每次 `IntArray(w*h)`（720×1584 ≈ 4.56MB）→
+        // 每次快照一次大分配/回收，HeapTaskDaemon 峰值 22% 的直接来源（spec/102 §3.4 F2）。
+        // 按尺寸复用（够大直接用，不够大才重分配）；采样步进与结果完全不变 = 亮度逐值一致。
+        val need = w * h
+        val pixels = qsPixelBuf?.takeIf { it.size >= need }
+            ?: IntArray(need).also { qsPixelBuf = it }
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        var sum = 0L
+        var n = 0
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                sum += luminance(pixels[y * w + x])
+                n++
+                x += 4
+            }
+            y += 4
+        }
+        if (n <= 0) return null
+        return BrightnessScan(
+            avg = (sum / n).toInt(),
+            grid = com.coloros16.liquidglass.engine.BrightnessGrid.build(pixels, w, h),
+            w = w,
+            h = h,
+            region = android.graphics.RectF(region),
+        )
+    }
+
     /** [updateQsBrightness] 的临界区实现；**只允许在持 [qsPixelBufLock] 时调用**。 */
     private fun updateQsBrightnessLocked(bg: ElementBackground?) {
         val bmp = bg?.bitmap ?: run { qsPanelBrightness = -1; return }
+        if (!screenInteractiveNow()) {
+            invalidateBrightnessState()
+            return
+        }
         try {
-            val w = bmp.width
-            val h = bmp.height
-            if (w <= 0 || h <= 0) { qsPanelBrightness = -1; return }
-            // [doc/spec/105 P2-1] 像素缓冲复用：原每次 `IntArray(w*h)`（720×1584 ≈ 4.56MB）→
-            // 每次快照一次大分配/回收，HeapTaskDaemon 峰值 22% 的直接来源（spec/102 §3.4 F2）。
-            // 按尺寸复用（够大直接用，不够大才重分配）；采样步进与结果完全不变 = 亮度逐值一致。
-            val need = w * h
-            val pixels = qsPixelBuf?.takeIf { it.size >= need }
-                ?: IntArray(need).also { qsPixelBuf = it }
-            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-            var sum = 0L
-            var n = 0
-            var y = 0
-            while (y < h) {
-                var x = 0
-                while (x < w) {
-                    sum += luminance(pixels[y * w + x])
-                    n++
-                    x += 4
+            val s = scanBrightnessLocked(bmp, bg.region) ?: run { qsPanelBrightness = -1; return }
+            if (s.avg <= BLACK_FRAME_AVG) {
+                // 亮屏补帧 / 熄屏残帧拍到的是整屏漆黑：不能当背景亮度发布，否则按「亮度 0」判成白字
+                logThrottled("text-contrast-black-frame", Log.DEBUG) {
+                    "text-contrast: 渲染快照黑帧 avg=${s.avg}，保留上次有效采样"
                 }
-                y += 4
+                return
             }
-            qsPanelBrightness = if (n > 0) (sum / n).toInt() else -1
-            brightnessGrid = com.coloros16.liquidglass.engine.BrightnessGrid.build(pixels, w, h)
-            brightnessGridW = w
-            brightnessGridH = h
-            logThrottled("text-contrast-brightness", Log.DEBUG) { "text-contrast: QS panel avg brightness=$qsPanelBrightness (${w}x${h} @step4)" }
+            qsPanelBrightness = s.avg
+            brightnessFresh = true
+            brightnessMeasuredAtMs = SystemClock.uptimeMillis()
+            brightnessGrid = s.grid
+            brightnessGridW = s.w
+            brightnessGridH = s.h
+            brightnessGridRegion = s.region
+            screenLumaMap = buildLumaMapLocked(s)
+            brightnessGridGen++
+            logThrottled("text-contrast-brightness", Log.DEBUG) { "text-contrast: QS panel avg brightness=$qsPanelBrightness (${s.w}x${s.h} @step4)" }
         } catch (t: Throwable) {
             qsPanelBrightness = -1
+        }
+    }
+
+    /**
+     * 面板【可见】亮度：与 [updateQsBrightnessLocked] 同算法，但输入是【含 shade 与系统 scrim 的整屏】
+     * 低分辨率抓图，量到的是用户真正看到的背景（排除 shade 的渲染快照只含未压暗壁纸）。
+     * 面板级取色（头部时钟 / 状态栏图标）用它，元素级文字仍用原始网格（通知卡有自己的浅色叠加层）。
+     */
+    private fun updateVisibleBrightness(bg: ElementBackground?) {
+        val bmp = bg?.bitmap ?: return
+        if (!screenInteractiveNow()) {
+            invalidateBrightnessState()
+            return
+        }
+        synchronized(qsPixelBufLock) {
+            try {
+                val s = scanBrightnessLocked(bmp, bg.region) ?: return
+                if (s.avg <= BLACK_FRAME_AVG) return
+                visiblePanelBrightness = s.avg
+                visibleLumaMap = buildLumaMapLocked(s)
+                brightnessFresh = true
+                visibleFresh = true
+                brightnessMeasuredAtMs = SystemClock.uptimeMillis()
+                logThrottled("visible-brightness", Log.DEBUG) {
+                    "text-contrast: visible panel avg brightness=${s.avg} (${s.w}x${s.h} @step4)"
+                }
+            } catch (t: Throwable) {
+                Lg.e(TAG, "visible-brightness scan failed", t)
+            }
+        }
+    }
+
+    /** 当前亮度数据是否来自本次亮屏后的实测：灭屏即失效，亮屏后等首帧实测再判色。 */
+    @Volatile
+    private var brightnessFresh = false
+
+    /** 可见亮度是否来自本轮面板/横幅活跃期的实测；false 时不得用壁纸亮度顶替。 */
+    @Volatile
+    private var visibleFresh = false
+
+    /** 最近一次成功亮度实测的时刻（uptimeMillis；0 = 从未实测）。 */
+    @Volatile
+    private var brightnessMeasuredAtMs = 0L
+
+    /** 亮屏时刻（uptimeMillis；0 = 开机后尚未收到亮屏广播）。 */
+    @Volatile
+    private var screenOnAtMs = 0L
+
+    /** 亮屏稳定窗：亮屏后这段时间内的画面是黑帧 / 息屏残帧 / 渐显中间态，不得据此判色。 */
+    private const val WAKE_SETTLE_MS = 1000L
+
+    /** 可见亮度补抓的最近请求时刻（事件驱动，无轮询）。 */
+    @Volatile
+    private var visibleRefreshAtMs = 0L
+
+    /** 可见补抓最小间隔：一帧抓屏成本 ~20ms，面板期按需补即可，不必每帧都抓。 */
+    private const val VISIBLE_REFRESH_MIN_GAP_MS = 400L
+
+    /** 可见亮度是否可用于判色（本轮抓过且非黑帧）。 */
+    internal fun visibleBrightnessFresh(): Boolean = visibleFresh && screenInteractiveNow()
+
+    /**
+     * 事件驱动的可见亮度补抓：面板文字要判色，但可见抓图缺失 / 不新鲜时调用。
+     * 单飞 + 400ms 节流，不引入任何定时器；抓完重采样一轮文字色。
+     */
+    internal fun requestVisibleBrightnessRefresh() {
+        val now = SystemClock.uptimeMillis()
+        if (!screenInteractiveNow()) return
+        if (now - visibleRefreshAtMs < VISIBLE_REFRESH_MIN_GAP_MS) return
+        visibleRefreshAtMs = now
+        try {
+            Thread {
+                try {
+                    val visible = captureVisiblePanelSnapshot() ?: return@Thread
+                    try {
+                        updateVisibleBrightness(visible)
+                    } finally {
+                        try { visible.bitmap.recycle() } catch (ignored: Throwable) {}
+                    }
+                    if (textContrastEnabled) mainHandler().post { resampleAllTextContrast() }
+                } catch (t: Throwable) {
+                    Lg.e(TAG, "visible-refresh: capture failed", t)
+                }
+            }.start()
+        } catch (t: Throwable) {
+            Lg.e(TAG, "visible-refresh: spawn failed", t)
+        }
+    }
+
+    /** 灭屏 / 进入 doze：作废全部亮度数据，亮屏后不得拿睡前那份判色。 */
+    private fun invalidateBrightnessState() {
+        brightnessFresh = false
+        visibleFresh = false
+        brightnessMeasuredAtMs = 0L
+        qsPanelBrightness = -1
+        brightnessGrid = null
+        visiblePanelBrightness = -1
+        visibleLumaMap = null
+        screenLumaMap = null
+        // 场景已变：历史黑白判定一并作废，停稳后按首帧实测直接定色
+        com.coloros16.liquidglass.hook.text.TextColorPolicy.resetFlipGuards()
+    }
+
+    /** 只作废含 shade 的可见亮度（面板开合边界用）：渲染快照量的是面板底下那层内容，跨开合仍然有效，
+     *  整份清掉会让面板首帧没有判色数据、只能按系统旧色写黑字，等重新抓图才翻白。 */
+    private fun invalidateVisibleBrightness() {
+        visibleFresh = false
+        visiblePanelBrightness = -1
+        visibleLumaMap = null
+        com.coloros16.liquidglass.hook.text.TextColorPolicy.resetFlipGuards()
+    }
+
+    /** 是否有本次亮屏后的有效实测亮度；无则本轮不注入，保持现有颜色。 */
+    internal fun brightnessFresh(): Boolean = brightnessFresh && screenInteractiveNow()
+
+    /**
+     * 本轮是否具备判色数据：亮屏后实测过，且面板 / 横幅活跃时必须有本轮可见亮度。
+     * 面板活跃却只有壁纸亮度时返回 false —— 壁纸不等于用户看到的合成底色，拿它顶替必翻错。
+     * 面板运动期同样返回 false：拖动 / 回弹 / 翻页时抓到的亮度帧是中间态，据此判色会让整片文字跟着手势来回翻。
+     * 亮屏稳定窗内同样返回 false：亮屏瞬间抓到的是黑帧 / 息屏残帧 / 渐显中间态，据它判色必先翻错一次；
+     * 且实测必须晚于本次亮屏，亮屏前那次扫描的亮度不算数。
+     */
+    internal fun colorDecisionReady(): Boolean {
+        if (isMotionActive) return false
+        if (!colorDataTrusted()) return false
+        if ((isShadeActiveNow() || isHeadsUpHostActive()) && !visibleFresh) return false
+        return true
+    }
+
+    /** 亮度数据本身可信（不含「运动期」与「可见图新鲜」这两条场景门控）。
+     *  面板刚下拉时可见图必然未就绪，此时全局「文字要不要浅色」仍要按手头快照先答，
+     *  交还系统会按它自己的旧值把整面板写成黑字。 */
+    internal fun colorDataTrusted(): Boolean {
+        if (!brightnessFresh || !screenInteractiveNow()) return false
+        val now = SystemClock.uptimeMillis()
+        if (screenOnAtMs != 0L) {
+            if (now - screenOnAtMs < WAKE_SETTLE_MS) {
+                logThrottled("text-wake-settle", Log.DEBUG, 3000L) {
+                    "text-contrast: 判色挂起（亮屏稳定窗内 ${now - screenOnAtMs}ms < $WAKE_SETTLE_MS）"
+                }
+                return false
+            }
+            if (brightnessMeasuredAtMs < screenOnAtMs) {
+                logThrottled("text-wake-stale", Log.DEBUG, 3000L) {
+                    "text-contrast: 判色挂起（亮度实测早于本次亮屏）"
+                }
+                return false
+            }
+        }
+        return true
+    }
+
+    /** 面板是否已停稳（非拖动 / 回弹 / 翻页）；运动期保持当前文字色。 */
+    internal fun textDecisionSettled(): Boolean = !isMotionActive
+
+    /** 下拉面板此刻是否活跃（含收起收尾）：活跃态文字只认可见抓图。 */
+    internal fun shadeActiveNow(): Boolean = isShadeActiveNow()
+
+    /** heads-up 宿主此刻是否活跃。 */
+    internal fun headsUpActiveNow(): Boolean = isHeadsUpHostActive()
+
+    /** 整屏纯黑帧均值上限：抓屏失败 / 屏幕熄灭时整幅为 0，不能拿它当背景亮度判白字。 */
+    private const val BLACK_FRAME_AVG = 1
+
+    /** 逐像素亮度图（1/4 分辨率，值域 0..255 存 Byte，读取时 and 0xFF）。
+     *  数据、尺寸、区域打包成一个不可变对象整体发布：读取端无锁，分开读会拿到新旧混搭。 */
+    private class LumaMap(
+        val data: ByteArray,
+        val w: Int,
+        val h: Int,
+        val region: android.graphics.RectF,
+    )
+
+    /** 含 shade / 系统 scrim 的整屏亮度图（面板活跃时用）。 */
+    @Volatile
+    private var visibleLumaMap: LumaMap? = null
+
+    /** 渲染快照（排除玻璃自身、不含 shade）的整屏亮度图，收起态判元素文字用。 */
+    @Volatile
+    private var screenLumaMap: LumaMap? = null
+
+    /** 由刚扫描的像素缓冲生成逐像素亮度图；**只允许在持 [qsPixelBufLock] 时调用**。 */
+    private fun buildLumaMapLocked(s: BrightnessScan): LumaMap? {
+        val n = s.w * s.h
+        if (n <= 0) return null
+        val src = qsPixelBuf ?: return null
+        if (src.size < n) return null
+        val dst = ByteArray(n)
+        var i = 0
+        while (i < n) {
+            dst[i] = com.coloros16.liquidglass.engine.BrightnessGrid.luminance(src[i]).toByte()
+            i++
+        }
+        return LumaMap(dst, s.w, s.h, s.region)
+    }
+
+    /** 屏幕是否处于交互态（亮屏且非 doze）；拿不到 PowerManager 时按交互态处理（失败不拦注入）。 */
+    internal fun screenInteractive(): Boolean = screenInteractiveNow()
+
+    private fun screenInteractiveNow(): Boolean {
+        val ctx = systemUiContextCache ?: hostWindowContext ?: return true
+        return try {
+            val pm = ctx.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+            pm?.isInteractive ?: true
+        } catch (t: Throwable) {
+            true
+        }
+    }
+
+    /** 可见亮度抓图的降采样比例：只服务取色，分辨率不需要高。 */
+    private const val VISIBLE_BRIGHTNESS_SCALE = 0.25f
+
+    private val NO_CAPTURE_EXCLUDES = emptyArray<SurfaceControl>()
+
+    /** 抓【含 shade 与系统 scrim】的整屏低分辨率快照，仅用于面板可见亮度（不参与玻璃渲染）。 */
+    private fun captureVisiblePanelSnapshot(): ElementBackground? {
+        val dm = android.content.res.Resources.getSystem().displayMetrics
+        val region = RectF(0f, 0f, dm.widthPixels.toFloat(), dm.heightPixels.toFloat())
+        return try {
+            captureElementBackground(null, region, NO_CAPTURE_EXCLUDES, VISIBLE_BRIGHTNESS_SCALE)
+        } catch (t: Throwable) {
+            null
         }
     }
 
@@ -12875,20 +13558,116 @@ object BlurDrawHook {
     @Volatile
     private var brightnessGrid: IntArray? = null
 
+    /** 亮度网格代数：每次重建 +1，供文字取色做「无变化就跳过」的变更检测。 */
+    @Volatile
+    private var brightnessGridGen = 0
+
     @Volatile
     private var brightnessGridW = 0
 
     @Volatile
     private var brightnessGridH = 0
 
+    /** 网格位图在屏幕上覆盖的区域（快照可能是降采样的，尺寸与屏幕不同）。 */
+    @Volatile
+    private var brightnessGridRegion: android.graphics.RectF? = null
+
     /**
      * 屏幕坐标处的局部背景亮度（-1=无快照）：整屏均值会把「暗壁纸上的浅色控制中心」判成暗底，
      * 故按快照网格取该点所在格的均值。查询 O(1)，不额外抓屏。
+     *
+     * 快照常是降采样的（屏 1080x2376 而位图 270x594），网格按位图尺寸分格，
+     * 故须先把屏幕坐标折算到位图坐标系，否则一律越界夹到边缘格，取到的是无关区域的亮度。
+     *
+     * 区域快照（只覆盖一小块）同样要防越界：查询点落在区域外时没有该点的实测数据，
+     * 返回 -1 交给上层回退，不能拿边缘格的亮度冒充。
      */
-    internal fun localBrightnessAt(screenX: Int, screenY: Int): Int =
-        com.coloros16.liquidglass.engine.BrightnessGrid.at(
-            brightnessGrid, screenX, screenY, brightnessGridW, brightnessGridH,
+    internal fun localBrightnessAt(screenX: Int, screenY: Int): Int {
+        val grid = brightnessGrid ?: return -1
+        val w = brightnessGridW
+        val h = brightnessGridH
+        if (w <= 0 || h <= 0) return -1
+        val r = brightnessGridRegion
+        val left = r?.left ?: 0f
+        val top = r?.top ?: 0f
+        val rw = r?.width() ?: 0f
+        val rh = r?.height() ?: 0f
+        if (!com.coloros16.liquidglass.engine.BrightnessGrid.covers(screenX, screenY, left, top, rw, rh)) return -1
+        val c = com.coloros16.liquidglass.engine.BrightnessGrid.toGridCoords(
+            screenX, screenY, left, top, rw, rh, w, h,
         )
+        return com.coloros16.liquidglass.engine.BrightnessGrid.at(grid, c[0], c[1], w, h)
+    }
+
+    /** 面板可见亮度（整屏均值，含 shade 与系统 scrim）；-1 = 尚无可见快照。 */
+    @Volatile
+    internal var visiblePanelBrightness = -1
+
+    /**
+     * 屏幕矩形内的【可见】背景平均亮度（-1 = 无数据）。
+     *
+     * 逐像素亮度图按 1/4 分辨率保留，故量的是文字底下这一块真实像素，
+     * 不是 12×12 网格里那一格（1440 宽屏一格约 120×264 px，跨多行文字 / 多张卡片）。
+     */
+    internal fun visibleBrightnessInRect(left: Int, top: Int, right: Int, bottom: Int): Int =
+        averageLumaInRect(visibleLumaMap, left, top, right, bottom)
+
+    /** 屏幕矩形内的渲染快照平均亮度（-1 = 无数据）；收起态判元素文字用，量的是文字底下真实内容。 */
+    internal fun screenBrightnessInRect(left: Int, top: Int, right: Int, bottom: Int): Int =
+        averageLumaInRect(screenLumaMap, left, top, right, bottom)
+
+    private fun averageLumaInRect(
+        map: LumaMap?,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+    ): Int {
+        if (map == null) return -1
+        val luma = map.data
+        val w = map.w
+        val h = map.h
+        if (w <= 0 || h <= 0) return -1
+        val r = map.region
+        val rw = r.width()
+        val rh = r.height()
+        if (rw <= 0f || rh <= 0f) return -1
+        if (right <= left || bottom <= top) return -1
+        if (!com.coloros16.liquidglass.engine.BrightnessGrid.covers(left, top, r.left, r.top, rw, rh)) return -1
+        val x0 = ((left - r.left) * w / rw).toInt().coerceIn(0, w - 1)
+        val x1 = ((right - r.left) * w / rw).toInt().coerceIn(x0 + 1, w)
+        val y0 = ((top - r.top) * h / rh).toInt().coerceIn(0, h - 1)
+        val y1 = ((bottom - r.top) * h / rh).toInt().coerceIn(y0 + 1, h)
+        var sum = 0L
+        var n = 0
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            val row = y * w
+            while (x < x1) {
+                sum += luma[row + x].toInt() and 0xFF
+                n++
+                x++
+            }
+            y++
+        }
+        if (n <= 0) return -1
+        return (sum / n).toInt()
+    }
+
+    /** 可见快照是否可用（面板 / 横幅活跃且最近一次抓图有效）。收起态不拿旧快照判元素文字。 */
+    internal fun visibleBrightnessAvailable(): Boolean =
+        visiblePanelBrightness >= 0 && (isShadeActiveNow() || isHeadsUpHostActive())
+
+    /**
+     * 屏幕坐标处的【可见】背景亮度（-1 = 无数据）。
+     *
+     * 与 [localBrightnessAt] 的区别只在数据源：这里量的是含 shade / scrim 的整屏抓图，
+     * 即用户真正看到的背景；[localBrightnessAt] 量的是排除 shade 的渲染快照（未压暗壁纸）。
+     * 面板级取色（头部时钟 / 状态栏图标）必须用可见值，否则亮壁纸 + 重压暗时会判成浅底画深色字。
+     */
+    internal fun visibleBrightnessAt(screenX: Int, screenY: Int): Int =
+        visibleBrightnessInRect(screenX - 12, screenY - 12, screenX + 12, screenY + 12)
 
     /** [doc/spec/108 M4] [updateQsBrightnessLocked] 临界区锁对象。
      *  ⚠️ 原 KDoc「并发时各自拿到自己那次的引用，不会写坏别人的缓冲」与代码事实**相反**：
@@ -13113,13 +13892,13 @@ object BlurDrawHook {
     private val motionResetRunnable = Runnable {
         isMotionActive = false
         // [doc/spec/49] 拖动结束补算（读最新快照 @Volatile；全图扫描放 worker 线程）
-        // [doc/spec/108 M4] 改走 runTextContrastScanAsync：原来在这里裸起 Thread，与 textScan worker
+        // [doc/spec/108 M4] 改走 runBrightnessScanAsync：原来在这里裸起 Thread，与 textScan worker
         // 并发写同一份 qsPixelBuf 且**无单飞闸**；复用同一道 CAS 单飞 + updateQsBrightness 的互斥锁。
         // 已有扫描在跑时本次补算跳过（在跑的那次会照常 post resample，效果等价）。
         val bg = screenSnapshot
-        if (textContrastEnabled && bg != null) {
+        if (bg != null) {
             try {
-                runTextContrastScanAsync(bg)
+                runBrightnessScanAsync(bg)
             } catch (t: Throwable) {
                 Lg.e(TAG, "text-contrast: post-motion brightness resample failed", t)
             }
@@ -13190,20 +13969,29 @@ object BlurDrawHook {
      * 内容变化立即抓（previous==null/事件源/onBlurReady/setExpansionHeight）保留，周期性是补充。
      * captureDisplay 在 worker 线程（不阻塞主线程/渲染线程），pending 去重防重复入队。
      * 停止条件：宿主全灭（registeredHostViews 无存活引用）→ 不续跑；模式=静态 → 同上。
+     * 熄屏 / 息屏显示（Dozing）期间不抓屏，只保持 1s 兜底续跑（ACTION_SCREEN_ON 广播立即重排恢复正常速率）。
      */
     private val periodicCaptureRunnable = Runnable {
         periodicCapturePosted = false
         var forceCaptureScene = false
         // C15 面板展开时系统抓屏通道只在少数节点回调（不像 C16 逐帧），靠它刷背景必然掉帧；
-        // 此代改由本循环在展开期满速兜底抓屏。展开标志用事件驱动的 preAgsPanelOpen——
-        // isShadeRenderingNow() 只有 500ms 窗口，间隔一大就会自踩成「展开不算展开」。
+        // 此代改由本循环在展开期满速兜底抓屏。展开真值走事件态（分离分数 / QS / 通知中心），
+        // 抓屏窗口只作未接线时的兜底，避免抓屏间隔一大就自踩成「展开不算展开」。
         val preAgsShadeCapture = posteffectArchProbed == PosteffectArch.PRE_AGSL &&
-            (preAgsPanelOpen || isShadeRenderingNow())
+            (preAgsPanelOpen || isShadeActiveNow())
+        val displayIdle = isDisplayIdleForCapture()
         try {
             if (CapturePolicy.isPeriodicCaptureEnabled()) {
-                // 锁屏跳过：锁屏且无 heads-up 通知、面板未展开 → 无玻璃元素需要刷新，整屏抓屏无意义。
-                // 锁屏 heads-up 通知横幅仍放行（通知玻璃需要背景源）。
-                if (isKeyguardLockedNow() && !isHeadsUpHostActive() && !panelExpansionActive) {
+                // 熄屏 / 息屏显示（Dozing）跳过：屏幕不可交互时无玻璃消费背景源，整屏抓屏纯耗电。
+                // 必须先于 forceCaptureScene 判定——AOD 通知图标宿主可能让 isHeadsUpHostActive 为真，
+                // 走高频续跑（~33ms）会把核吃满。
+                if (displayIdle) {
+                    logThrottled("lg-batt-periodic-display-idle-skip", Log.DEBUG) {
+                        "lg-batt: periodic display-idle skip (screen off / doze)"
+                    }
+                } else if (isKeyguardLockedNow() && !isHeadsUpHostActive() && !panelExpansionActive) {
+                    // 锁屏跳过：锁屏且无 heads-up 通知、面板未展开 → 无玻璃元素需要刷新，整屏抓屏无意义。
+                    // 锁屏 heads-up 通知横幅仍放行（通知玻璃需要背景源）。
                     logThrottled("lg-batt-periodic-lock-skip", Log.DEBUG) { "lg-batt: periodic lock-screen skip" }
                 } else {
                     // 瞬态场景：heads-up 横幅 / 流体云展开卡 / simple-banner / 音量弹窗 活跃期间绕过兜底判定无条件抓屏，
@@ -13217,7 +14005,7 @@ object BlurDrawHook {
                     if (forceCaptureScene) {
                         // 面板自身在渲染时让路（面板有它自己的抓屏通道覆盖），其余一律强制抓；
                         // 区域级抓屏开关开 → 只抓瞬态元素并集 bbox（存独立缓冲），否则整屏
-                        if (!isShadeRenderingNow() || preAgsShadeCapture) {
+                        if (!isShadeActiveNow() || preAgsShadeCapture) {
                             if (CapturePolicy.regionCaptureExperimentalEnabled()) {
                                 triggerRegionCapture()
                                 // 区域抓屏不接管整屏缓冲：整屏仍按模式节奏刷新（即时=每 tick，变化=兜底间隔）
@@ -13238,7 +14026,7 @@ object BlurDrawHook {
                         lastRegionSnapshotFingerprint = 0
                         // 变化/即时模式统一兜底：到点恒抓一次（静止也抓，指纹同帧跳过挡无效帧）。
                         // 面板展开时让路（面板抓屏通道已实时覆盖）；C15 面板通道稀疏，不让路。
-                        if (!isShadeRenderingNow() || preAgsShadeCapture) {
+                        if (!isShadeActiveNow() || preAgsShadeCapture) {
                             CaptureEngine.triggerBackgroundCapture(contentChange = false)
                         }
                     }
@@ -13247,9 +14035,13 @@ object BlurDrawHook {
         } catch (t: Throwable) {
             Lg.e(TAG, "periodic-capture: triggerBackgroundCapture error", t)
         }
-        // 续跑（kickPeriodicCapture 内部检查模式 + 宿主存活）。强制抓场景 / C15 面板展开 → 高频续跑
-        kickPeriodicCapture(forceCaptureScene || preAgsShadeCapture)
+        // 续跑（kickPeriodicCapture 内部检查模式 + 宿主存活）。强制抓场景 / C15 面板展开 → 高频续跑；
+        // 熄屏 / 息屏显示一律走长间隔（否则 33ms 一次空转唤醒）
+        kickPeriodicCapture((forceCaptureScene || preAgsShadeCapture) && !displayIdle)
     }
+
+    /** 熄屏 / 息屏显示续跑间隔（仅作亮屏广播缺失时的恢复兜底；正常由 ACTION_SCREEN_ON 立即重排） */
+    private const val DISPLAY_IDLE_CAPTURE_INTERVAL_MS = 1000L
 
     /** 启动/续跑周期性抓屏（主线程调用；模式=静态 / 宿主全灭 → 不续跑）。改动 ≤1s 生效（每周期重读 Prefs）。 */
     private fun kickPeriodicCapture(highRate: Boolean = false) {
@@ -13268,6 +14060,8 @@ object BlurDrawHook {
         // 即时模式 → 固定 1000/panel_capture_hz（取消 idle-skip，静止也按速抓）；
         // 变化模式 → 兜底间隔（bg_periodic_capture_interval_ms，默认 500ms）。
         val interval = when {
+            // 熄屏 / 息屏显示：长间隔只为等亮屏；ACTION_SCREEN_ON 会立即重排回正常速率
+            isDisplayIdleForCapture() -> DISPLAY_IDLE_CAPTURE_INTERVAL_MS
             highRate -> CapturePolicy.continuousCaptureIntervalMs()
             CapturePolicy.captureMode() == Prefs.BG_CAPTURE_MODE_IMMEDIATE -> {
                 val hz = CapturePolicy.panelCaptureHz().coerceAtLeast(1)
@@ -13356,11 +14150,11 @@ object BlurDrawHook {
         kickElementCaptureWorker()
     }
 
-    /** 渲染选源：区域快照可用于本元素（瞬态标签命中 + 与区域 bbox 相交 + shade 未展开）时返回它，
-     *  否则 null（调用方改走整屏快照）。 */
+    /** 渲染选源：区域快照可用于本元素（瞬态标签命中 + 元素区完全被快照覆盖 + shade 未展开）时返回它，
+     *  否则 null（调用方改走整屏快照）。部分覆盖不得裁剪复用，否则 srcRect 会落到快照外。 */
     private fun regionRenderSourceSnapshot(id: Int, screenRegion: RectF): ElementBackground? {
         if (!CapturePolicy.regionCaptureExperimentalEnabled()) return null
-        if (isShadeRenderingNow()) return null
+        if (isShadeActiveNow()) return null
         val rs = regionSnapshot ?: return null
         if (rs.bitmap.width <= 0 || rs.bitmap.height <= 0 || rs.region.width() <= 0f) return null
         val name = screenRegionMap[id]?.hostViewName ?: return null
@@ -13373,7 +14167,18 @@ object BlurDrawHook {
             else -> false
         }
         if (!active) return null
-        return if (RectF(rs.region).intersect(screenRegion)) rs else null
+        val covered = screenRegion.left >= rs.region.left - REGION_CONTAIN_EPS &&
+            screenRegion.top >= rs.region.top - REGION_CONTAIN_EPS &&
+            screenRegion.right <= rs.region.right + REGION_CONTAIN_EPS &&
+            screenRegion.bottom <= rs.region.bottom + REGION_CONTAIN_EPS
+        if (!covered) {
+            logThrottled("region-reject-bounds", Log.WARN, 1000L) {
+                "resolve: region snapshot not covering id=$id element=$screenRegion " +
+                    "snapRegion=${rs.region} name=$name -> full-screen fallback"
+            }
+            return null
+        }
+        return rs
     }
 
     // [2026-09-17] 追踪器三个间隔读取（trackerMin/IdleIntervalFrames、trackerIdleAfterFrames）与
@@ -13384,6 +14189,53 @@ object BlurDrawHook {
      *  lastValidSfcCaptureMs）→ false。主线程（periodic）读，worker 写。 */
     private fun isShadeRenderingNow(): Boolean =
         SystemClock.uptimeMillis() - lastValidSfcCaptureMs <= CONTINUOUS_CAPTURE_STOP_SFC_STALE_MS
+
+    /** 抓屏新鲜度能否当「面板在渲染」的证据：PRE_AGSL 收起态 shade 窗口仍 attached、sfc 恒 valid，
+     *  该代不可用（用它兜底 = 抓屏自己刷新证据 = 30fps 自锁）。 */
+    private fun shadeRenderingEvidence(): Boolean =
+        posteffectArchProbed != PosteffectArch.PRE_AGSL && isShadeRenderingNow()
+
+    /**
+     * 面板是否展开：事件真值优先，抓屏新鲜度仅在三路真值都未接线时兜底。
+     * 展开高度不参与判定（钳到最小高度基线后收起仍非 0）。
+     */
+    private fun isShadeExpandedNow(): Boolean = PanelExpandedTruth.isExpanded(
+        sepStateKnown = sepStateKnown,
+        sepPanelFraction = sepPanelFraction,
+        panelExpandedKnown = panelExpandedKnown,
+        panelExpandedAuthoritative = panelExpandedAuthoritative,
+        qsExpandedKnown = qsExpandedKnown,
+        qsExpandedAuthoritative = qsExpandedAuthoritative,
+        preAgsPanelOpen = preAgsPanelOpen,
+        fallbackRenderingNow = shadeRenderingEvidence(),
+        eps = SEP_PANEL_OPEN_EPS,
+    )
+
+    /** 展开真值是否已接线：分离分数 / AOSP 权威布尔 / QS 权威布尔任一有过回调。 */
+    private fun shadeExpansionTruthKnown(): Boolean =
+        sepStateKnown || panelExpandedKnown || qsExpandedKnown
+
+    /** 面板此刻可见或收起收尾中：展开真值优先，抓屏新鲜度只在真值全未接线时兜底。
+     *  收起态 shade sfc 在 C15 上仍 valid，抓屏成功会刷新它——无条件并入会自反馈恒真（周期循环 30fps）。 */
+    private fun isShadeActiveNow(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val expanded = isShadeExpandedNow()
+        if (expanded) lastShadeExpandedAtMs = now
+        val truthKnown = shadeExpansionTruthKnown()
+        if (!truthKnown) {
+            logThrottled("lg-shade-active-nowire", Log.DEBUG) {
+                "shade-active: expansion truth unwired, fall back to sfc freshness"
+            }
+        }
+        return PanelExpandedTruth.isActive(
+            expanded = expanded,
+            truthKnown = truthKnown,
+            renderingFresh = shadeRenderingEvidence(),
+            lastExpandedAtMs = lastShadeExpandedAtMs,
+            nowMs = now,
+            tailMs = CONTINUOUS_CAPTURE_STOP_SFC_STALE_MS,
+        )
+    }
 
     // ------------------------------------------------------------ 任务 D：圆角半径解析（问题 10）
 
@@ -13858,6 +14710,84 @@ object BlurDrawHook {
 
     /** [任务 A1] 圆角缓存容量上限（同 lastRenderScreenRegion 512 模式），超限整体清空防内存膨胀。 */
     private const val CORNER_CACHE_MAX = 512
+
+    /** 系统非均匀四角缓存条目（TTL 1s：系统形状设置改动 ≤1s 生效）。 */
+    private data class SystemRadiiCacheEntry(val radii: CornerRadii?, val atMs: Long)
+
+    private val systemRadiiCache = ConcurrentHashMap<Int, SystemRadiiCacheEntry>()
+
+    private const val SYSTEM_RADII_CACHE_MS = 1000L
+
+    /** 四角判定容差 px：小于此差值视为均匀（单半径路径）。 */
+    private const val SYSTEM_RADII_EPS = 0.5f
+
+    /** 读系统 BlurConfig 四角：四个 getter 全可读且非均匀才返回；否则回退 provider 四角。 */
+    private fun resolveSystemCornerRadii(cfg: Any?): CornerRadii? {
+        if (cfg == null) return null
+        val lt = mBlurConfigGetLeftTopCornerRadius
+        val rt = mBlurConfigGetRightTopCornerRadius
+        val rb = mBlurConfigGetRightBottomCornerRadius
+        val lb = mBlurConfigGetLeftBottomCornerRadius
+        if (lt == null || rt == null || rb == null || lb == null) return providerCornerRadii(cfg)
+        val radii = try {
+            CornerRadii(
+                (lt.invoke(cfg) as? Number)?.toFloat() ?: return providerCornerRadii(cfg),
+                (rt.invoke(cfg) as? Number)?.toFloat() ?: return providerCornerRadii(cfg),
+                (rb.invoke(cfg) as? Number)?.toFloat() ?: return providerCornerRadii(cfg),
+                (lb.invoke(cfg) as? Number)?.toFloat() ?: return providerCornerRadii(cfg),
+            )
+        } catch (t: Throwable) {
+            return providerCornerRadii(cfg)
+        }
+        if (radii.maxRadius - radii.minRadius > SYSTEM_RADII_EPS) return radii
+        return providerCornerRadii(cfg)
+    }
+
+    /** provider 兜底：BaseRoundRectPathProvider.getCornerRadii() / RoundRectOutlineProvider.radii（8 值）。 */
+    private fun providerCornerRadii(cfg: Any): CornerRadii? {
+        val pp = try {
+            mBlurConfigGetPathProvider?.invoke(cfg)
+        } catch (t: Throwable) {
+            null
+        } ?: return null
+        val arr = try {
+            when {
+                mBaseRoundRectPathProviderClass?.isInstance(pp) == true ->
+                    mBaseRoundRectGetCornerRadii?.invoke(pp) as? FloatArray
+                mRoundRectOutlineProviderClass?.isInstance(pp) == true ->
+                    mRoundRectOutlineProviderRadiiField?.get(pp) as? FloatArray
+                else -> null
+            }
+        } catch (t: Throwable) {
+            null
+        }
+        if (arr == null || arr.size < 8) return null
+        val radii = CornerRadii(arr[0], arr[2], arr[4], arr[6])
+        return radii.takeIf { it.maxRadius - it.minRadius > SYSTEM_RADII_EPS }
+    }
+
+    /** 注册链按 proxy 读系统四角（TTL 1s；null 也缓存，避免无形状元素每帧反射）。 */
+    private fun resolveSystemCornerRadiiForProxy(proxy: Any?): CornerRadii? {
+        if (proxy == null) return null
+        val key = System.identityHashCode(proxy)
+        val now = SystemClock.uptimeMillis()
+        systemRadiiCache[key]?.let { if (now - it.atMs < SYSTEM_RADII_CACHE_MS) return it.radii }
+        val cfg = try {
+            mViewProxyGetBlurConfig?.invoke(proxy)
+        } catch (t: Throwable) {
+            null
+        }
+        val radii = resolveSystemCornerRadii(cfg)
+        if (systemRadiiCache.size >= CORNER_CACHE_MAX) systemRadiiCache.clear()
+        systemRadiiCache[key] = SystemRadiiCacheEntry(radii, now)
+        return radii
+    }
+
+    /** 注册期刷新系统四角：新 entry 与稳态存活的旧 entry 同步（region/bounds 未变时不换 entry）。 */
+    private fun applySystemCornerRadii(entry: RegionEntry, previous: RegionEntry?, radii: CornerRadii?) {
+        entry.systemCornerRadii = radii
+        if (previous != null && previous !== entry) previous.systemCornerRadii = radii
+    }
 
     /**
      * [spec/18 圆角过渡区深挖修正 + 方角根因修复] CONIC 本体判定，两个来源（任一命中即 CONIC）：
@@ -14629,10 +15559,11 @@ object BlurDrawHook {
             logThrottled("c15-map-bad-$id", Log.DEBUG) { "c15-map: skip bad rect id=$id rect=$region" }
             return
         }
-        val corner = preAgsPathCornerRadius(drawable)
+        val pathRadii = preAgsPathRadii(drawable)
+        val corner = pathRadii?.maxRadius?.takeIf { it > 0f }
             ?: (minOf(bounds.width(), bounds.height()) * 0.16f)
         if (screenRegionMap.size > 1024) screenRegionMap.clear()
-        screenRegionMap[id] = RegionEntry(
+        val entry = RegionEntry(
             region = region,
             autoBounds = Rect(bounds),
             hostViewName = hostName,
@@ -14640,7 +15571,10 @@ object BlurDrawHook {
             cornerRadiusSource = "preAgsCanvas",
             hostViewRef = hostRef,
             sourceTag = "preAgsCanvas",
+            unifiedScope = host != null && isUnifiedCornerScope(host, drawable, "preAgs"),
         )
+        entry.systemCornerRadii = pathRadii?.takeIf { it.maxRadius - it.minRadius > 0.5f }
+        screenRegionMap[id] = entry
         logThrottled("c15-map-$id", Log.INFO, 1000L) {
             "c15-map: id=$id via=$via host=$hostName region=$region bounds=$bounds identity=$matrixIdentity m=[${canvasMatrix.toShortString()}]"
         }
@@ -14671,8 +15605,8 @@ object BlurDrawHook {
         return null
     }
 
-    /** C15 圆角真值：drawable.pathProvider → BaseRoundRectPathProvider.getCornerRadii() 四角最大值。 */
-    private fun preAgsPathCornerRadius(drawable: Any): Float? {
+    /** C15 圆角真值：drawable.pathProvider → BaseRoundRectPathProvider.getCornerRadii() 四角。 */
+    private fun preAgsPathRadii(drawable: Any): CornerRadii? {
         val field = mPreAgsPathProviderField ?: return null
         val getRadii = mPreAgsGetCornerRadii ?: return null
         val provider = try {
@@ -14681,13 +15615,13 @@ object BlurDrawHook {
             return null
         } ?: return null
         if (!getRadii.declaringClass.isInstance(provider)) return null
-        val radii = try {
+        val arr = try {
             getRadii.invoke(provider) as? FloatArray
         } catch (t: Throwable) {
             null
         } ?: return null
-        val r = radii.maxOrNull() ?: 0f
-        return r.takeIf { it > 0f }
+        if (arr.size < 8) return null
+        return CornerRadii(arr[0], arr[2], arr[4], arr[6])
     }
 
     // ------------------------------------------------------------ C15 详情弹窗（WiFi/蓝牙）玻璃 ------------------------------------------------------------
@@ -15410,6 +16344,8 @@ object BlurDrawHook {
         val cornerIsConic: Boolean,
         val cornerWeight: Float,
         val cornerRadius: Float,
+        /** 四角独立圆角（px，TL/TR/BR/BL）；null = 未启用，走 [cornerRadius] 单半径。 */
+        val cornerRadii: CornerRadii?,
         val cornerConicBlend: Float,
         val params: LiquidGlassShader.Params,
         val isElementSource: Boolean,
@@ -15991,11 +16927,13 @@ object BlurDrawHook {
             val geo = computeRealGeometry(bounds, entry, screenRegionShape)
             val viewport = geo.viewport
             val ownCornerRadius = if (entry.cornerRadius > 0f) entry.cornerRadius else 0f
-            // [doc/spec/101 统一界面圆角] 作用域内 + 开关开 → 按规则重算本体圆角：
-            //   min(max(统一半径, 基准圆角), min(w,h)/2)（圆形/药丸不被压扁，见 Prefs.unifiedCornerRadius）。
-            // 基准 = 按类圆角覆盖命中值，未命中回落实测值；开关关 / 不在作用域 → 基准值原样透传。
+            // [doc/spec/101 圆角覆盖] 作用域内 + 独立开关开 → 四角模式优先（四角写穿与渲染同源），
+            // 否则系统非均匀四角优先，最后按类圆角覆盖命中值 / 实测基准。
             // 只改 r：CONIC 标志与权重原样透传（白名单内通知卡是 CONIC，shader 仍按 1.5×r 画 CONIC 角）。
-            val cornerRadius = resolveUnifiedCornerRadius(entry, ownCornerRadius, id, viewport.width(), viewport.height())
+            val cornerRadii = resolveCornerRadii(entry, viewport.width(), viewport.height())
+                ?: entry.systemCornerRadii
+            val cornerRadius = cornerRadii?.minRadius
+                ?: resolveCornerBaseRadius(ownCornerRadius, id, viewport.width(), viewport.height())
             // 掩码圆角与本体同源：off>0 恒取渲染 resolve 输出（与 uCornerRadius 同一份，不旁路注册 raw）；
             // off=0 走 entry.maskCornerRadius（非 swipe 恒 0 → 直角全视口兜底）。
             val effMaskCornerRadius = if (geo.offsetX > 0f || geo.offsetY > 0f) {
@@ -16012,13 +16950,13 @@ object BlurDrawHook {
             } else if (isMaskRedundant(geo, entry, effMaskCornerRadius, cornerRadius)) 0f else effMaskCornerRadius
             // [2026-08-13 用户决定·角形状恒 CONIC] 本体角 CONIC 分支恒保持，cornerConicBlend 恒 1
             //（shader 恒 CONIC，对齐系统 spec/12）。非 CONIC 元素（uCornerIsConic=0）blend 忽略。
-            val effectiveCornerIsConic = entry.cornerIsConic
+            val effectiveCornerIsConic = entry.cornerIsConic && cornerRadii == null
             val cornerConicBlend = if (effectiveCornerIsConic) this.cornerConicBlend else 1f
             // [用户补充 2026-08-13] buildParams（材质参数 14 项 Prefs 派生：vibrancy/falloff/refraction/
             // highlight/depth/dispersion 等）一并后台算；readMaterialParams 1s 节流缓存 @Volatile 线程安全。
             val params = buildParams(
                 viewport.width(), viewport.height(), cornerRadius, effectiveCornerIsConic,
-                entry.cornerWeight, elementId = id,
+                entry.cornerWeight, elementId = id, cornerRadii = cornerRadii,
             )
             return ComputedGeometry(
                 bounds = Rect(bounds),
@@ -16032,6 +16970,7 @@ object BlurDrawHook {
                 cornerIsConic = effectiveCornerIsConic,
                 cornerWeight = entry.cornerWeight,
                 cornerRadius = cornerRadius,
+                cornerRadii = cornerRadii,
                 cornerConicBlend = cornerConicBlend,
                 params = params,
                 isElementSource = true,  // 整屏快照源恒 true（doc/spec/07 + 2026-08-13 组合方案）
@@ -16162,11 +17101,13 @@ object BlurDrawHook {
         val renderSource = resolveRenderSource(id, liveRegion) ?: return null
         val srcRect = renderSource.srcRect
         val source = renderSource.source
-        // [doc/spec/101 统一界面圆角] 与 computeGeometry 同一条规则：首帧构建路径也必须用统一后的
-        // 半径，否则首帧显示元素自身圆角、约 1s 后 geometryCache 重算才切到统一值 = 肉眼可见的跳变。
+        // [doc/spec/101 圆角覆盖] 与 computeGeometry 同一条规则：首帧构建路径也必须用覆盖后的
+        // 半径，否则首帧显示元素自身圆角、约 1s 后 geometryCache 重算才切到覆盖值 = 肉眼可见的跳变。
         // 按类圆角覆盖同理在本出口生效（首帧与后续帧同值，不闪变）。
-        val regionCornerRadius = resolveUnifiedCornerRadius(
-            entry, if (entry.cornerRadius > 0f) entry.cornerRadius else 0f,
+        val cornerRadii = resolveCornerRadii(entry, viewport.width(), viewport.height())
+            ?: entry.systemCornerRadii
+        val regionCornerRadius = cornerRadii?.minRadius ?: resolveCornerBaseRadius(
+            if (entry.cornerRadius > 0f) entry.cornerRadius else 0f,
             id, viewport.width(), viewport.height(),
         )
         // 掩码圆角与本体同源：off>0 恒取渲染 resolve 输出（与 uCornerRadius 同一份，不旁路注册 raw）；
@@ -16186,7 +17127,7 @@ object BlurDrawHook {
         } else if (isMaskRedundant(geo, entry, effMaskCornerRadius, regionCornerRadius)) 0f else effMaskCornerRadius
         // [2026-08-13 用户决定·角形状恒 CONIC] 本体角 CONIC 分支恒保持，cornerConicBlend 恒 1
         //（shader 恒 CONIC；滑动降级 + 过渡动画已废弃——两种角切换 = 边缘闪根因，只保留一种即不闪）
-        val effectiveCornerIsConic = entry.cornerIsConic
+        val effectiveCornerIsConic = entry.cornerIsConic && cornerRadii == null
         val cornerConicBlend = if (effectiveCornerIsConic) this.cornerConicBlend else 1f
         val region = RenderRegion(
             id = id,
@@ -16215,14 +17156,15 @@ object BlurDrawHook {
         // 常态坐标核对用 Log.d 级 map: updated / 节流的 coord: refresh
         // [2026-08-13 用户要求·关闭日志选项] moduleLogEnabled=false 时连状态跟踪一并跳过（日志纯诊断用）
         if (moduleLogEnabled) {
-            val coordKey = "src=${region.srcRect} vp=$viewport"
+            val coordKey = "src=${region.srcRect} vp=$viewport kind=${renderSource.sourceKind}"
             if (lastCoordRenderKey[region.id] != coordKey) {
                 lastCoordRenderKey[region.id] = coordKey
                 logThrottled("coord-render-${region.id}", Log.INFO) {
                     "coord: render drawable=${drawable.javaClass.simpleName} id=${region.id} " +
                         "view=${region.hostViewName} bounds=$bounds region=${region.screenRegion} " +
                         "srcRect=${region.srcRect} source=${source.width}x${source.height} " +
-                        "elementSource=${renderSource.isElementSource} viewport=$viewport"
+                        "elementSource=${renderSource.isElementSource} srcKind=${renderSource.sourceKind} " +
+                        "viewport=$viewport"
                 }
             }
             // [任务 D/问题 10] 圆角半径来源只在变化/首次打（替代硬编码 28）
@@ -16238,7 +17180,10 @@ object BlurDrawHook {
         // uViewport 必须与 shader coord 空间一致（main 里 halfSize=uViewport×0.5），用元素自身尺寸
         // [任务 D] uCornerRadius = RegionEntry 真实圆角（反射 BlurConfig / 启发式），替代硬编码 28；
         // [spec/18 修正] CONIC 本体（通知卡/custom 卡/seekbar）→ uCornerIsConic/uCornerWeight
-        val params = buildParams(viewport.width(), viewport.height(), region.cornerRadius, effectiveCornerIsConic, region.cornerWeight, elementId = id)
+        val params = buildParams(
+            viewport.width(), viewport.height(), region.cornerRadius, effectiveCornerIsConic,
+            region.cornerWeight, elementId = id, cornerRadii = cornerRadii,
+        )
         val bindBitmap = source
         val bindSrcRect = srcRect
         val sourceShader = LiquidGlassShader.createSourceBitmapShader(bindBitmap)
@@ -16340,8 +17285,17 @@ object BlurDrawHook {
      */
     private fun resolveRenderSource(id: Int, screenRegion: RectF): RenderSource? {
         // 区域模式命中（瞬态元素 + 区域快照覆盖）→ 采样区域快照；否则整屏快照（srcRect 折算公式一致）
-        val snap = regionRenderSourceSnapshot(id, screenRegion) ?: requestScreenSnapshotAsync()
+        val regionSnap = regionRenderSourceSnapshot(id, screenRegion)
+        val snap = regionSnap ?: requestScreenSnapshotAsync()
+        val sourceKind = if (regionSnap != null) "region" else "full"
         if (snap != null && snap.bitmap.width > 0 && snap.bitmap.height > 0 && snap.region.width() > 0f) {
+            if (lastSrcKindById.size >= 128) lastSrcKindById.clear()
+            if (lastSrcKindById.put(id, sourceKind) != sourceKind) {
+                logThrottled("resolve-src-kind", Log.INFO) {
+                    "resolve: srcKind=$sourceKind id=$id view=${screenRegionMap[id]?.hostViewName} " +
+                        "snapRegion=${snap.region} element=$screenRegion"
+                }
+            }
             // srcRect = 元素当前区域折算到快照坐标（按降采样比例缩放，坐标空间一致不错位）
             val scaleX = snap.bitmap.width.toFloat() / snap.region.width()
             val scaleY = snap.bitmap.height.toFloat() / snap.region.height()
@@ -16383,7 +17337,10 @@ object BlurDrawHook {
                             "lastGood=${lastGood.srcRect} age=${age}ms" +
                             (if (age > SRC_RECT_FALLBACK_MAX_AGE_MS) " (stale-used)" else "")
                     }
-                    return RenderSource(snap.bitmap, RectF(lastGood.srcRect), isElementSource = true)
+                    return RenderSource(
+                        snap.bitmap, RectF(lastGood.srcRect),
+                        isElementSource = true, sourceKind = sourceKind,
+                    )
                 }
                 // 兜底：登记 entry.region 折算（与 resolve 同为 getLocationOnScreen 同源；登记帧自洽）
                 val entryRegion = screenRegionMap[id]?.region
@@ -16401,7 +17358,10 @@ object BlurDrawHook {
                             "resolve: srcRect collapsed -> entry-fallback id=$id region=$screenRegion " +
                                 "entry=$entryRegion srcRect=($eLeft,$eTop,$eRight,$eBottom)"
                         }
-                        return RenderSource(snap.bitmap, RectF(eLeft, eTop, eRight, eBottom), isElementSource = true)
+                        return RenderSource(
+                            snap.bitmap, RectF(eLeft, eTop, eRight, eBottom),
+                            isElementSource = true, sourceKind = sourceKind,
+                        )
                     }
                 }
                 logThrottled("seedling-src-collapse", Log.WARN, 1000L) {
@@ -16418,7 +17378,10 @@ object BlurDrawHook {
             )
             if (lastGoodSrcRectById.size > 128) lastGoodSrcRectById.clear()
             // MetaBall 扩张/动画中 region 可能含屏外负偏移 → srcRect 可能越界；AGSL BitmapShader CLAMP 兜底
-            return RenderSource(snap.bitmap, srcRect, isElementSource = true)
+            return RenderSource(
+                snap.bitmap, srcRect,
+                isElementSource = true, sourceKind = sourceKind,
+            )
         }
         return null
     }
@@ -17070,6 +18033,7 @@ object BlurDrawHook {
         cornerIsConic: Boolean = false,
         cornerWeight: Float = DEFAULT_CORNER_WEIGHT,
         elementId: Int = 0,
+        cornerRadii: CornerRadii? = null,
     ): LiquidGlassShader.Params {
         val def = LiquidGlassShader.Params(viewportWidth = width, viewportHeight = height)
         return try {
@@ -17136,6 +18100,7 @@ object BlurDrawHook {
                 surfacePolish = pick(Prefs.KEY_HIGHLIGHT_ENHANCE, m.highlightEnhance) > 0.5f,
                 edgeStroke = pick(Prefs.KEY_EDGE_STROKE, m.edgeStroke).coerceIn(0f, 1f),
                 edgeStrokeWidth = pick(Prefs.KEY_EDGE_STROKE_WIDTH, m.edgeStrokeWidth).coerceIn(0f, 8f),
+                cornerRadii = cornerRadii,
             )
         } catch (t: Throwable) {
             Lg.e(TAG, "buildParams: prefs float read failed, use defaults", t)
@@ -17237,7 +18202,7 @@ object BlurDrawHook {
      * [resolveShadeSfcOrFallback] 兜底）+ 排除逻辑（captureElementBackground 内 exclude shade + heads-up sfc）。
      *
      * 文字亮度/重采样（updateQsBrightness/resampleAllTextContrast，540×1200 IntArray 2.6MB 全图扫描）
-     * 由 [runTextContrastScanAsync] 后台单飞完成（worker 抓屏时不内联做，防卡）。
+     * 由 [runBrightnessScanAsync] 后台单飞完成（worker 抓屏时不内联做，防卡）。
      */
     private fun triggerBackgroundCaptureOnMainThread() {
         // 省电开启 → 首帧也不抓（玻璃已关）
@@ -17608,6 +18573,8 @@ object BlurDrawHook {
                     while (true) {
                         // 面板收起（setExpansionHeight<=0）→ 停止（零后台耗电）
                         if (!panelExpansionActive) {
+                            // 收起起点标记：isShadeActiveNow 的收尾窗从这里起算（采样粒度不够，靠事件补）
+                            lastShadeExpandedAtMs = SystemClock.uptimeMillis()
                             Lg.i(TAG, "bg-element: panel collapsed, continuous capture stopped")
                             break
                         }
@@ -17710,7 +18677,7 @@ object BlurDrawHook {
      *    连续失败达 [bgCaptureRetryLimit] 才走冷却，非 320ms 长 sleep）；capture 失败 →
      *    [handleElementCaptureFailure]（快速重试 + 冷却，冷却 [ELEMENT_CAPTURE_COOLDOWN_MS] 已缩短至 1s）。
      *  - **文字亮度/重采样**（updateQsBrightness 2.6MB 全图扫描）：同步做会卡 → 拆后台单飞
-     *    [runTextContrastScanAsync]（不阻塞抓屏线程/主线程/渲染；拖动期 isMotionActive 跳过，spec/49 C 保留）。
+     *    [runBrightnessScanAsync]（不阻塞抓屏线程/主线程/渲染；拖动期 isMotionActive 跳过，spec/49 C 保留）。
      */
     private fun captureSnapshotImmediate(source: String, regionMode: Boolean = false) {
         // [spec/85 省电模式] 省电开启 → 真正的 captureDisplay 也不执行（省电下玻璃已关，零抓屏）
@@ -17816,9 +18783,9 @@ object BlurDrawHook {
             staticBootstrapFailures = 0
             lastValidSfcCaptureElapsedMs = android.os.SystemClock.elapsedRealtime()
             if (mainThreadSync) diagFirstLog("snapshot-replace", " source=$source")
-            if (textContrastEnabled && !isMotionActive) {
-                runTextContrastScanAsync(bg)
-            }
+            // 亮度网格不只服务文字反色（三合一取色 / 描边明暗也要读），故整屏快照一律更新；
+            // 文字重采样仍由 textContrastEnabled 在扫描线程内决定
+            if (!isMotionActive) runBrightnessScanAsync(bg)
             val exclTag = if (shade?.isValid == true) "excl shade" else "force full"
             logThrottled("snapshot-captured", Log.INFO) { "bg-element: snapshot captured ${bg.bitmap.width}x${bg.bitmap.height} region=${bg.region.toShortString()} ($exclTag, source=$source)" }
             if (mainThreadSync) {
@@ -17894,14 +18861,27 @@ object BlurDrawHook {
     /** [2026-08-14 spec/56] 快照就绪后的文字亮度全图扫描拆后台单飞执行（原 worker 内联：
      *  updateQsBrightness 2.6MB getPixels + resampleAllTextContrast）。主线程直接抓屏时同步做会卡 ANR；
      *  单飞防并发扫描。 */
-    private fun runTextContrastScanAsync(bg: ElementBackground) {
+    private fun runBrightnessScanAsync(bg: ElementBackground) {
         // [doc/spec/108 M4] CAS 单飞：check-then-set 在「worker + motionReset 补算」两路并发时会双双通过
         if (!textScanRunning.compareAndSet(false, true)) return
         try {
             Thread {
                 try {
+                    // 面板可见亮度：同一轮里额外抓一张【含 shade / 系统 scrim】的低分辨率整屏图，
+                    // 量用户真正看到的背景（渲染快照排除了 shade，只有未压暗壁纸）。
+                    // 只在面板 / 横幅活跃时抓，收起态不花这笔抓屏。
+                    if (isShadeActiveNow() || isHeadsUpHostActive()) {
+                        val visible = captureVisiblePanelSnapshot()
+                        if (visible != null) {
+                            try {
+                                updateVisibleBrightness(visible)
+                            } finally {
+                                try { visible.bitmap.recycle() } catch (ignored: Throwable) {}
+                            }
+                        }
+                    }
                     updateQsBrightness(bg)
-                    mainHandler().post { resampleAllTextContrast() }
+                    if (textContrastEnabled) mainHandler().post { resampleAllTextContrast() }
                 } catch (t: Throwable) {
                     Lg.e(TAG, "bg-element: text contrast scan failed", t)
                 } finally {
@@ -18148,6 +19128,7 @@ object BlurDrawHook {
         if (headsUpActiveHost?.get()?.rootView === rootView) return true
         if (cardBackgroundActiveHost?.get()?.rootView === rootView) return true
         if (capsuleGlassHost?.get()?.rootView === rootView) return true
+        if (SeedlingIslandWindow.islandRootView() === rootView) return true
         // 音量弹窗：宿主还在窗口树上就排除（生命周期由 dismissH/attach 登记管理）；
         // 1.5s 活跃窗只兜「宿主没走 dismissH 且已 detach」的残留引用
         val volumeHost = volumeGlassHost?.get()
@@ -18367,6 +19348,67 @@ object BlurDrawHook {
         logThrottled("volume-sfc", Log.INFO) {
             "volume-sfc: resolve $result via=$via" + (reason?.let { " reason=$it" } ?: "")
         }
+    }
+
+    /**
+     * 解析岛自绘窗口根 SurfaceControl（供 [collectExcludes] 排除）：
+     * 岛窗 type=2017 是模块自己的独立窗口，不属系统任何宿主，漏排会把正在自绘的玻璃拍进快照。
+     * 根 View 换实例（窗口重建）即清缓存；双通道取 sfc：先方法反射，失败再直读
+     * ViewRootImpl.mSurfaceControl 字段。
+     */
+    @Synchronized
+    private fun resolveIslandSfc(): SurfaceControl? {
+        val root = SeedlingIslandWindow.islandRootView()
+        if (root !== islandSfcRoot) {
+            islandSfcRoot = root
+            islandSfcCache = null
+            islandSfcMissAt = 0L
+        }
+        islandSfcCache?.let { if (it.isValid) return it }
+        if (root == null || !root.isAttachedToWindow) {
+            islandSfcCache = null
+            return null
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now < islandSfcMissAt) return null
+        val viaReflect = try {
+            reflectViewRootSurfaceControl(root)
+        } catch (t: Throwable) {
+            null
+        }
+        if (viaReflect != null && viaReflect.isValid) {
+            islandSfcCache = viaReflect
+            islandSfcMissAt = 0L
+            logIslandSfc("ok", "reflect")
+            return viaReflect
+        }
+        val vri = try {
+            var m1 = mGetViewRootImpl
+            if (m1 == null) {
+                m1 = View::class.java.getMethod("getViewRootImpl")
+                mGetViewRootImpl = m1
+            }
+            m1.invoke(root)
+        } catch (t: Throwable) {
+            null
+        }
+        if (vri != null) {
+            val viaField = fieldViewRootSurfaceControl(vri)
+            if (viaField != null && viaField.isValid) {
+                islandSfcCache = viaField
+                islandSfcMissAt = 0L
+                logIslandSfc("ok", "field")
+                return viaField
+            }
+        }
+        islandSfcMissAt = now + ISLAND_SFC_NEG_CACHE_MS
+        logIslandSfc("false", if (vri == null) "no-vri" else "both-channels-failed")
+        return null
+    }
+
+    /** island-sfc 解析诊断（每 key 每 2s 最多一条，Lg.i 受模块日志门控）。 */
+    private fun logIslandSfc(result: String, via: String) {
+        logThrottled("island-sfc", Log.INFO) { "island-sfc: resolve $result via=$via" }
     }
 
     /**
@@ -18760,6 +19802,7 @@ object BlurDrawHook {
      * heads-up = HeadsUpLayout，type 2017），两者分开解析。
      * [2026-08-15] 再追加 Simple Banner 窗口根 / 流体云展开大卡窗口根。
      * 再追加音量弹窗窗口根（[resolveVolumeWindowSfc]，弹窗在屏期间排除防自采样）。
+     * 另追加岛自绘窗口根（[resolveIslandSfc]）：type=2017 是模块自己的玻璃窗口，漏排会拍进自采样。
      */
     private fun collectExcludes(shade: SurfaceControl?): ArrayList<SurfaceControl> {
         val excludes = ArrayList<SurfaceControl>(2)
@@ -18786,6 +19829,14 @@ object BlurDrawHook {
                     resolveCardBackgroundSfc()
                 } catch (t: Throwable) {
                     Lg.e(TAG, "bg-element: resolve seedling-cardview sfc failed", t)
+                    null
+                }
+            }),
+            ExcludeSpec(id = "island", dedupe = true, resolve = {
+                try {
+                    resolveIslandSfc()
+                } catch (t: Throwable) {
+                    Lg.e(TAG, "bg-element: resolve island sfc failed", t)
                     null
                 }
             }),
@@ -18853,18 +19904,19 @@ object BlurDrawHook {
         val hu = resolved["hu"]
         val banner = resolved["banner"]
         val card = resolved["card"]
+        val island = resolved["island"]
         val vol = resolved["vol"]
         val menu = resolved["menu"]
         val menuPopup = resolved["menuPopup"]
         if (EngineLog.fullLogEnabled()) {
-            EngineLog.log("Excludes", "resolve shade=${exclName(shade)} hu=${exclName(hu, headsUpActiveHost?.get())} banner=${exclName(banner, simpleBannerActiveHost?.get())} card=${exclName(card, cardBackgroundActiveHost?.get())} statusbar=${exclName(resolved["statusbar"], capsuleGlassHost?.get())} vol=${exclName(vol, volumeGlassHost?.get())} menu=${exclName(menu)} menuPopup=${exclName(menuPopup, menuBridgeHost?.get())} n=${excludes.size}")
+            EngineLog.log("Excludes", "resolve shade=${exclName(shade)} hu=${exclName(hu, headsUpActiveHost?.get())} banner=${exclName(banner, simpleBannerActiveHost?.get())} card=${exclName(card, cardBackgroundActiveHost?.get())} island=${exclName(island, SeedlingIslandWindow.islandRootView())} statusbar=${exclName(resolved["statusbar"], capsuleGlassHost?.get())} vol=${exclName(vol, volumeGlassHost?.get())} menu=${exclName(menu)} menuPopup=${exclName(menuPopup, menuBridgeHost?.get())} n=${excludes.size}")
         }
         // 诊断日志（模块日志开关 + 节流）：一眼分辨两类根因——
         // 「解析不到」（banner=null / n 偏小）vs 「解析到了但 SF 不认 setExcludeLayers」（n≥1 仍叠加）。
         logThrottled("excludes", Log.DEBUG) {
             "bg-element: excludes n=${excludes.size} " +
                 "[shade=${exclName(shade)}, hu=${exclName(hu, headsUpActiveHost?.get())}, banner=${exclName(banner, simpleBannerActiveHost?.get())}, " +
-                "card=${exclName(card, cardBackgroundActiveHost?.get())}, statusbar=${exclName(resolved["statusbar"], capsuleGlassHost?.get())}, vol=${exclName(vol, volumeGlassHost?.get())}, " +
+                "card=${exclName(card, cardBackgroundActiveHost?.get())}, island=${exclName(island, SeedlingIslandWindow.islandRootView())}, statusbar=${exclName(resolved["statusbar"], capsuleGlassHost?.get())}, vol=${exclName(vol, volumeGlassHost?.get())}, " +
                 "menu=${exclName(menu)}, menuPopup=${exclName(menuPopup, menuBridgeHost?.get())}]"
         }
         return excludes
@@ -18903,7 +19955,12 @@ object BlurDrawHook {
      *    零 WMS Binder、零 `WindowManager: captureDisplay` 记账日志。
      * 2. 兜底：反射 `IWindowManager.captureDisplay`（旧路径，通道未就绪/解析失败时用）。
      */
-    private fun captureElementBackground(shade: SurfaceControl?, region: RectF): ElementBackground? {
+    private fun captureElementBackground(
+        shade: SurfaceControl?,
+        region: RectF,
+        excludesOverride: Array<SurfaceControl>? = null,
+        scaleOverride: Float? = null,
+    ): ElementBackground? {
         // sourceCrop 必须落在显示范围内（MetaBall 扩张/动画中 region 可能含屏外边缘），clamp 兜底
         val dm = android.content.res.Resources.getSystem().displayMetrics
         val maxW = dm.widthPixels.coerceAtLeast(1)
@@ -18926,8 +19983,8 @@ object BlurDrawHook {
             // 新路径零 WMS Binder、零记账日志；**不注入任何进程**（第一版注入 system_server
             // 导致显示管线卡死，教训见 DisplayRootChannel 头部）。
             // 任何失败返回 null → 自动落到下面的旧路径（兜底铁律）。
-            val newScale = CapturePolicy.bgCaptureScale()
-            val newExcludes = collectExcludes(shade)
+            val newScale = scaleOverride ?: CapturePolicy.bgCaptureScale()
+            val newExcludes: List<SurfaceControl> = excludesOverride?.toList() ?: collectExcludes(shade)
             val viaToken = DisplayRootChannel.captureViaDisplayToken(
                 systemUiContext(), crop, newScale, newExcludes.toTypedArray()
             )
@@ -18969,10 +20026,10 @@ object BlurDrawHook {
                     // [doc/spec/49 回退 2026-08-13] 拖动期不再强制 0.25 降采样：运动时保持配置清晰度
                     // （快照分辨率减半=运动变糊根因）。拖动期降载只保留跳过 QS 亮度全图扫描 + 文字重采样
                     // （见 runElementCaptureWorker / motionResetRunnable），不再降低抓屏分辨率。
-                    val scale = CapturePolicy.bgCaptureScale()
+                    val scale = scaleOverride ?: CapturePolicy.bgCaptureScale()
                     builderCls.getMethod("setSourceCrop", Rect::class.java).invoke(builder, crop)
                     // 排除数组（防玻璃自采样）。抽成函数：新路径（spec/82 display 根层抓屏）共用同一份。
-                    val excludes = collectExcludes(shade)
+                    val excludes: List<SurfaceControl> = excludesOverride?.toList() ?: collectExcludes(shade)
                     builderCls.getMethod("setExcludeLayers", Array<SurfaceControl>::class.java)
                         .invoke(builder, excludes.toTypedArray())
                     builderCls.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, scale)

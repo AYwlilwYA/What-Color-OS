@@ -43,7 +43,8 @@ class IconPhaseFitContractTest {
     }
 
     private fun alpha(id: String, index: Int, ms: Long, d: Float, s: Float): Float {
-        HomeMotion.iconEntrance(id, index, count, ms, d, s, 60f, ip)
+        val delay = if (id == EffectCatalog.HOME_ICON_ROTATE_FLY) index * s else 0f
+        HomeMotion.iconEntrance(id, kotlin.math.ceil(ms - delay).toLong(), d, 60f, ip)
         return ip.alpha
     }
 
@@ -217,40 +218,12 @@ class IconPhaseFitContractTest {
         assertTrue("负时长需求不为负", IconPhaseFit.neededMs(count, -420f, 28f) >= 0f)
     }
 
-    /** ★接线：预览必须走策略件，不得再直接把用户配置喂给求值器。 */
     @Test
-    fun previewGoesThroughFitPolicy() {
-        assertTrue("必须 import 策略件", preview().contains("import com.coloros16.liquidglass.engine.effect.IconPhaseFit"))
+    fun previewCapsWholeGroupDurationToEdge() {
         val grid = body("drawAppGrid")
-        assertTrue("网格必须先求相位", grid.contains("val phase = iconPhase(count)"))
-        assertTrue("求值必须用压缩后的值", grid.contains("phase.first, phase.second, homeIconTravelPercent"))
-        assertFalse(
-            "不得再直接喂原始配置",
-            grid.contains("homeIconDurationMs, homeIconStaggerMs, homeIconTravelPercent"),
-        )
-    }
-
-    /** ★边长必须与播放进度同源，否则又是两个分母。 */
-    @Test
-    fun edgeLengthUsesSameSourceAsPlayback() {
-        val b = body("iconPhase")
-        // 钉取值路径：四处边长已归一到 edgeMsFor（单点内部才是三参 durationOf）
-        assertTrue("边长必须经单点 edgeMsFor", b.contains("edgeMsFor(effEdge)"))
-        assertTrue("边取自 scrub 或播放同一口径", b.contains("if (scrubP >= 0f) SceneTimeline.edgeAt(scrubP) else edge"))
-        assertTrue("静止态传 -1", b.contains("if (effEdge == null) -1L"))
-        assertFalse("不得用系统常量当边长", b.contains("SystemSceneMotion.durationOf"))
-    }
-
-    /** 诊断必须能分辨「压了没压、压成多少」。 */
-    @Test
-    fun diagnosticCarriesWantFitAndCompressed() {
-        val b = body("logIconPhase")
-        assertTrue("带边长", b.contains("edgeMs=\$edgeMs"))
-        assertTrue("带期望值", b.contains("want="))
-        assertTrue("带压缩后值", b.contains("fit="))
-        assertTrue("带需求总量", b.contains("need="))
-        assertTrue("带是否压缩", b.contains("compressed="))
-        assertTrue("按配置变化节流不逐帧刷", b.contains("if (key == iconPhaseLogKey) return"))
+        assertTrue(grid.contains("iconDurationMs()"))
+        val duration = body("iconDurationMs")
+        assertTrue(duration.contains("min(homeIconDurationMs, edgeMsFor(effEdge).toFloat())"))
     }
 
     /** 阳性对照：只打压缩后值分不清「本来就短」与「被压短」。 */

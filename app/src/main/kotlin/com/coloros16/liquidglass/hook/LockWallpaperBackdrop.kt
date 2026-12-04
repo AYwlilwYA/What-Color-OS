@@ -49,16 +49,30 @@ internal object LockWallpaperBackdrop {
     fun accept(bitmap:Bitmap) {
         if(Looper.myLooper()!=Looper.getMainLooper()) { ui.post { accept(bitmap) };return }
         if(bitmap.isRecycled || bitmap.width<=0 || bitmap.height<=0 || nativeImage?.get()===bitmap)return
+        // 硬件位图像素在外部 buffer，buffer 关闭后 isRecycled 仍为 false；跨帧持有即原生 abort
+        if(bitmap.config==Bitmap.Config.HARDWARE) {
+            RuntimeDiagnostics.update("lock_wallpaper_source","跳过外部 buffer 的硬件位图，改用锁屏壁纸文件")
+            return
+        }
         nativeImage=WeakReference(bitmap)
         generation++;image=null;retryAt=0L
         invalidate()
     }
-    private fun record(bitmap:Bitmap):RenderNode {
+    /** 录制源：node 必须与 owner（自有副本）同生命周期，借来的壁纸位图随时会被上游回收。 */
+    private class Source(val node:RenderNode,val width:Int,val height:Int,val owner:Bitmap):AutoCloseable {
+        override fun close() {
+            node.discardDisplayList()
+            if(!owner.isRecycled)owner.recycle()
+        }
+    }
+    private fun record(bitmap:Bitmap):Source? {
+        if(bitmap.isRecycled) throw IllegalStateException("lock wallpaper bitmap recycled")
+        val owned=try { bitmap.copy(Bitmap.Config.ARGB_8888,false) } catch(_:Throwable) { null } ?: return null
         val node=RenderNode("DreamGlass lock wallpaper source")
-        node.setPosition(0,0,bitmap.width,bitmap.height)
-        val canvas=node.beginRecording(bitmap.width,bitmap.height)
-        try { canvas.drawBitmap(bitmap,0f,0f,Paint(Paint.FILTER_BITMAP_FLAG)) } finally { node.endRecording() }
-        return node
+        node.setPosition(0,0,owned.width,owned.height)
+        val canvas=node.beginRecording(owned.width,owned.height)
+        try { canvas.drawBitmap(owned,0f,0f,Paint(Paint.FILTER_BITMAP_FLAG)) } finally { node.endRecording() }
+        return Source(node,owned.width,owned.height,owned)
     }
     /** Finish on the UI Looper so publication and admission cannot race each other. */
     private fun finish(version:Int,result:Bitmap?) {
@@ -89,17 +103,17 @@ internal object LockWallpaperBackdrop {
             } catch(_:Throwable) { }
             val version=generation
             val native=nativeImage?.get()?.takeUnless { it.isRecycled }
-            val node=try { native?.let(::record) } catch(_:Throwable) { null }
+            val src=try { native?.let(::record) } catch(_:Throwable) { null }
             try { worker.execute {
                 var prepared:Bitmap?=null
                 try {
-                    val raw=if(native!=null && node!=null) {
-                        val scale=minOf(1f,1600f/native.width,1600f/native.height)
-                        HardwareBackdropBlur().use { it.render(node,native.width,native.height,
-                            (native.width*scale).toInt().coerceAtLeast(1),(native.height*scale).toInt().coerceAtLeast(1),3f) { generation!=version } }
+                    val raw=if(src!=null) {
+                        val scale=minOf(1f,1600f/src.width,1600f/src.height)
+                        HardwareBackdropBlur().use { it.render(src.node,src.width,src.height,
+                            (src.width*scale).toInt().coerceAtLeast(1),(src.height*scale).toInt().coerceAtLeast(1),3f) { generation!=version } }
                     } else read(context ?: ctx)
                     if(raw!=null && version==generation) {
-                        val result=if(node!=null)raw else {
+                        val result=if(src!=null)raw else {
                             val scale=maxOf(ctx.resources.displayMetrics.widthPixels.toFloat()/raw.width,
                                 ctx.resources.displayMetrics.heightPixels.toFloat()/raw.height)
                             HardwareBackdropBlur().use { it.render(raw,raw.width,raw.height,6f/scale) { generation!=version } }
@@ -109,11 +123,11 @@ internal object LockWallpaperBackdrop {
                 } catch(error:Throwable) {
                     RuntimeDiagnostics.update("lock_wallpaper_source","锁屏壁纸加载待重试: "+error.javaClass.simpleName)
                 } finally {
-                    node?.discardDisplayList()
+                    src?.close()
                     finish(version,prepared)
                 }
             } } catch(error:Throwable) {
-                node?.discardDisplayList()
+                src?.close()
                 loading.set(false)
                 RuntimeDiagnostics.update("lock_wallpaper_source","锁屏壁纸准备待重试: "+error.javaClass.simpleName)
             }

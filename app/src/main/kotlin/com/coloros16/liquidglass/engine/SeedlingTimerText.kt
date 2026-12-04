@@ -5,6 +5,21 @@ package com.coloros16.liquidglass.engine
  * 倒计时钳 0、正计时不钳；到点判定供调用方一次性收尾。
  */
 object SeedlingTimerText {
+    private val clockDigits = Regex("(?<![\\d:：])(?:\\d+[:：])?\\d{1,2}[:：][0-5]\\d(?![\\d:：])")
+
+    fun snapshot(vararg labels: String): String =
+        labels.firstNotNullOfOrNull { clockDigits.find(it)?.value }?.replace('：', ':').orEmpty()
+
+    data class Display(val digits: String, val ticking: Boolean)
+
+    fun display(activity: SeedlingActivity, nowElapsedMs: Long): Display {
+        val end = activity.expanded.countdownEndAtElapsedMs
+        if (end > 0L) return Display(format(end - nowElapsedMs), !countdownDone(end, nowElapsedMs))
+        if (activity.startedAtElapsedMs > 0L) {
+            return Display(format(nowElapsedMs - activity.startedAtElapsedMs), true)
+        }
+        return Display(activity.expanded.timerSnapshot, false)
+    }
 
     fun format(remainingMs: Long): String {
         val totalSec = (remainingMs.coerceAtLeast(0L) + 999L) / 1000L

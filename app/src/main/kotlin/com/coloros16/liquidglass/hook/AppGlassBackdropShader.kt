@@ -18,7 +18,9 @@ internal object AppGlassBackdropShader {
 
     private const val AGSL = """
         uniform shader uBackdrop;        // 背板：节点下方已绘内容（每帧 GPU 自动喂入）
-        uniform float2 uSize;            // 元素尺寸 px
+        uniform float2 uSize;            // 玻璃形状尺寸 px
+        uniform float2 uNodeSize;        // 节点（视图）尺寸 px
+        uniform float2 uShapeOffset;     // 形状中心相对节点中心的偏移 px
         uniform float uCornerRadius;     // SDF 圆角半径 px
         uniform float uCornerIsConic;    // 本体角 CONIC 开关（1=贝塞尔 squircle）
         uniform float uCornerWeight;     // CONIC 角权重
@@ -30,6 +32,7 @@ internal object AppGlassBackdropShader {
         uniform float uHighlightWidth;   // 高光带宽 px
         uniform float uHighlightFalloff; // 方向衰减指数
         uniform float uHighlightFloor;   // 方向因子保底（弧线高光不归零）
+        uniform float uHighlightEnhance; // 高光增强（1=高光带随元素尺寸收敛）
         uniform float uVibrancy;         // 饱和度倍数（1=不变）
         uniform float uLightAngle;       // 光角度（弧度）
 
@@ -132,7 +135,7 @@ internal object AppGlassBackdropShader {
 
         // 背板采样：越出节点边界回退贴边钳制（防背板裁在节点边界时环带采到透明露黑）
         half4 sampleBackdrop(float2 c) {
-            float2 lim = max(uSize - float2(1.0), float2(0.0));
+            float2 lim = max(uNodeSize - float2(1.0), float2(0.0));
             return uBackdrop.eval(clamp(c, float2(0.0), lim));
         }
 
@@ -141,7 +144,7 @@ internal object AppGlassBackdropShader {
             if (halfSize.x <= 1.0 || halfSize.y <= 1.0) {
                 return half4(0.0);
             }
-            float2 centeredCoord = coord - halfSize;
+            float2 centeredCoord = coord - uNodeSize * 0.5 - uShapeOffset;
             float radius = uCornerRadius;
             // SDF：CONIC squircle + 短边退化守卫（cc 超短边一半时 bezier 向内啃 → 退化胶囊）
             float sdRaw = sdRoundedRect(centeredCoord, halfSize, radius);
@@ -196,11 +199,15 @@ internal object AppGlassBackdropShader {
             // vibrancy（饱和度提升）
             float luma = dot(glass.rgb, float3(0.213, 0.715, 0.072));
             glass.rgb = mix(float3(luma), glass.rgb, uVibrancy);
-            // 圆角外裁剪（2px 羽化对齐系统 shape）
+            // 圆角外裁剪（2px 羽化对齐系统 shape）；形状外回填背板，透明输出会被合成成黑底
             float shapeAlpha = smoothstep(0.0, -2.0, sdRaw);
-            glass *= shapeAlpha;
+            glass = mix(sampleBackdrop(coord), glass, shapeAlpha);
             // 定向边缘高光：带中心内侧偏移（不跨边界）+ 方向 floor（弧线不归零）
             float hw = max(uHighlightWidth, 1.0);
+            if (uHighlightEnhance > 0.5) {
+                // 高光增强：小元素收窄高光带，避免贴边高光压到图标
+                hw = max(min(hw, min(halfSize.x, halfSize.y) * 0.12), 1.5);
+            }
             float bandCenter = max(hw * 0.5, 2.0);
             float dIn = -sdRaw;
             float band = 1.0 - smoothstep(0.0, hw, abs(dIn - bandCenter));
@@ -220,7 +227,7 @@ internal object AppGlassBackdropShader {
     private const val HIGHLIGHT = 0.56f
     private const val HIGHLIGHT_WIDTH_PX = 8f
     private const val HIGHLIGHT_FALLOFF = 4f
-    private const val HIGHLIGHT_FLOOR = 0.16f
+    private const val HIGHLIGHT_FLOOR = 0.05f
     private const val VIBRANCY = 1.54f
     private const val DEPTH = 0.72f
     private const val LIGHT_ANGLE_RAD = 0.75f
@@ -230,15 +237,30 @@ internal object AppGlassBackdropShader {
     private const val REFRACTION_MAX_PX = 32f
 
     /**
-     * 按元素尺寸与圆角构造背板玻璃 RenderEffect。
+     * 按元素尺寸与圆角构造背板玻璃 RenderEffect（形状 = 节点，无偏移）。
      *
      * @return API<33 或尺寸无效时返回 null（调用方保持原效果）；shader 编译失败向上抛。
      */
-    fun createEffect(width: Int, height: Int, cornerRadius: Float, cornerIsConic: Boolean): RenderEffect? {
+    fun createEffect(width: Int, height: Int, cornerRadius: Float, cornerIsConic: Boolean): RenderEffect? =
+        createEffect(width, height, width, height, 0f, 0f, cornerRadius, cornerIsConic)
+
+    /**
+     * 形状可小于节点（如容器里居中的胶囊）：uSize = 形状，uNodeSize = 节点，uShapeOffset = 形状中心偏移。
+     */
+    fun createEffect(
+        nodeWidth: Int,
+        nodeHeight: Int,
+        width: Int,
+        height: Int,
+        offsetX: Float,
+        offsetY: Float,
+        cornerRadius: Float,
+        cornerIsConic: Boolean,
+    ): RenderEffect? {
         if (Build.VERSION.SDK_INT < 33 || width <= 1 || height <= 1) return null
         val shader = RuntimeShader(AGSL)
         applyStaticUniforms(shader, cornerIsConic)
-        applySizeUniforms(shader, width, height, cornerRadius)
+        applySizeUniforms(shader, nodeWidth, nodeHeight, width, height, offsetX, offsetY, cornerRadius)
         return RenderEffect.createRuntimeShaderEffect(shader, "uBackdrop")
     }
 
@@ -250,25 +272,48 @@ internal object AppGlassBackdropShader {
         private val shader: RuntimeShader,
         /** 已包装的渲染效果（挂载后不再换对象）。 */
         val effect: RenderEffect,
+        private var lastNodeW: Int,
+        private var lastNodeH: Int,
         private var lastW: Int,
         private var lastH: Int,
+        private var lastOx: Float,
+        private var lastOy: Float,
         private var lastCorner: Float,
     ) {
 
+        fun update(width: Int, height: Int, cornerRadius: Float): Boolean =
+            update(width, height, width, height, 0f, 0f, cornerRadius)
+
         /**
-         * 尺寸/圆角热更。变化小于阈值（尺寸 2px / 圆角 1px）返回 false 忽略；
+         * 节点/形状/圆角热更。变化小于阈值（尺寸 2px / 偏移 1px / 圆角 1px）返回 false 忽略；
          * 实际改写 uniform 返回 true（调用方打 uniform-update 日志）。
          */
-        fun update(width: Int, height: Int, cornerRadius: Float): Boolean {
-            if (abs(width - lastW) < SIZE_EPSILON_PX &&
+        fun update(
+            nodeWidth: Int,
+            nodeHeight: Int,
+            width: Int,
+            height: Int,
+            offsetX: Float,
+            offsetY: Float,
+            cornerRadius: Float,
+        ): Boolean {
+            if (abs(nodeWidth - lastNodeW) < SIZE_EPSILON_PX &&
+                abs(nodeHeight - lastNodeH) < SIZE_EPSILON_PX &&
+                abs(width - lastW) < SIZE_EPSILON_PX &&
                 abs(height - lastH) < SIZE_EPSILON_PX &&
+                abs(offsetX - lastOx) < OFFSET_EPSILON_PX &&
+                abs(offsetY - lastOy) < OFFSET_EPSILON_PX &&
                 abs(cornerRadius - lastCorner) < CORNER_EPSILON_PX
             ) {
                 return false
             }
-            applySizeUniforms(shader, width, height, cornerRadius)
+            applySizeUniforms(shader, nodeWidth, nodeHeight, width, height, offsetX, offsetY, cornerRadius)
+            lastNodeW = nodeWidth
+            lastNodeH = nodeHeight
             lastW = width
             lastH = height
+            lastOx = offsetX
+            lastOy = offsetY
             lastCorner = cornerRadius
             return true
         }
@@ -280,33 +325,66 @@ internal object AppGlassBackdropShader {
     /** 圆角阈值（px）。 */
     private const val CORNER_EPSILON_PX = 1f
 
-    /** 构造可热更实例：编译一次 + 首帧 uniform；失败向上抛（调用方兜底 compileFailed）。 */
-    fun createInstance(width: Int, height: Int, cornerRadius: Float, cornerIsConic: Boolean): Instance? {
+    /** 形状偏移阈值（px）。 */
+    private const val OFFSET_EPSILON_PX = 1f
+
+    /** 构造可热更实例（形状 = 节点）。 */
+    fun createInstance(width: Int, height: Int, cornerRadius: Float, cornerIsConic: Boolean): Instance? =
+        createInstance(width, height, width, height, 0f, 0f, cornerRadius, cornerIsConic)
+
+    /** 构造可热更实例（形状可小于节点）：编译一次 + 首帧 uniform；失败向上抛（调用方兜底 compileFailed）。 */
+    fun createInstance(
+        nodeWidth: Int,
+        nodeHeight: Int,
+        width: Int,
+        height: Int,
+        offsetX: Float,
+        offsetY: Float,
+        cornerRadius: Float,
+        cornerIsConic: Boolean,
+    ): Instance? {
         if (Build.VERSION.SDK_INT < 33 || width <= 1 || height <= 1) return null
         val shader = RuntimeShader(AGSL)
         applyStaticUniforms(shader, cornerIsConic)
-        applySizeUniforms(shader, width, height, cornerRadius)
+        applySizeUniforms(shader, nodeWidth, nodeHeight, width, height, offsetX, offsetY, cornerRadius)
         val effect = RenderEffect.createRuntimeShaderEffect(shader, "uBackdrop")
-        return Instance(shader, effect, width, height, cornerRadius)
+        return Instance(shader, effect, nodeWidth, nodeHeight, width, height, offsetX, offsetY, cornerRadius)
     }
 
-    /** 与尺寸无关的常量 uniform（编译后一次写死）。 */
+    /** 与尺寸无关的常量 uniform（编译后一次写死；材质参数取设置页同源值）。 */
     private fun applyStaticUniforms(shader: RuntimeShader, cornerIsConic: Boolean) {
+        val m = try {
+            AppGlassHook.appGlassMaterial()
+        } catch (_: Throwable) {
+            null
+        }
         shader.setFloatUniform("uCornerIsConic", if (cornerIsConic) 1f else 0f)
         shader.setFloatUniform("uCornerWeight", CORNER_WEIGHT)
-        shader.setFloatUniform("uDepth", DEPTH)
-        shader.setFloatUniform("uDispersion", DISPERSION)
-        shader.setFloatUniform("uHighlight", HIGHLIGHT)
-        shader.setFloatUniform("uHighlightWidth", HIGHLIGHT_WIDTH_PX)
-        shader.setFloatUniform("uHighlightFalloff", HIGHLIGHT_FALLOFF)
-        shader.setFloatUniform("uHighlightFloor", HIGHLIGHT_FLOOR)
-        shader.setFloatUniform("uVibrancy", VIBRANCY)
-        shader.setFloatUniform("uLightAngle", LIGHT_ANGLE_RAD)
+        shader.setFloatUniform("uDepth", m?.depth ?: DEPTH)
+        shader.setFloatUniform("uDispersion", m?.dispersion ?: DISPERSION)
+        shader.setFloatUniform("uHighlight", m?.highlight ?: HIGHLIGHT)
+        shader.setFloatUniform("uHighlightWidth", m?.highlightWidth ?: HIGHLIGHT_WIDTH_PX)
+        shader.setFloatUniform("uHighlightFalloff", m?.highlightFalloff ?: HIGHLIGHT_FALLOFF)
+        shader.setFloatUniform("uHighlightFloor", m?.highlightFloor ?: HIGHLIGHT_FLOOR)
+        shader.setFloatUniform("uHighlightEnhance", if (m?.highlightEnhance == true) 1f else 0f)
+        shader.setFloatUniform("uVibrancy", m?.vibrancy ?: VIBRANCY)
+        shader.setFloatUniform("uLightAngle", m?.lightAngleRad ?: LIGHT_ANGLE_RAD)
     }
 
-    /** 尺寸相关 uniform（uSize/uCornerRadius/uRefraction*随 w×h×corner 联动，热更同源）。 */
-    private fun applySizeUniforms(shader: RuntimeShader, width: Int, height: Int, cornerRadius: Float) {
+    /** 尺寸相关 uniform（uSize/uNodeSize/uShapeOffset/uCornerRadius/uRefraction* 联动，热更同源）。 */
+    private fun applySizeUniforms(
+        shader: RuntimeShader,
+        nodeWidth: Int,
+        nodeHeight: Int,
+        width: Int,
+        height: Int,
+        offsetX: Float,
+        offsetY: Float,
+        cornerRadius: Float,
+    ) {
         val short = minOf(width, height).toFloat()
+        shader.setFloatUniform("uNodeSize", nodeWidth.toFloat(), nodeHeight.toFloat())
+        shader.setFloatUniform("uShapeOffset", offsetX, offsetY)
         shader.setFloatUniform("uSize", width.toFloat(), height.toFloat())
         shader.setFloatUniform("uCornerRadius", cornerRadius.coerceIn(0f, short))
         shader.setFloatUniform("uRefractionHeight", short * 0.5f)

@@ -64,15 +64,17 @@ data class ClockStyle(
     }
 }
 
-/** 小组件尺寸档：只有 1×1 / 2×2 / 1×4 三档。 */
+/** 小组件尺寸档：1×1 / 2×1 / 2×2 / 1×4 四档。 */
 enum class WidgetSize(val columns: Int, val rows: Int) {
     SPAN_1X1(1, 1),
+    SPAN_2X1(2, 1),
     SPAN_2X2(2, 2),
     SPAN_1X4(1, 4);
 
     companion object {
         fun fromToken(token: String?): WidgetSize? = when (token?.trim()?.lowercase()) {
             "1x1" -> SPAN_1X1
+            "2x1" -> SPAN_2X1
             "2x2" -> SPAN_2X2
             "1x4" -> SPAN_1X4
             else -> null

@@ -4,6 +4,7 @@ import android.content.Context
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.CameraPath
 import com.coloros16.liquidglass.engine.CameraPaths
+import com.coloros16.liquidglass.engine.Scene3DKind
 import com.coloros16.liquidglass.log.Lg
 import java.io.File
 
@@ -23,8 +24,21 @@ object WallpaperSettings {
     /** 三态场景 id：空串表示仍走相机曲线。 */
     const val SCENE_NONE = ""
     const val SCENE_SNOW_MOUNTAIN = "snowmountain"
+    const val SCENE_MOON = "moon"
+    const val SCENE_EARTH = "earth"
+    const val SCENE_MARS = "mars"
+    const val SCENE_SATURN = "saturn"
+    const val SCENE_GEOMETRY = "geometry"
 
-    fun validScene(id: String?): Boolean = id == SCENE_SNOW_MOUNTAIN
+    fun validScene(id: String?): Boolean = Scene3DKind.valid(id)
+
+    fun sceneKind(id: String?): Scene3DKind = Scene3DKind.of(id)
+
+    /** 该场景是否用固定机位 + 球体/几何体（月球与三颗行星、几何）。 */
+    fun isBodyScene(id: String?): Boolean = sceneKind(id).isBody
+
+    /** 该场景是否用固定机位 + 视场角变化的月球相机。 */
+    fun isMoonScene(id: String?): Boolean = sceneKind(id) == Scene3DKind.MOON
 
     data class Scene3D(
         val curveId: String,

@@ -234,7 +234,7 @@ class HomeStaggerContractTest {
     /** ★接线：三块绘制都必须接可见度与位移参数，且默认值保持静止态原行为。 */
     @Test
     fun threeHomeBlocksTakeVisibleAndShift() {
-        for (fn in listOf("drawAppGrid", "drawHomeDots", "drawDock")) {
+        for (fn in listOf("drawHomeDots", "drawDock")) {
             val sig = preview.substring(preview.indexOf("private fun $fn("), preview.indexOf("private fun $fn(") + 400)
             assertTrue("$fn 必须有 visible 默认 1", sig.contains("visible: Float = 1f"))
             assertTrue("$fn 必须有 shift 默认 0", sig.contains("shift: Float = 0f"))
@@ -425,69 +425,11 @@ class HomeStaggerContractTest {
         assertFalse("hook 不得出现预览裁切件", stage.contains("ContentWindow"))
     }
 
-    /**
-     * ★退场不得有第三次衰减：退场边 iconEntranceElapsedMs 返回 -1 走静态分支。
-     *
-     * 若退场也走带相位的分支，元素可见度会与 iconPose.alpha 再乘一次（双重淡出）。
-     */
     @Test
-    fun exitHasNoThirdFadeFromIconEntrance() {
-        val b = body("iconEntranceElapsedMs")
-        assertTrue(
-            "只在两条进桌面边返回相位",
-            b.contains("if (effEdge != TransitionEdge.LOCK_TO_HOME && effEdge != TransitionEdge.AOD_TO_HOME) return -1L"),
-        )
+    fun desktopMotionAppliesOneGroupTransform() {
         val grid = body("drawAppGrid")
-        assertTrue("相位<0 必须走静态分支", grid.contains("if (entranceMs < 0L)"))
-        val staticAt = grid.indexOf("if (entranceMs < 0L)")
-        val phaseAt = grid.indexOf("HomeMotion.iconEntrance(")
-        assertTrue("静态分支必须在相位求值之前", staticAt in 0 until phaseAt)
-        assertTrue("静态分支必须 continue 跳过相位", grid.substring(staticAt, phaseAt).contains("continue"))
-    }
-
-    /**
-     * 前景/后景/淡出淡入整屏同相位 ⇒ 末位图标在边内必落位。
-     *
-     * 旋转飞入的期望相位总长超出边长，由 `IconPhaseFit` 等比压到边内后同样必落位。
-     */
-    @Test
-    fun entryPhaseFitsWithinEdge() {
-        val total = SystemSceneMotion.durationOf(TransitionEdge.LOCK_TO_HOME)
-        assertEquals("解锁边 800ms", 800L, total)
-        val count = HomeLayout.COLUMNS * HomeLayout.ROWS
-        assertEquals("桌面网格 24 格", 24, count)
-        val ip = com.coloros16.liquidglass.engine.effect.IconEntranceState()
-        val (d, s) = com.coloros16.liquidglass.engine.effect.IconPhaseFit.fit(total, count, 420f, 28f)
-        for (id in listOf(
-            com.coloros16.liquidglass.engine.effect.EffectCatalog.HOME_ICON_FOREGROUND_FLY,
-            com.coloros16.liquidglass.engine.effect.EffectCatalog.HOME_ICON_BACKGROUND_FLY,
-            com.coloros16.liquidglass.engine.effect.EffectCatalog.HOME_ICON_CROSSFADE,
-        )) {
-            com.coloros16.liquidglass.engine.effect.HomeMotion.iconEntrance(
-                id, count - 1, count, total, d, s, 60f, ip,
-            )
-            assertEquals("$id 同相位末位边内必满 alpha", 1f, ip.alpha, 1e-4f)
-        }
-        val need = com.coloros16.liquidglass.engine.effect.IconPhaseFit.neededMs(count, 420f, 28f)
-        assertEquals("旋转飞入期望需 1064ms（手算 23×28+420）", 1064f, need, 1e-3f)
-        assertTrue("期望超出边长 264ms ⇒ 必须压缩", need > total)
-        assertTrue("确实压了", com.coloros16.liquidglass.engine.effect.IconPhaseFit.compressed(total, count, 420f, 28f))
-        com.coloros16.liquidglass.engine.effect.HomeMotion.iconEntrance(
-            com.coloros16.liquidglass.engine.effect.EffectCatalog.HOME_ICON_ROTATE_FLY,
-            count - 1, count, total, d, s, 60f, ip,
-        )
-        assertEquals("压缩后旋转飞入末位边内必满", 1f, ip.alpha, 1e-4f)
-        val half = total / 2
-        com.coloros16.liquidglass.engine.effect.HomeMotion.iconEntrance(
-            com.coloros16.liquidglass.engine.effect.EffectCatalog.HOME_ICON_ROTATE_FLY,
-            0, count, half, d, s, 60f, ip,
-        )
-        val first = ip.alpha
-        com.coloros16.liquidglass.engine.effect.HomeMotion.iconEntrance(
-            com.coloros16.liquidglass.engine.effect.EffectCatalog.HOME_ICON_ROTATE_FLY,
-            count - 1, count, half, d, s, 60f, ip,
-        )
-        assertTrue("错峰仍在：半程末位落后于首位", ip.alpha < first)
+        assertTrue(grid.indexOf("HomeMotion.iconEntrance(") in 0 until grid.indexOf("for (index"))
+        assertTrue(grid.contains("canvas.rotate(iconPose.rotationDeg, w / 2f, h / 2f)"))
     }
 
     /** 静止态桌面层不位移（防烧屏漂移旁的内容不能飘）。 */

@@ -34,16 +34,24 @@ class TransitionClock(
 
     private var playStartMs: Long = 0L
     private var playFromT: Float = 0f
+    private var playToT: Float = 1f
     private var playDurationMs: Long = 0L
     private var playDelayMs: Long = 0L
 
     private var pumpSawMovement: Boolean = false
     private var pumpEdge: TransitionEdge? = null
     private var pumpT: Float = Float.NaN
+    private var pumpLastWriteMs: Long = 0L
 
     /** 本轮系统泵宣告以来是否见过进度真的推进（无帧的边恒 false）。 */
     @Synchronized
     fun pumpSawMovement(): Boolean = pumpSawMovement
+
+    /** 系统泵停在中间帧超时未推进（如首帧写出 0.016 后卡住不再喂帧）。 */
+    @Synchronized
+    fun pumpStalled(now: Long = nowMs(), thresholdMs: Long = 80L): Boolean =
+        edge != null && source == ClockSource.SYSTEM_PUMP && !playing &&
+            t < 0.95f && pumpLastWriteMs > 0L && (now - pumpLastWriteMs) >= thresholdMs
 
     @Synchronized
     fun state(): ClockState = ClockState(edge, source, t, playing, revision)
@@ -63,8 +71,12 @@ class TransitionClock(
                 pumpEdge = edge
                 pumpSawMovement = false
                 pumpT = Float.NaN
+                pumpLastWriteMs = nowMs()
             } else if (PumpTakeoverPolicy.interior(pumpT, clamped)) {
                 pumpSawMovement = true
+                pumpLastWriteMs = nowMs()
+            } else if (clamped != pumpT) {
+                pumpLastWriteMs = nowMs()
             }
             pumpT = clamped
             if (playing && this.source == ClockSource.INTERNAL_TIMELINE &&
@@ -100,11 +112,13 @@ class TransitionClock(
         from: Float = 0f,
         source: ClockSource = ClockSource.PREVIEW,
         startDelayMs: Long = 0L,
+        to: Float = 1f,
     ) {
         this.edge = edge
         this.source = source
         if (source == ClockSource.INTERNAL_TIMELINE) pumpSawMovement = false
         this.playFromT = clamp01(from)
+        this.playToT = clamp01(to)
         this.t = this.playFromT
         this.playDurationMs = durationMs.coerceAtLeast(1L)
         this.playDelayMs = startDelayMs.coerceAtLeast(0L)
@@ -128,9 +142,11 @@ class TransitionClock(
     fun advance(now: Long = nowMs()): Boolean {
         if (!playing) return false
         val elapsed = now - playStartMs - playDelayMs
-        val next = if (elapsed <= 0L) playFromT else playFromT + elapsed.toFloat() / playDurationMs
-        if (next >= 1f) {
-            t = 1f
+        val distance = (elapsed.coerceAtLeast(0L).toFloat() / playDurationMs)
+            .coerceAtMost(kotlin.math.abs(playToT - playFromT))
+        val next = if (playToT >= playFromT) playFromT + distance else playFromT - distance
+        if (distance >= kotlin.math.abs(playToT - playFromT)) {
+            t = playToT
             playing = false
             notifyChanged()
             return false
@@ -151,6 +167,7 @@ class TransitionClock(
         pumpEdge = null
         pumpT = Float.NaN
         pumpSawMovement = false
+        pumpLastWriteMs = 0L
         notifyChanged()
     }
 

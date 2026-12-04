@@ -60,6 +60,23 @@ class WallpaperFaceIsolationContractTest {
     }
 
     @Test
+    fun builtFrameIsRedrawnOnRequestingEngine() {
+        // 静态壁纸平时不重绘：构建完成的帧必须回到发起请求的引擎重画，否则永远不上屏。
+        assertTrue(
+            "构建前记录请求引擎",
+            hook.contains("engineRef = WeakReference(engine)\n        if (slot.specialId != null) frameOwner = WeakReference(engine)"),
+        )
+        assertTrue(
+            "完成后回到请求引擎重画",
+            hook.contains("// 静态壁纸平时不重绘，构建完必须回到发起请求的引擎上重画一次。\n                    triggerRedraw(engine)"),
+        )
+        assertFalse(
+            "不得只按上一次拦截的引擎重画",
+            hook.contains("engineRef?.get()?.let(::triggerRedraw)\n                } else {"),
+        )
+    }
+
+    @Test
     fun slotCacheOnlyServesLockEngine() {
         // 桌面引擎在取槽之前就放行，锁屏槽缓存不会被桌面调用污染。
         val passAt = hook.indexOf("sourceFlagOf(engine) != SOURCE_FLAG_LOCK")

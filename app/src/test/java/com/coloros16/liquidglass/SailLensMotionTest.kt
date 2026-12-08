@@ -257,4 +257,40 @@ class SailLensMotionTest {
         assertEquals(-137f, SailLensMotion.spin(-137f, 0.5f, 0f), 1e-3f)
         assertTrue(SailLensMotion.spin(-137f, 0.5f, 1f) < -137f)
     }
+
+    /**
+     * 离开息屏边圆内不压暗：满屏镜片亮度已接近锁屏，靠整幅淡出交接；
+     * 圆内再压暗会把满屏镜片压到比锁屏更暗，整屏亮度先凹再回（肉眼一次回暗）。
+     * 用实测两端亮度（镜片 116.8 / 锁屏 110.4）复算合成亮度，必须落在两端之间且不回弹。
+     */
+    @Test
+    fun exitEdgesKeepLensInteriorUndimmedSoHandoffFadesMonotone() {
+        val lensLuma = 116.8f / 255f
+        val lockLuma = 110.4f / 255f
+        val lo = minOf(lensLuma, lockLuma)
+        val hi = maxOf(lensLuma, lockLuma)
+        for (edge in listOf(TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME)) {
+            var prev = 2f
+            var t = 0f
+            while (t <= 1.0001f) {
+                assertEquals("$edge t=$t 离开息屏圆内不得压暗", 0f, SailLensMotion.lensDimFactor(edge, t), 1e-6f)
+                val shown = SailLensMotion.wallpaperVisibility(edge, t, 1f)
+                val comp = shown * lensLuma + (1f - shown) * lockLuma
+                assertTrue("$edge t=$t 合成亮度越过端点：$comp", comp in lo - 1e-4f..hi + 1e-4f)
+                assertTrue("$edge t=$t 交接亮度回弹：$prev -> $comp", comp <= prev + 1e-4f)
+                prev = comp
+                t += 0.01f
+            }
+        }
+    }
+
+    /** 阳性质控：静止球与反向边不走同一曲线（防止把入锁屏口径套到退出边）。 */
+    @Test
+    fun lensDimStaticAndExitEdgesKeepOwnShape() {
+        assertEquals(0f, SailLensMotion.lensDimFactor(null, 0.5f), 1e-4f)
+        for (edge in listOf(TransitionEdge.LOCK_TO_AOD, TransitionEdge.HOME_TO_AOD)) {
+            assertEquals("$edge 起点应带满压暗", 1f, SailLensMotion.lensDimFactor(edge, 0f), 1e-4f)
+            assertEquals("$edge 尾段应零压暗", 0f, SailLensMotion.lensDimFactor(edge, 1f), 1e-4f)
+        }
+    }
 }

@@ -21,6 +21,8 @@ import com.coloros16.liquidglass.engine.ScreenMetrics
 import com.coloros16.liquidglass.engine.SeamProfilePolicy
 import com.coloros16.liquidglass.engine.SelfDrivenTimeline
 import com.coloros16.liquidglass.engine.StageOverlayFadePolicy
+import com.coloros16.liquidglass.engine.StageRenderSnapshot
+import com.coloros16.liquidglass.engine.StageSnapshotEvaluator
 import com.coloros16.liquidglass.engine.WallpaperZoomSettle
 import com.coloros16.liquidglass.engine.StyleCapabilities
 import com.coloros16.liquidglass.engine.SystemSceneMotion
@@ -49,9 +51,12 @@ object AodStageV2Controller {
 
     private val timeline = SelfDrivenTimeline { SystemClock.uptimeMillis() }
     private val arbitrator = EdgeArbitrator()
-    private val params = TransitionParams()
-    private val layers = SystemSceneMotion.Layers()
     private val fade = SailLensMotion.Fade()
+
+    /** 每帧复用的渲染输入：预览与真机共用的字段定义，帧回调里禁止新建。 */
+    private val snapshot = StageRenderSnapshot()
+    private val params: TransitionParams get() = snapshot.params
+    private val layers: SystemSceneMotion.Layers get() = snapshot.layers
 
     private var api: XposedInterface? = null
     private var host: PersistentCurtainHost? = null
@@ -65,8 +70,9 @@ object AodStageV2Controller {
     /** 边已到 1.0、等下一帧把落位帧画出来再收幕。 */
     private var pendingSettle: TransitionEdge? = null
     private var styleId: String = Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
-    private var worldSystemWallpaper = Prefs.DEFAULT_ALIVE_AOD_WALLPAPER
     private var screen = ScreenMetrics(1080f, 2400f, 3f)
+
+    /** 每帧复用的渲染输入：预览与真机共用的字段定义，帧回调里禁止新建。 */
     private var lastLogT = -1f
     private var screenReceiver: BroadcastReceiver? = null
     private var handler: Handler? = null
@@ -132,7 +138,6 @@ object AodStageV2Controller {
             pendingSettle = null
             val duration = SystemSceneMotion.durationOf(edge)
             styleId = currentStyleId()
-            worldSystemWallpaper = currentWorldSystemWallpaper()
             screen = currentScreen()
             renderEdge = edge
             lastLogT = -1f
@@ -269,25 +274,15 @@ object AodStageV2Controller {
             AodWorldLayer.ensureSceneSky { layer.postInvalidate() }
         }
         layer.surface = edge.to
-        layer.bindContentAlpha(StageOverlayFadePolicy.alpha(edge, t, layers.homeAlpha))
         // 边内采样恒 1.1，落位/起手要收系统真值 1.0：与预览、旧链同一件补间，否则 V2 底图几何不同。
         val wallpaperZoom = WallpaperZoomSettle.edgeZoom(edge, t, layers.wallpaperScale)
-        layer.bindWorld(
-            spec = spec,
-            state = edge.to,
-            edge = edge,
-            t = t,
-            aodAlpha = layers.aodAlpha,
-            spinDeg = 0f,
-            allowDynamic = false,
-            colorMix = 0f,
-            wallpaperScale = wallpaperZoom,
-            accent = AodStyleCatalog.find(styleId).accent,
-            api = api,
-            useSystemWallpaper = worldSystemWallpaper,
-            greeting = styleId == AodStyleCatalog.ID_TEXT,
+        StageSnapshotEvaluator.fillWorld(
+            snapshot, styleId, edge.to, edge, t, layers,
+            StageOverlayFadePolicy.alpha(edge, t, layers.homeAlpha), wallpaperZoom,
         )
-        AodStageHook.applyV2Clock(layer, edge, t, layers.aodClockScale)
+        AodStageHook.applyV2World(layer, edge, t, snapshot)
+        AodStageHook.applyV2Clock(layer, edge, t, layers.aodClockScale, snapshot)
+        layer.bindContentAlpha(snapshot.contentAlpha)
         AodStageHook.applyV2Effect(layer, edge, t, wallpaperZoom)
         layer.bind(params, layers, playing = true)
     }
@@ -304,16 +299,6 @@ object AodStageV2Controller {
             }
         } catch (t: Throwable) {
             Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
-        }
-    }
-
-    /** 底图来源开关：起边时读一次，幕布每帧复用（与旧链、App 预览同口径）。 */
-    private fun currentWorldSystemWallpaper(): Boolean {
-        val a = api ?: return Prefs.DEFAULT_ALIVE_AOD_WALLPAPER
-        return try {
-            Prefs.read(a).getBoolean(Prefs.KEY_ALIVE_AOD_WALLPAPER, Prefs.DEFAULT_ALIVE_AOD_WALLPAPER)
-        } catch (t: Throwable) {
-            Prefs.DEFAULT_ALIVE_AOD_WALLPAPER
         }
     }
 

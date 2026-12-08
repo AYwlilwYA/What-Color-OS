@@ -25,11 +25,11 @@ class MaskVeilParityContractTest {
 
     private fun preview(): String = File(
         "src/main/kotlin/com/coloros16/liquidglass/ui/aod/AodPreviewView.kt",
-    ).readText()
+    ).readText().lines().joinToString(10.toChar().toString())
 
     private fun layer(): String = File(
         "src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodTransitionLayer.kt",
-    ).readText()
+    ).readText().lines().joinToString(10.toChar().toString())
 
     private fun body(text: String, name: String): String {
         val at = text.indexOf("fun $name(")

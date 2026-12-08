@@ -15,10 +15,12 @@ import android.view.ViewConfiguration
 import com.coloros16.liquidglass.R
 import com.coloros16.liquidglass.engine.AodInfoRow
 import com.coloros16.liquidglass.engine.ClockPerspective
+import com.coloros16.liquidglass.engine.HandPaintLayout
 import com.coloros16.liquidglass.engine.SceneSkyMath
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.from
 import com.coloros16.liquidglass.engine.to
+import com.coloros16.liquidglass.engine.edit.AodSceneCapsule
 import com.coloros16.liquidglass.engine.edit.ClockFonts
 import com.coloros16.liquidglass.engine.edit.ClockInfo
 import com.coloros16.liquidglass.engine.edit.ClockLayout
@@ -390,6 +392,8 @@ class AodPreviewEditDelegate(private val host: View) {
         if (state != SceneState.AOD && state != SceneState.LOCK) return
         // 选框/手柄与时钟同源：clockBounds 只在拉伸里更新，冷启或拖动后会落后一步
         measureClockBounds(s, w, h)
+        // 只读预览页画这些辅助线会被当成原生画面的一部分（锁屏多出一条虚线）
+        if (!interactive) return
         if (selection != null) drawSelection(canvas, s, w, h)
         drawGuides(canvas, w, h)
     }
@@ -405,13 +409,14 @@ class AodPreviewEditDelegate(private val host: View) {
         surfaceState: SceneState = state,
         infoBatteryPercent: Int? = null,
         infoBatteryEnabled: Boolean = false,
+        sceneCapsule: AodSceneCapsule? = null,
     ): Boolean {
         if (surfaceState != SceneState.AOD && surfaceState != SceneState.LOCK) return false
         val s = settingsOf(surfaceState) ?: return false
         lastTimeText = time
         drawClock(
             canvas, s, w, h, time, date, sceneColor, surfaceState,
-            infoBatteryPercent, infoBatteryEnabled,
+            infoBatteryPercent, infoBatteryEnabled, sceneCapsule,
         )
         return true
     }
@@ -448,6 +453,17 @@ class AodPreviewEditDelegate(private val host: View) {
     /** 场景锚点（预览时钟默认位）由外部注入；布局偏移=用户位-锚点位。 */
     var anchorOf: ((SceneState) -> Pair<Float, Float>)? = null
 
+    /**
+     * 锚点自身缩放（锁屏系统锚点 0.62）由外部注入，与用户缩放相乘。
+     *
+     * 真机自绘钟走状态机 pose.scale，预览静态面不走状态机，须显式取同一份锚点缩放；
+     * 不乘会让非场景锁屏预览钟比真机大 1.6 倍。
+     */
+    var anchorScaleOf: ((SceneState) -> Float)? = null
+
+    private fun clockScaleOf(s: LockLayoutSettings, surfaceState: SceneState): Float =
+        s.clockScale * (anchorScaleOf?.invoke(surfaceState) ?: 1f)
+
     private fun offsetOf(state: SceneState): Pair<Float, Float> {
         val s = when (state) {
             SceneState.AOD -> aodSettings
@@ -482,6 +498,16 @@ class AodPreviewEditDelegate(private val host: View) {
             ClockLayout.configToVisual(s.clockY, ay, overlay.defaultYOf(surf)) * h
     }
 
+    /** 当前布局配置下的时钟基值中心（手机框归一化），供元素布局选框与绘制同源对齐。 */
+    fun clockBaseCenter(state: SceneState): Pair<Float, Float>? {
+        val s = settingsOf(state) ?: return null
+        val w = phoneRect.width()
+        val h = phoneRect.height()
+        if (w <= 0f || h <= 0f) return null
+        val c = clockCenterPx(s, w, h, state)
+        return c.first / w to c.second / h
+    }
+
     private fun drawClock(
         canvas: Canvas,
         s: LockLayoutSettings,
@@ -493,16 +519,18 @@ class AodPreviewEditDelegate(private val host: View) {
         surfaceState: SceneState = state,
         infoBatteryPercent: Int? = null,
         infoBatteryEnabled: Boolean = false,
+        sceneCapsule: AodSceneCapsule? = null,
     ) {
         val center = clockCenterPx(s, w, h, surfaceState)
         drawClockAt(
             canvas, w, h,
             center.first, center.second,
-            s.clockScale, colorOf(s, sceneColor), typefaceOf(s), s.clock.letterSpacing, s.clock.info,
+            clockScaleOf(s, surfaceState), colorOf(s, sceneColor), typefaceOf(s), s.clock.letterSpacing, s.clock.info,
             time, date, 1f, 0f, s.clockStretchX, s.clockStretchY,
             infoBatteryPercent, infoBatteryEnabled,
             ClockPerspective.Tilt(s.clockTiltX, s.clockTiltY, s.clockPerspective),
             s.clock.glassTint,
+            sceneCapsule,
         )
     }
 
@@ -524,6 +552,8 @@ class AodPreviewEditDelegate(private val host: View) {
         direct: Boolean = false,
         infoBatteryPercent: Int? = null,
         infoBatteryEnabled: Boolean = false,
+        sceneCapsule: AodSceneCapsule? = null,
+        handPaint: Boolean = false,
     ): Boolean {
         lastTimeText = time
         val fromState = edge?.from ?: state
@@ -554,9 +584,11 @@ class AodPreviewEditDelegate(private val host: View) {
             -1
         }
         drawClockAt(
-            canvas, w, h, cx, cy, scale, color, typefaceOf(dom), dom.clock.letterSpacing,
+            canvas, w, h, cx, cy, scale, color,
+            if (handPaint) ClockTypefaces.handPaint(host.context) else typefaceOf(dom),
+            dom.clock.letterSpacing,
             dom.clock.info, time, date, alpha, rotationDeg, stretchX, stretchY,
-            infoBatteryPercent, infoBatteryEnabled, tilt, dom.clock.glassTint,
+            infoBatteryPercent, infoBatteryEnabled, tilt, dom.clock.glassTint, sceneCapsule, handPaint,
         )
         if (rotated >= 0) canvas.restoreToCount(rotated)
         if (layer >= 0) canvas.restoreToCount(layer)
@@ -603,6 +635,8 @@ class AodPreviewEditDelegate(private val host: View) {
         infoBatteryEnabled: Boolean = false,
         tilt: ClockPerspective.Tilt? = null,
         glassTint: Boolean = false,
+        sceneCapsule: AodSceneCapsule? = null,
+        handPaint: Boolean = false,
     ) {
         val infoOverride = if (infoBatteryEnabled) {
             AodInfoRow.text(infoBatteryPercent, ClockGlyphPainter.infoText(info))
@@ -622,7 +656,18 @@ class AodPreviewEditDelegate(private val host: View) {
             time, date, color, EditChromePainter.DATE_COLOR,
             typeface, dateTypeface(), letterSpacing, info,
             clockPaint, subPaint, clockBounds, EditChromePainter.CLOCK_PAD_DP * density,
-            stretchX, stretchY, infoOverride, tilt = tilt, glass = glass,
+            stretchX, stretchY, infoOverride, sceneCapsule = sceneCapsule, tilt = tilt, glass = glass,
+            handPaint = if (handPaint) {
+                ClockGlyphPainter.HandPaintRows(
+                    dateSizeRatio = HandPaintLayout.DATE_FONT_RATIO,
+                    dateCenterOffset = HandPaintLayout.DATE_CENTER_DELTA,
+                    infoCenterOffset = HandPaintLayout.INFO_CENTER_DELTA,
+                    colorStart = HandPaintLayout.GRADIENT_START,
+                    colorEnd = HandPaintLayout.GRADIENT_END,
+                )
+            } else {
+                null
+            },
         )
     }
 
@@ -674,8 +719,8 @@ class AodPreviewEditDelegate(private val host: View) {
     }
 
     /**
-     * 锁屏通知安全线（近似）：系统安全线由 hook 侧读通知容器位置后夹紧时钟，
-     * 预览拿不到系统值，按默认时钟底边 + 系统底部边距近似，并标注「近似」。
+     * 锁屏通知区顶部（近似）：C15 原生布局跟随自绘钟底边，C16 再叠一个原生底部边距。
+     * 预览画在时钟框底边，拖动时钟时线跟着走（通知区随钟下移，不再夹紧时钟）。
      */
     private fun drawNotifSafeLine(canvas: Canvas, w: Float, h: Float) {
         val fraction = notifSafeLineFraction(h)
@@ -691,41 +736,19 @@ class AodPreviewEditDelegate(private val host: View) {
         )
     }
 
-    /** 通知安全线占屏高比例：系统时钟默认位底边 + 系统锁屏底部边距。 */
+    /** 通知区顶部占屏高比例：自绘钟底边（C16 叠原生锁屏底部边距）。 */
     private fun notifSafeLineFraction(h: Float): Float {
         if (h <= 0f || clockBounds.height() <= 0f) return -1f
-        val defaultY = com.coloros16.liquidglass.engine.edit.EditAnchorOverlay.defaultYOf(surface)
-        val bottom = defaultY * h + clockBounds.height() / 2f
-        return ((bottom + keyguardBottomMarginPx()) / h).coerceIn(0f, 1f)
+        val margin = if (Build.VERSION.SDK_INT >= 36) keyguardBottomMarginPx() else 0f
+        return ((clockBounds.bottom + margin) / h).coerceIn(0f, 1f)
     }
 
-    /** 系统锁屏底部边距；取不到时按 0 处理（安全线贴着默认时钟底边）。 */
+    /** 系统锁屏底部边距；取不到时按 0 处理。 */
     private fun keyguardBottomMarginPx(): Float {
         val id = host.resources.getIdentifier(
             "keyguard_status_view_bottom_margin", "dimen", "android",
         )
         return if (id != 0) host.resources.getDimension(id) else 0f
-    }
-
-    /** 锁屏时钟中心允许的最大归一化 Y：框底边不得越过通知安全线。 */
-    private fun notifSafeCenterLimit(h: Float): Float {
-        if (state != SceneState.LOCK || h <= 0f || clockBounds.height() <= 0f) return 1f
-        val line = notifSafeLineFraction(h)
-        if (line <= 0f) return 1f
-        return (line - clockBounds.height() / 2f / h).coerceIn(0f, 1f)
-    }
-
-    private var lastNotifClampAt = 0L
-
-    private fun logNotifClamp(cy: Float, h: Float) {
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastNotifClampAt < 800L) return
-        lastNotifClampAt = now
-        Lg.i(
-            TAG,
-            "clock-notif-clamp cy=${"%.3f".format(cy)} bottom=${"%.3f".format(cy + clockBounds.height() / 2f / h)}" +
-                " line=${"%.3f".format(notifSafeLineFraction(h))} approx=true",
-        )
     }
 
     private fun findRect(list: List<Pair<String, RectF>>, id: String?): RectF? =
@@ -786,13 +809,11 @@ class AodPreviewEditDelegate(private val host: View) {
                 val ax = anchor?.first ?: overlay.defaultX()
                 val ay = anchor?.second ?: overlay.defaultYOf(surface)
                 val visualCx = clampVisualCenter(nx, clockBounds.width() / 2f, w)
-                val rawCy = if (axis == EditAxis.HORIZONTAL_ONLY) {
+                val visualCy = if (axis == EditAxis.HORIZONTAL_ONLY) {
                     clockBounds.centerY() / h
                 } else {
                     clampVisualCenter(ny, clockBounds.height() / 2f, h)
                 }
-                val visualCy = rawCy.coerceAtMost(notifSafeCenterLimit(h))
-                if (visualCy < rawCy) logNotifClamp(visualCy, h)
                 val result = ClockLayout.snapVisualCenter(
                     visualCx, visualCy, surface, s.snapEnabled,
                     fitsX = { clampVisualCenter(it, clockBounds.width() / 2f, w) == it },
@@ -918,7 +939,7 @@ class AodPreviewEditDelegate(private val host: View) {
     }
 
     private fun measureClockBounds(s: LockLayoutSettings, w: Float, h: Float) {
-        val size = ClockLayout.fontPx(w, h, s.clockScale)
+        val size = ClockLayout.fontPx(w, h, clockScaleOf(s, state))
         clockPaint.textSize = size
         clockPaint.typeface = typefaceOf(s)
         clockPaint.letterSpacing = s.clock.letterSpacing

@@ -103,20 +103,15 @@ class AodDriftWeightContractTest {
 
     // ---------------------------------------------------------------- 接线
 
-    /** 镜片与照片两条世界层分支都按权重取漂移，不再各写一套门。 */
+    /** 镜片/照片/月球/手绘四条世界层分支都按权重取漂移，不再各写一套门。 */
     @Test
     fun worldLayersWeightDrift() {
         val src = world()
-        assertEquals(
-            "镜片与照片各一处按权重取漂移",
-            2,
-            Regex("""AodDrift\.offsetY\(SystemClock\.uptimeMillis\(\)\) \*""").findAll(src).count(),
-        )
-        assertEquals(
-            "权重来自共用引擎口径",
-            2,
-            Regex("""AodClockEntry\.weightOf\(edge, t, state\)""").findAll(src).count(),
-        )
+        for (fn in listOf("drawLens", "drawPhoto", "drawMoon", "drawHandPaint")) {
+            val b = body(src, fn)
+            assertTrue("$fn 必须取漂移", b.contains("AodDrift.offsetY("))
+            assertTrue("$fn 漂移必须按息屏权重缩放", b.contains("AodClockEntry.weightOf("))
+        }
         assertFalse(
             "照片分支不再转场硬置零",
             src.contains("if (edge == null && state == SceneState.AOD)"),
@@ -140,10 +135,24 @@ class AodDriftWeightContractTest {
     /** 转场调用点把边权重同时交给漂移与落位诊断。 */
     @Test
     fun stagePassesEdgeWeightToDriftAndDiagnostic() {
+        val eval = body(stage(), "evaluateClockAnchor")
+        assertTrue("权重取自边", eval.contains("AodClockEntry.weightOf(edge, t, SceneState.AOD)"))
+        assertTrue("漂移吃权重", eval.contains("withDrift(base, driftWeight)"))
         val apply = body(stage(), "applyClockAnchor")
-        assertTrue("权重取自边", apply.contains("AodClockEntry.weightOf(edge, t, SceneState.AOD)"))
-        assertTrue("漂移吃权重", apply.contains("withDrift(base, surface, driftWeight)"))
         assertTrue("诊断同源", apply.contains("\"stage\", driftWeight"))
+    }
+
+    /** 漂移只看权重：边内面已切到锁屏时仍按息屏占比介入，起点不跳。 */
+    @Test
+    fun driftGateIsWeightNotSurface() {
+        val drift = body(stage(), "withDrift")
+        assertFalse("不得按面硬挡", drift.contains("surface != EditSurface.AOD"))
+        assertTrue("无权重不叠", drift.contains("if (w <= 0f) return anchor"))
+        val statics = body(stage(), "applyStaticClock")
+        assertTrue(
+            "静止锁屏传零权重",
+            statics.contains("withDrift(anchor, if (surface == EditSurface.AOD) 1f else 0f)"),
+        )
     }
 
     /** 落位诊断里的 drift 必须反映实际叠加值，否则 E2 对账会被误导。 */

@@ -79,7 +79,8 @@ class AodPhotoChannelContractTest {
         val s = settings()
         assertTrue("选图走通道落盘", s.contains("AodPhotoChannel.import(this, slot, uri)"))
         assertTrue("落盘失败保留原 SAF uri 行为", s.contains("channelUri ?: uri.toString()"))
-        assertTrue("落盘后刷新预览", s.contains("as? AodDisplayController)?.refresh()"))
+        assertTrue("落盘后刷新预览", s.contains("display?.refresh()"))
+        assertTrue("面板常开选图后刷新清单", s.contains("display?.refreshSettingsPanel()"))
         assertTrue("解码不占主线程", s.contains("name = \"aod-photo-import\""))
     }
 

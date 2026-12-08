@@ -344,4 +344,33 @@ class LiquidEffectMathTest {
         assertEquals(0f, out[0], 1e-4f)
         assertEquals(-0.4f * 0.1f, out[1], 1e-4f)
     }
+
+    @Test
+    fun `折射档焦散强度取原版四档表`() {
+        assertEquals(0.05f, LiquidEffectMath.causticStrengthFor(1), 1e-6f)
+        assertEquals(0.133f, LiquidEffectMath.causticStrengthFor(2), 1e-6f)
+        assertEquals(0.166f, LiquidEffectMath.causticStrengthFor(3), 1e-6f)
+        assertEquals(0.2f, LiquidEffectMath.causticStrengthFor(4), 1e-6f)
+        assertEquals(0.05f, LiquidEffectMath.causticStrengthFor(0), 1e-6f)
+        assertEquals(0.2f, LiquidEffectMath.causticStrengthFor(9), 1e-6f)
+    }
+
+    @Test
+    fun `折射档只改焦散强度波与高光不变`() {
+        val g1 = LiquidEffectMath.paramsFor(1f, 1)
+        val g4 = LiquidEffectMath.paramsFor(1f, 4)
+        assertEquals(0.05f, g1.caustic, 1e-6f)
+        assertEquals(0.2f, g4.caustic, 1e-6f)
+        assertEquals(g1.waves, g4.waves, 0f)
+        assertEquals(g1.highlights, g4.highlights, 0f)
+    }
+
+    @Test
+    fun `缺省折射档与原行为一致`() {
+        val legacy = LiquidEffectMath.paramsFor(0.7f)
+        val explicit = LiquidEffectMath.paramsFor(0.7f, 1)
+        assertEquals(legacy.caustic, explicit.caustic, 0f)
+        assertEquals(legacy.waves, explicit.waves, 0f)
+        assertEquals(legacy.highlights, explicit.highlights, 0f)
+    }
 }

@@ -61,14 +61,21 @@ class ContentWindowContractTest {
         return win
     }
 
-    private fun photoWin(scale: Float, x: Float, y: Float, angle: Float = 0f): ContentWindow.Window {
+    private fun photoWin(
+        scale: Float,
+        x: Float,
+        y: Float,
+        angle: Float = 0f,
+        centerDx: Float = 0f,
+        centerDy: Float = 0f,
+    ): ContentWindow.Window {
         val v = FloatArray(8)
         v[PhotoStyle.SLOT_SCALE] = scale
         v[PhotoStyle.SLOT_X] = x
         v[PhotoStyle.SLOT_Y] = y
         v[PhotoStyle.SLOT_ROTATION] = angle
         val win = ContentWindow.Window()
-        ContentWindow.photo(v, w, h, win)
+        ContentWindow.photo(v, w, h, win, centerDx, centerDy)
         return win
     }
 
@@ -117,9 +124,22 @@ class ContentWindowContractTest {
         assertEquals("side=min(w,h)*SLOT_SCALE", minOf(w, h) * 0.986f, win.side, 1e-3f)
         assertEquals("uCenter.x=w*(SLOT_X+0.5)", w * (0.5f + 0.5f), win.centerX, 1e-3f)
         assertEquals("uCenter.y=h*(0.5-SLOT_Y)", h * (0.5f - 0.435f), win.centerY, 1e-3f)
-        assertTrue("渲染器确实这么算 uCenter", photoRenderer.contains("width * (values[PhotoStyle.SLOT_X] + 0.5f)"))
-        assertTrue("渲染器确实这么算 uCenter.y", photoRenderer.contains("height * (0.5f - values[PhotoStyle.SLOT_Y])"))
+        assertTrue("渲染器确实这么算 uCenter", photoRenderer.contains("width * (values[PhotoStyle.SLOT_X] + 0.5f + centerDx)"))
+        assertTrue("渲染器确实这么算 uCenter.y", photoRenderer.contains("height * (0.5f - values[PhotoStyle.SLOT_Y] + centerDy)"))
         assertTrue("渲染器确实这么算 side", photoRenderer.contains("min(width, height) * values[PhotoStyle.SLOT_SCALE]"))
+    }
+
+    /** ★元素偏移只平移窗口中心：默认零偏时与基值逐值相等，带偏时两侧同量。 */
+    @Test
+    fun squareCenterFollowsElementOffset() {
+        val base = photoWin(0.986f, 0.5f, 0.435f)
+        val shifted = photoWin(0.986f, 0.5f, 0.435f, centerDx = 0.12f, centerDy = 0.03f)
+        assertEquals("零偏不改变中心", base.centerX, shifted.centerX - w * 0.12f, 1e-3f)
+        assertEquals("纵向同量", base.centerY, shifted.centerY - h * 0.03f, 1e-3f)
+        assertEquals("尺寸不随偏移变", base.side, shifted.side, 1e-3f)
+        assertTrue("内容窗口按偏移平移", File(
+            "src/main/kotlin/com/coloros16/liquidglass/engine/ContentWindow.kt",
+        ).readText().contains("values[PhotoStyle.SLOT_X] + 0.5f + centerDx"))
     }
 
     /** 方窗判定与 shader 的 local∈[0,1] 逐点对账（无旋转）。 */
@@ -321,7 +341,7 @@ class ContentWindowContractTest {
         val sail = body(preview, "drawSailScene")
         assertTrue("镜片必须建圆窗", sail.contains("ContentWindow.lens(lensPose, w, h, contentWindow)"))
         val photo = body(preview, "drawPhotoScene")
-        assertTrue("照片必须建方窗", photo.contains("ContentWindow.photo(photoMotion.v, w, h, contentWindow)"))
+        assertTrue("照片必须建方窗", photo.contains("ContentWindow.photo(photoMotion.v, w, h, contentWindow, photoOff.dx, photoOff.dy)"))
         for (b in listOf(sail to "drawSailScene", photo to "drawPhotoScene")) {
             val clipAt = b.first.indexOf("clipContentWindow(canvas, w, h, contentWindow)")
             val drawAt = b.first.indexOf("drawLockOverlay(canvas, w, h, 1f)")

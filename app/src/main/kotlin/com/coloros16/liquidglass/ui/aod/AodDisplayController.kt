@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -33,7 +34,11 @@ import com.coloros16.liquidglass.engine.TransitionClock
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.WallpaperAccessPolicy
 import com.coloros16.liquidglass.engine.effect.EffectSettings
+import com.coloros16.liquidglass.engine.edit.EditSurface
+import com.coloros16.liquidglass.engine.edit.ElementLayout
+import com.coloros16.liquidglass.engine.edit.ElementOffset
 import com.coloros16.liquidglass.engine.from
+import com.coloros16.liquidglass.config.ElementOffsetStore
 import com.coloros16.liquidglass.engine.to
 import com.coloros16.liquidglass.engine.transitionEdgeOf
 import com.coloros16.liquidglass.log.Lg
@@ -62,6 +67,9 @@ class AodDisplayController(
     private val pickWallpaper: ((SceneState) -> Unit)? = null,
     /** 面板内跳独立页（编辑画布）：先关面板再压屏，null 时只记日志不跳。 */
     private val openScreen: ((String) -> Unit)? = null,
+    /** 元素布局偏移落盘（本地权威 + 框架同步由宿主实现）。 */
+    private val writeElementOffset: (EditSurface, String, String, ElementOffset) -> Unit =
+        { _, _, _, _ -> },
 ) : AodStateBar.Listener {
 
     private companion object {
@@ -86,10 +94,17 @@ class AodDisplayController(
     private lateinit var cancel: TextView
     private lateinit var header: TextView
     private lateinit var dockBar: LinearLayout
+    private lateinit var elementOverlay: ElementLayoutOverlayView
 
     private var bound = false
-    private var dockState: SceneState? = null
+    private var dockKey: String? = null
+    private var elementEdit = false
+    private var elementSurface = EditSurface.AOD
+    private var elementOffsets: Map<String, ElementOffset> = emptyMap()
+    private var elementEntryOffsets: Map<String, ElementOffset> = emptyMap()
+    private var elementSpecs: List<com.coloros16.liquidglass.engine.edit.ElementSpec> = emptyList()
     private var settingsSheet: BottomSheetDialog? = null
+    private var settingsPanel: AodSettingsController? = null
     private var editPanel: AodInlineEditPanel? = null
     private var scene3dActive = false
     private var scene3dCheckedAt = 0L
@@ -188,6 +203,25 @@ class AodDisplayController(
             ?: return missing("aodHeaderLabel")
         dockBar = root.findViewById(R.id.aodDockBar)
             ?: return missing("aodDockBar")
+        elementOverlay = root.findViewById(R.id.aodElementOverlay)
+            ?: return missing("aodElementOverlay")
+        elementOverlay.listener = object : ElementLayoutOverlayView.Listener {
+            override fun onElementSelected(id: String) {
+                dockKey = null
+                rebuildDock()
+            }
+
+            override fun onElementMoved(id: String, offset: ElementOffset) {
+                elementOffsets = elementOffsets + (id to offset)
+                preview.setElementOffsetsOverride(elementOffsets)
+            }
+
+            override fun onElementMoveEnded(id: String, offset: ElementOffset) {
+                elementOffsets = elementOffsets + (id to offset)
+                writeElementOffset(elementSurface, draftId, id, offset)
+                Lg.i(TAG, "element move surface=$elementSurface style=$draftId id=$id dx=${offset.dx} dy=${offset.dy}")
+            }
+        }
 
         bound = true
         appliedConfigId = localPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
@@ -212,8 +246,8 @@ class AodDisplayController(
             }
         }
 
-        cancel.setOnClickListener { cancelDraft() }
-        apply.setOnClickListener { applyDraft() }
+        cancel.setOnClickListener { if (elementEdit) exitElementEdit(revert = true) else cancelDraft() }
+        apply.setOnClickListener { if (elementEdit) exitElementEdit() else applyDraft() }
         rebuildDock()
         bindInlineEdit()
 
@@ -258,6 +292,11 @@ class AodDisplayController(
         }
         appliedEnabled = readBoolean(Prefs.KEY_ALIVE_AOD_STYLE, Prefs.DEFAULT_ALIVE_AOD_STYLE)
         updateUi()
+    }
+
+    /** 外部改了配置（如照片导入完成）后刷新已打开的设置面板清单，否则「清除图片」行不会出现。 */
+    fun refreshSettingsPanel() {
+        settingsPanel?.refresh()
     }
 
     override fun onTap(index: Int) {
@@ -440,6 +479,7 @@ class AodDisplayController(
     }
 
     private fun updateUi() {
+        if (elementEdit) exitElementEdit()
         refreshWallpapersIfChanged()
         val style = styleOf(draftId)
         preview.style = style
@@ -465,6 +505,10 @@ class AodDisplayController(
             effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.LOCK_WP_BLUR) / 100f
         preview.lockSpecialIntensity =
             effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.LOCK_SP_INTENSITY) / 100f
+        preview.lockSpecialArea = effects.specialArea
+        preview.liquidRefraction = effects.liquidRefraction
+        preview.effectMaskText = readString(Prefs.KEY_EFFECT_SPECIAL_MASK, "").ifBlank { null }
+        preview.effectPatternText = readString(Prefs.KEY_EFFECT_SPECIAL_PATTERN, "").ifBlank { null }
         preview.aodGlassWeak = effects.aodGlassWeak
         preview.lockGlassWeak = effects.lockGlassWeak
         preview.lockSpecialGyroGain =
@@ -480,6 +524,7 @@ class AodDisplayController(
         )
         preview.aodAlwaysPlay = effects.aodAlwaysPlay
         preview.aodInfoBattery = effects.aodInfoBattery
+        preview.aodSceneInfo = effects.aodSceneInfo
         preview.aodClockHidden = readBoolean(
             Prefs.KEY_AOD_CLOCK_HIDDEN,
             Prefs.DEFAULT_AOD_CLOCK_HIDDEN,
@@ -580,9 +625,11 @@ class AodDisplayController(
             val a = sceneSpecAnchor(state)
             a.centerX to a.centerY
         }
+        delegate.anchorScaleOf = { state -> sceneSpecAnchor(state).scale }
         delegate.lockSettings = readLayout(com.coloros16.liquidglass.engine.edit.EditSurface.LOCK)
         delegate.aodSettings = readLayout(com.coloros16.liquidglass.engine.edit.EditSurface.AOD)
-        delegate.interactive = true
+        // 预览页只读：时钟编辑迁到「元素布局」编辑态，旧内联拖拽不再上岗
+        delegate.interactive = false
         delegate.listener = object : AodPreviewEditDelegate.Listener {
             override fun onClockTapped() {
                 editPanel?.showClockPanel(currentLayout() ?: return)
@@ -623,31 +670,111 @@ class AodDisplayController(
         Lg.i(TAG, "inline edit bound lock=${delegate.lockSettings != null} aod=${delegate.aodSettings != null}")
     }
 
+    /** 可拖元素：渲染侧已接偏移消费的才放开；其余灰框不可拖。 */
+    private fun renderedElements(): Set<String> = setOf(
+        ElementLayout.CLOCK,
+        ElementLayout.LENS,
+        ElementLayout.PAINT,
+        ElementLayout.TEXT,
+        ElementLayout.PHOTO,
+    )
+
     /**
-     * 设置行「编辑」→ 就地编辑：关面板、把预览落到该态、选中时钟露出手柄。
+     * 进入「元素布局」编辑态：只读预览 + 选框拖拽，偏移只叠加不替换场景基值。
      *
-     * 正在播动画或拖动时不硬切，只选中当前态，避免打断转场。
+     * 与预览共用同一渲染器，避免第二套预览与真机不一致；退出即恢复三态条与底栏。
      */
-    private fun enterInlineEdit(editPageId: String) {
+    private fun enterElementEdit() {
         settingsSheet?.dismiss()
         settingsSheet = null
-        val target =
-            if (editPageId == AodSettingsPages.PAGE_AOD_EDIT) SceneState.AOD else SceneState.LOCK
-        val busy = playing || scrub || settling
-        if (!busy && current != target) {
-            current = target
-            rebuildDock()
-            preview.render(target, null, 0f)
-            bar.setActive(indexOf(target))
+        if (playing || scrub || settling) {
+            toast(context.getString(R.string.settings_aod_element_busy))
+            Lg.i(TAG, "element edit skipped busy playing=$playing scrub=$scrub settling=$settling")
+            return
         }
-        preview.edit.selectClock()
-        hint.text = context.getString(R.string.settings_aod_edit_inline_hint)
-        Lg.i(TAG, "inline edit enter page=$editPageId target=$target busy=$busy state=$current")
+        elementSurface = if (current == SceneState.AOD) EditSurface.AOD else EditSurface.LOCK
+        elementSpecs = ElementLayout.elements(elementSurface, draftId)
+        elementOffsets = elementSpecs.associate {
+            it.id to ElementOffsetStore.read(localPrefs, elementSurface, draftId, it.id)
+        }
+        elementEntryOffsets = elementOffsets
+        elementOverlay.surface = elementSurface
+        elementOverlay.enabledIds = renderedElements()
+        elementOverlay.contentRect = RectF().also { preview.phoneBounds(it) }
+        elementOverlay.baseCenter = { id -> elementBaseCenter(id) }
+        elementOverlay.setSpecs(elementSpecs, elementOffsets)
+        elementOverlay.visibility = View.VISIBLE
+        preview.setElementOffsetsOverride(elementOffsets)
+        elementEdit = true
+        header.text = context.getString(R.string.settings_aod_element_title)
+        hint.text = context.getString(R.string.settings_aod_element_hint)
+        apply.text = context.getString(R.string.settings_aod_element_done)
+        apply.isEnabled = true
+        apply.alpha = 1f
+        bar.visibility = View.GONE
+        rebuildDock()
+        Lg.i(
+            TAG,
+            "element edit enter surface=$elementSurface style=$draftId " +
+                "elements=${elementSpecs.map { it.id }} enabled=${renderedElements()}",
+        )
     }
 
+    /** 退出编辑态：清实时覆盖、恢复三态条与底栏，按落盘值重绘；取消时回滚到进入时快照。 */
+    private fun exitElementEdit(revert: Boolean = false) {
+        if (!elementEdit) return
+        if (revert) {
+            for (spec in elementSpecs) {
+                val entry = elementEntryOffsets[spec.id] ?: ElementOffset.ZERO
+                writeElementOffset(elementSurface, draftId, spec.id, entry)
+            }
+            Lg.i(TAG, "element edit cancel revert surface=$elementSurface style=$draftId")
+        }
+        elementEdit = false
+        elementOverlay.visibility = View.GONE
+        preview.setElementOffsetsOverride(null)
+        header.text = context.getString(styleOf(draftId).nameRes)
+        hint.text = defaultHint
+        apply.text = context.getString(R.string.settings_aod_apply)
+        val dirty = draftId != appliedId || draftConfigId != appliedConfigId
+        val canApply = dirty || !appliedEnabled
+        apply.isEnabled = canApply
+        apply.alpha = if (canApply) 1f else 0.45f
+        bar.visibility = View.VISIBLE
+        rebuildDock()
+        preview.render(current, null, 0f)
+        Lg.i(TAG, "element edit exit surface=$elementSurface style=$draftId")
+    }
+
+    /** 选框几何取真实基值：与预览绘制同源（时钟=配置叠加锚点的绘制中心，镜片=世界层圆心）。 */
+    private fun elementBaseCenter(id: String): Pair<Float, Float>? {
+        val state = if (elementSurface == EditSurface.AOD) SceneState.AOD else SceneState.LOCK
+        return preview.elementBaseCenter(state, id)
+    }
+
+    private fun resetSelectedElement() {
+        val id = elementOverlay.selectedId ?: return
+        val zero = ElementOffset.ZERO
+        elementOffsets = elementOffsets + (id to zero)
+        elementOverlay.updateOffset(id, zero)
+        preview.setElementOffsetsOverride(elementOffsets)
+        writeElementOffset(elementSurface, draftId, id, zero)
+        Lg.i(TAG, "element reset surface=$elementSurface style=$draftId id=$id")
+    }
+
+    /**
+     * 场景锚点：场景样式取目录锚点；非场景样式回落绘制缺省位。
+     *
+     * 非场景锁屏不能给 0.5（那会让锁屏钟压到小组件上），按 drawLock 的缺省位放回上方。
+     */
     private fun sceneSpecAnchor(state: SceneState): com.coloros16.liquidglass.engine.ClockAnchor =
         AodSceneCatalog.forStyle(draftId)?.clockAnchors?.get(state)
-            ?: com.coloros16.liquidglass.engine.ClockAnchor()
+            ?: when (state) {
+                // 无世界契约的款式与 hook / 独立编辑页同源：缺省位取自编辑基线，不另立一套数
+                SceneState.AOD -> com.coloros16.liquidglass.engine.ClockAnchorCompose.baseOf(EditSurface.AOD)
+                SceneState.LOCK -> com.coloros16.liquidglass.engine.ClockAnchorCompose.baseOf(EditSurface.LOCK)
+                SceneState.HOME -> com.coloros16.liquidglass.engine.ClockAnchor(centerX = 0.5f, centerY = 0.5f)
+            }
 
     private fun currentLayout(): com.coloros16.liquidglass.engine.edit.LockLayoutSettings? =
         if (current == SceneState.AOD) preview.edit.aodSettings else preview.edit.lockSettings
@@ -677,11 +804,68 @@ class AodDisplayController(
         return scene3dActive
     }
 
-    /** 按当前三态重建圆钮：息屏与锁屏 4（效果/壁纸/样式/其他）、桌面 3（壁纸/样式/其他）。 */
+    /**
+     * 按当前三态重建圆钮：息屏与锁屏 4（效果/壁纸/样式/其他）+ 布局、桌面 3。
+     *
+     * 编辑态换成元素 chips + 重置；chip 选中态与选框联动。
+     */
     private fun rebuildDock() {
-        if (!::dockBar.isInitialized || dockState == current) return
-        dockState = current
+        val key = "$current|$elementEdit"
+        if (!::dockBar.isInitialized || dockKey == key) return
+        dockKey = key
         dockBar.removeAllViews()
+        if (elementEdit) {
+            for (spec in elementSpecs) {
+                val enabled = spec.id in renderedElements()
+                val selected = spec.id == elementOverlay.selectedId
+                val chip = TextView(context).apply {
+                    text = spec.label + if (enabled) "" else " · 未接"
+                    setTextColor(
+                        when {
+                            !enabled -> 0x59FFFFFF
+                            selected -> 0xFFFFFFFF.toInt()
+                            else -> 0xB8FFFFFF.toInt()
+                        },
+                    )
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setPadding(dpi(14f), dpi(8f), dpi(14f), dpi(8f))
+                    setBackgroundResource(
+                        if (selected) R.drawable.bg_aod_apply else R.drawable.bg_aod_float,
+                    )
+                    isEnabled = enabled
+                    isClickable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dpi(6f); marginEnd = dpi(6f) }
+                    setOnClickListener {
+                        elementOverlay.selectedId = spec.id
+                        dockKey = null
+                        rebuildDock()
+                    }
+                }
+                dockBar.addView(chip)
+            }
+            dockBar.addView(
+                TextView(context).apply {
+                    text = context.getString(R.string.settings_aod_element_reset)
+                    setTextColor(0xB8FFFFFF.toInt())
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setPadding(dpi(14f), dpi(8f), dpi(14f), dpi(8f))
+                    setBackgroundResource(R.drawable.bg_aod_float)
+                    isClickable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dpi(6f); marginEnd = dpi(6f) }
+                    setOnClickListener { resetSelectedElement() }
+                },
+            )
+            Lg.i(TAG, "dock rebuilt state=$current mode=elements chips=${elementSpecs.size}")
+            return
+        }
         val pages = AodSettingsPages.categoriesOf(current)
         for (pageId in pages) {
             val label = context.getString(AodSettingsPages.categoryLabel(pageId))
@@ -698,6 +882,39 @@ class AodDisplayController(
                 android.widget.ImageView(context).apply {
                     setBackgroundResource(R.drawable.bg_aod_dock)
                     setImageResource(AodSettingsPages.categoryIcon(pageId))
+                    setColorFilter(0xF2FFFFFF.toInt())
+                    setPadding(dpi(10f), dpi(10f), dpi(10f), dpi(10f))
+                    contentDescription = label
+                },
+                LinearLayout.LayoutParams(dpi(40f), dpi(40f)),
+            )
+            item.addView(
+                TextView(context).apply {
+                    text = label
+                    setTextColor(0xB8FFFFFF.toInt())
+                    textSize = 11f
+                    gravity = Gravity.CENTER
+                    setPadding(0, dpi(5f), 0, 0)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+            dockBar.addView(item)
+        }
+        if (current != SceneState.HOME) {
+            val label = context.getString(R.string.settings_aod_element_entry)
+            val item = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                setBackgroundResource(R.drawable.bg_aod_dock_press)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { enterElementEdit() }
+            }
+            item.addView(
+                android.widget.ImageView(context).apply {
+                    setBackgroundResource(R.drawable.bg_aod_dock)
+                    setImageResource(R.drawable.ic_row_config)
                     setColorFilter(0xF2FFFFFF.toInt())
                     setPadding(dpi(10f), dpi(10f), dpi(10f), dpi(10f))
                     contentDescription = label
@@ -754,6 +971,8 @@ class AodDisplayController(
             writeSettings = writeSettings,
             readBool = readBoolean,
             writeBool = writeBoolean,
+            readStr = readString,
+            writeStr = writeString,
             push = { screenId ->
                 val opener = openScreen
                 if (opener == null) {
@@ -771,8 +990,6 @@ class AodDisplayController(
             editAction = { action ->
                 when {
                     action == "widget_picker" -> currentLayout()?.let { editPanel?.showWidgetPicker(it) }
-                    action.startsWith("inline_edit:") ->
-                        enterInlineEdit(action.removePrefix("inline_edit:"))
                     else -> Lg.w(TAG, "edit action unknown=$action")
                 }
             },
@@ -781,7 +998,11 @@ class AodDisplayController(
         )
         controller.bind()
         settingsSheet = dialog
-        dialog.setOnDismissListener { settingsSheet = null }
+        settingsPanel = controller
+        dialog.setOnDismissListener {
+            settingsSheet = null
+            settingsPanel = null
+        }
         dialog.show()
         Lg.i(TAG, "panel open page=$pageId state=$current style=$draftId")
     }

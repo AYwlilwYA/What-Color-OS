@@ -19,13 +19,17 @@ import kotlin.math.tan
  * 相机在 (0,0,cameraZ) 朝 +Z，垂直视场角 fovDeg；球心与半径由调用方给。
  * 只负责绘制，位姿/光照由引擎求值后传入。
  */
-class AodMoonRenderer(context: Context) {
+class AodMoonRenderer(
+    context: Context,
+    albedoAsset: String = ALBEDO_ASSET,
+    normalAsset: String? = NORMAL_ASSET,
+) {
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val fallback = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    private val albedo: Bitmap? = load(context, ALBEDO_ASSET)
-    private val normal: Bitmap? = load(context, NORMAL_ASSET)
+    private val albedo: Bitmap? = load(context, albedoAsset)
+    private val normal: Bitmap? = normalAsset?.let { load(context, it) }
 
     private val albedoShader: BitmapShader? = albedo?.let {
         BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)

@@ -45,13 +45,13 @@ class AodWallpaperPreviewContractTest {
     }
 
     @Test
-    fun styleDeclaresPartialMaskWithWallpaperLabel() {
+    fun styleDeclaresFullFormWithWallpaperLabel() {
         val style = AodStyleCatalog.find(AodStyleCatalog.ID_WALLPAPER)
         assertEquals(AodStyleCatalog.ID_WALLPAPER, style.id)
-        assertEquals(AodForm.PARTIAL, style.form)
+        assertEquals(AodForm.FULL, style.form)
         assertEquals(AodTransition.MASK, style.transition)
         assertEquals(0xFF9AA8C0.toInt(), style.accent)
-        assertTrue("非全景形态要自绘不透明底", style.paintsOpaqueBase)
+        assertFalse("全景形态以调暗壁纸作整屏底，不自绘不透明底", style.paintsOpaqueBase)
     }
 
     @Test
@@ -122,9 +122,27 @@ class AodWallpaperPreviewContractTest {
             "光照取月相真值",
             draw.contains("MoonScenePhrase.phaseLightDirection(LunarDate.dayOf(today), moonLight)"),
         )
-        assertTrue("环境光与 hook 同值", draw.contains("MOON_AMBIENT"))
-        assertTrue("贴图未就绪时仍保留黑底", draw.contains("val texture = renderer.hasTexture()"))
-        assertTrue("月面只随 aodAlpha 出现", draw.contains("if (aodLayerAlpha > 0.002f)"))
+        assertTrue("环境光与 hook 同值", draw.contains("AodBodyScene.ambientOf(kind, MOON_AMBIENT)"))
+        assertTrue("贴图未就绪时仍保留黑底", draw.contains("val texture = renderer?.hasTexture() == true"))
+        assertTrue(
+            "月面只随 aodAlpha 且来源=桌面壁纸出现",
+            draw.contains("if (aodLayerAlpha > 0.002f && aodFollowsHomeWallpaper())"),
+        )
+    }
+
+    /** 息屏球体按桌面 3D 场景取图：几何/雪山留黑底，行星换贴图，与 hook 同一份判据。 */
+    @Test
+    fun previewBodyFollowsSceneKind() {
+        val view = src("ui/aod/AodPreviewView.kt")
+        val draw = body(view, "drawMoonScene")
+        assertTrue("按场景取天体", draw.contains("AodBodyScene.bodyOf(scene3dKind())"))
+        assertTrue("不可画场景留黑底", draw.contains("logMoonSkipScene()"))
+        assertTrue("半径按场景倍率", draw.contains("MoonSceneCamera.MOON_RADIUS * AodBodyScene.radiusOf(kind)"))
+        assertTrue("渲染器按种类缓存", view.contains("bodyRenderers[kind]"))
+        assertTrue("贴图取目录", view.contains("AodBodyAssets.albedoOf(kind)"))
+        assertTrue("法线仅月球", view.contains("AodBodyAssets.normalOf(kind)"))
+        assertTrue("场景 id 与 hook 同键", view.contains("Prefs.KEY_WALLPAPER_3D_SCENE"))
+        assertFalse("不得再固定月球渲染器", view.contains("private val moonRenderer by lazy"))
     }
 
     @Test

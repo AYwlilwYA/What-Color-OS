@@ -45,7 +45,7 @@ class WallpaperEffectSpecialContractTest {
     @Test
     fun specialEffectRendersOnTopOfWallpaperEffect() {
         val build = body(src(), "requestBuild")
-        val wp = build.indexOf("renderForSurface(slot.id, null")
+        val wp = Regex("""renderForSurface\(\s*slot\.id, null""").find(build)?.range?.first ?: -1
         val sp = build.indexOf("null, special, slot.spIntensity")
         assertTrue("先渲染壁纸效果", wp >= 0)
         assertTrue("再渲染特殊效果", sp >= 0)
@@ -68,16 +68,24 @@ class WallpaperEffectSpecialContractTest {
     }
 
     @Test
-    fun rasterUsesTwoDifferentImagesFromMediaSlots() {
+    fun rasterUsesGalleryFromMediaSlots() {
         val text = src()
         val build = body(text, "requestBuild")
         assertTrue("构建时读素材槽", build.contains("RasterMediaStore.read(api)"))
-        assertTrue("A 用图一", build.contains("RasterMediaStore.bitmap(media.img1"))
-        assertTrue("B 用图二", build.contains("RasterMediaStore.bitmap(media.img2"))
+        assertTrue("封面在前组图集", build.contains("RasterGallery.images(media.cover, media.img1, media.img2)"))
+        assertTrue("A 取图集首帧", build.contains("RasterMediaStore.bitmap(gallery.getOrNull(0)"))
+        assertTrue("B 取图集次帧", build.contains("RasterMediaStore.bitmap(gallery.getOrNull(1)"))
         assertTrue("双图进渲染", build.contains("rasterSourceB = mediaB"))
         val frame = body(text, "requestRasterFrame")
-        assertTrue("逐帧 A 用图一", frame.contains("RasterMediaStore.bitmap(media.img1"))
-        assertTrue("逐帧 B 用图二", frame.contains("RasterMediaStore.bitmap(media.img2"))
+        assertTrue("逐帧 A 按帧对取图", frame.contains("RasterMediaStore.bitmap(gallery.getOrNull(aIndex)"))
+        assertTrue("逐帧 B 按帧对取图", frame.contains("RasterMediaStore.bitmap(gallery.getOrNull(bIndex)"))
+        assertTrue("角度先经弹簧再换进度", text.contains("gyroMapper.progressOfFixed(angle, rasterGallerySize)"))
+        assertTrue("目标角进弹簧", body(text, "onRasterGyro").contains("rasterSpring.setTarget(fixed)"))
+        assertTrue("端角按图集帧数取档", body(text, "onRasterGyro").contains("fixedAngle(gyroIntegrator.pitchDegrees(), rasterGallerySize)"))
+        assertTrue("弹簧档位随图集帧数", body(text, "onRasterGyro").contains("RasterRotationMotion.maxAngleFor(rasterGallerySize)"))
+        assertTrue("弹簧参数同原版 RasterAnimator", text.contains("private val rasterSpring = RasterAngleSpring()"))
+        assertTrue("弹簧只在动画期补帧", text.contains("mainHandler.postDelayed(rasterSpringTick, RASTER_SPRING_FRAME_MS)"))
+        assertTrue("收敛即停", text.contains("if (running) {"))
         assertTrue("素材版次进键", text.contains("mv\${RasterMediaStore.version}"))
     }
 

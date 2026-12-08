@@ -14,9 +14,12 @@ import org.junit.Test
 import java.io.File
 
 /**
- * 图标入场相位必须在边内落位的契约。
+ * 图标入场相位必须在边内落位的契约（储备件）。
  *
  * 用户配的时长与错峰是期望节奏，边长是硬约束；超出时等比压缩，不改默认值。
+ *
+ * 注意：`IconPhaseFit` 当前生产零调用——图标入场已按整组网格模型重做，
+ * 本类断言的是逐图标错峰模型的储备实现，不代表线上有压缩行为在跑。
  */
 class IconPhaseFitContractTest {
 

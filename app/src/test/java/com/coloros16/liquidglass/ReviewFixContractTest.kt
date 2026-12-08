@@ -38,7 +38,11 @@ class ReviewFixContractTest {
     fun v2SettlesWallpaperZoomAtEdgeEnds() {
         val s = src("hook/aod/v2/AodStageV2Controller.kt")
         assertTrue("V2 走共用落位补间", s.contains("WallpaperZoomSettle.edgeZoom(edge, t, layers.wallpaperScale)"))
-        assertTrue("世界层收落位缩放", s.contains("wallpaperScale = wallpaperZoom"))
+        assertTrue(
+            "落位缩放进快照",
+            s.contains("StageOverlayFadePolicy.alpha(edge, t, layers.homeAlpha), wallpaperZoom,"),
+        )
+        assertTrue("世界层从快照收缩放", src("hook/aod/AodStageHook.kt").contains("wallpaperScale = snapshot.wallpaperScale"))
         assertTrue("效果层同缩放", s.contains("applyV2Effect(layer, edge, t, wallpaperZoom)"))
     }
 
@@ -52,7 +56,10 @@ class ReviewFixContractTest {
         assertTrue("有 A 图时不叠普通壁纸效果", s.contains("val drawId = if (mediaA != null) null else id"))
         val overlay = src("hook/aod/AodEffectOverlay.kt")
         assertTrue("普通层用壁纸强度", overlay.contains("renderMeizu(kind, intensity,"))
-        assertTrue("液态用特殊强度", overlay.contains("renderLiquid(source, specialIntensity,"))
+        assertTrue(
+            "液态用特殊强度",
+            Regex("""renderLiquid\(\s*source, specialIntensity,""").containsMatchIn(overlay),
+        )
         assertTrue("光栅用特殊强度", overlay.contains("source, specialIntensity, widthPx, heightPx,"))
         assertTrue("闪卡用特殊强度", overlay.contains("flashStyle, specialIntensity, widthPx, heightPx,"))
         assertTrue("键含双强度", overlay.contains("|\$specialIntensity|"))

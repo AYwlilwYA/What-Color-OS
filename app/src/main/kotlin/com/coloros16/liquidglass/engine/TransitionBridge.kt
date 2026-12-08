@@ -80,6 +80,13 @@ class TransitionBridge(
         ) {
             return false
         }
+        // 系统把息屏边从半程带到端点（如灭屏途中反向唤醒）⇒ 这条边已由系统走完；
+        // 随后到达的状态回调不得再从 0 重播，否则会闪一帧目标态再整段重演。
+        if (sameEdge && !state.playing && state.t >= 1f &&
+            PumpSourcePolicy.systemDriven(edge) && clock.pumpSawMid()
+        ) {
+            return false
+        }
         if (stalled) {
             clock.play(edge, durationMs, state.t, ClockSource.INTERNAL_TIMELINE, 0L)
             lastAdvanceAtMs = nowMs()

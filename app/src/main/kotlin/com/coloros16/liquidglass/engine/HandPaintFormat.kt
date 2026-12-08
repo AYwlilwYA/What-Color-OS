@@ -43,6 +43,7 @@ object HandPaintFormat {
             centerX = floatOf(block, "CentralPointX") ?: 0f,
             centerY = floatOf(block, "CentralPointY") ?: 0f,
             points = HandPaintMotion.dedupe(raw),
+            totalFrames = intOf(block, "TotalFrames") ?: 0,
         )
     }
 

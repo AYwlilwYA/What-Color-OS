@@ -4,7 +4,7 @@ package com.coloros16.liquidglass.engine
  * 手绘播放时间轴：把单调时钟折算成完整重放进度，事件驱动无轮询。
  *
  * 停笔已在解析期折叠，故进度按有效点数线性推进；
- * 播放时长由 [HandPaintGeometry.replayDurationMs] 给（自拟基线，无系统真值）。
+ * 播放时长由 [HandPaintGeometry.replayDurationMs] 给（按厂商揭示速率折算）。
  */
 object HandPaintTimeline {
 
@@ -28,11 +28,17 @@ object HandPaintTimeline {
      *
      * 换款或已播完则重新起播，避免换样式后残留上一款进度。
      */
-    fun start(play: Play, style: Int, nowMs: Long, effectivePoints: Int): Boolean {
+    fun start(
+        play: Play,
+        style: Int,
+        nowMs: Long,
+        effectivePoints: Int,
+        totalFrames: Int = 0,
+    ): Boolean {
         if (play.running && play.style == style) return false
         play.style = style
         play.originMs = nowMs
-        play.durationMs = HandPaintGeometry.replayDurationMs(effectivePoints)
+        play.durationMs = HandPaintGeometry.replayDurationMs(effectivePoints, totalFrames)
         play.running = true
         return true
     }

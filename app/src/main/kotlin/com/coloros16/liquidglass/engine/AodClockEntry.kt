@@ -22,6 +22,15 @@ object AodClockEntry {
         return (edgeT.coerceIn(0f, 1f) / span).coerceIn(0f, 1f)
     }
 
+    /**
+     * 时钟进度按墙钟走过的毫秒算：系统泵的边长随 ROM / 样式变，标称时长不可靠。
+     *
+     * ROM 里时钟进场动画独立计时（`AodClockLayout` 固定 1000ms），与蒙版/转场各走各的；
+     * 只要拿到边起点，就能不受整条边快慢影响地走完这 1000ms。
+     */
+    fun progressOfElapsed(elapsedMs: Long): Float =
+        (elapsedMs.coerceAtLeast(0L).toFloat() / SystemSceneMotion.AOD_CLOCK_IN_MS).coerceIn(0f, 1f)
+
     /** 缩放：起始值到 1，按 [SystemSceneMotion.AOD_CLOCK] 曲线。 */
     fun scaleAt(progress: Float): Float {
         val e = SystemSceneMotion.AOD_CLOCK.map(progress.coerceIn(0f, 1f)).coerceIn(0f, 1f)
@@ -29,9 +38,14 @@ object AodClockEntry {
             (1f - SystemSceneMotion.AOD_CLOCK_IN_SCALE) * e
     }
 
-    /** 边结束后时钟还差多少毫秒；边更长或已走完时为 0。 */
-    fun tailMs(edgeMs: Long): Long {
-        val need = SystemSceneMotion.AOD_CLOCK_IN_MS.toLong() - edgeMs
+    /**
+     * 边结束后时钟还差多少毫秒；边更长或已走完时为 0。
+     *
+     * [elapsedAtEdgeMs] 是边结束时时钟已走的毫秒（自播按样式时长，系统泵按实测墙钟），
+     * 不是标称边长 —— 系统泵实测比标称长或短时，只有实测值能让时钟总时长仍为 1000ms。
+     */
+    fun tailMs(elapsedAtEdgeMs: Long): Long {
+        val need = SystemSceneMotion.AOD_CLOCK_IN_MS.toLong() - elapsedAtEdgeMs
         return if (need > 0L) need else 0L
     }
 
@@ -40,18 +54,18 @@ object AodClockEntry {
      *
      * 起点接边末进度，保证不跳变。
      */
-    fun tailProgress(elapsedMs: Long, edgeMs: Long): Float {
-        val tail = tailMs(edgeMs)
+    fun tailProgress(elapsedMs: Long, elapsedAtEdgeMs: Long): Float {
+        val tail = tailMs(elapsedAtEdgeMs)
         if (tail <= 0L) return 1f
-        val atEdgeEnd = progress(1f, edgeMs)
+        val atEdgeEnd = progress(1f, elapsedAtEdgeMs)
         val span = SystemSceneMotion.AOD_CLOCK_IN_MS
         val extra = elapsedMs.coerceAtLeast(0L).toFloat() / span
         return (atEdgeEnd + extra).coerceIn(0f, 1f)
     }
 
     /** 补尾是否已结束。 */
-    fun tailDone(elapsedMs: Long, edgeMs: Long): Boolean =
-        elapsedMs >= tailMs(edgeMs)
+    fun tailDone(elapsedMs: Long, elapsedAtEdgeMs: Long): Boolean =
+        elapsedMs >= tailMs(elapsedAtEdgeMs)
 
     /**
      * 进场系数按息屏权重混合：起点端仍是锁屏/桌面时钟，不该被息屏入场缩小。

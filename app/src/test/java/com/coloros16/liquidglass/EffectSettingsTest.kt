@@ -168,16 +168,35 @@ class EffectSettingsTest {
 
     @Test
     fun specialAreaAndRefractionAreValidated() {
-        val bad = EffectSettings.parse("special_area=diagonal\nliquid_refraction=9\n")
-        assertEquals(EffectSettings.AREA_FULL, bad.specialArea)
+        val bad = EffectSettings.parse("special_dims=1\nspecial_area=diagonal\nliquid_refraction=9\n")
+        assertEquals(EffectSettings.AREA_AUTO, bad.specialArea)
         assertEquals(EffectSettings.MAX_REFRACTION, bad.liquidRefraction)
-        val low = EffectSettings.parse("liquid_refraction=-3\n")
+        val low = EffectSettings.parse("special_dims=1\nliquid_refraction=-3\n")
         assertEquals(EffectSettings.MIN_REFRACTION, low.liquidRefraction)
         for (area in listOf(
             EffectSettings.AREA_FULL, EffectSettings.AREA_SUBJECT,
             EffectSettings.AREA_BACKGROUND, EffectSettings.AREA_CUSTOM,
         )) {
-            assertEquals(area, EffectSettings.parse("special_area=$area").specialArea)
+            assertEquals(area, EffectSettings.parse("special_dims=1\nspecial_area=$area").specialArea)
         }
+    }
+
+    @Test
+    fun legacyTextWithoutSpecialDimsResetsToAutomap() {
+        val s = EffectSettings.parse(
+            "special_area=background\nspecial_mask=m.png\nliquid_refraction=4\nflash_pattern=p.png\n",
+        )
+        assertEquals(EffectSettings.AREA_AUTO, s.specialArea)
+        assertEquals("", s.specialMask)
+        assertEquals(EffectSettings.DEFAULT_REFRACTION, s.liquidRefraction)
+        assertEquals("", s.flashPattern)
+        assertTrue(s.toText().contains("special_dims=1"))
+    }
+
+    @Test
+    fun autoAreaStaysWildcard() {
+        val s = EffectSettings.parse("special_dims=1\nspecial_area=auto\n")
+        assertEquals(EffectSettings.AREA_AUTO, s.specialArea)
+        assertEquals(EffectSettings.AREA_AUTO, EffectSettings.parse(s.toText()).specialArea)
     }
 }

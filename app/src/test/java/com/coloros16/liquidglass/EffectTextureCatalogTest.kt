@@ -61,6 +61,7 @@ class EffectTextureCatalogTest {
         assertEquals(-22.293f, fine.lightAngleDeg, 0.0001f)
         assertEquals(0.1f, fine.lightStrength, 0.0001f)
         assertEquals("#FFDEDEDE", fine.lightColor)
+        assertEquals(1f, fine.glassScale, 0.0001f)
 
         val coarse = EffectTextureCatalog.find(EffectCatalog.LOCK_WP_STRIPES_COARSE)!!
         assertEquals(2.93f, coarse.layoutScale, 0.0001f)
@@ -82,6 +83,7 @@ class EffectTextureCatalogTest {
         assertEquals(TextureWrap.REPEAT, water.wrapX)
         assertEquals(TextureWrap.CROP_OR_STRETCH, water.wrapY)
         assertEquals(32.619f, water.lightAngleDeg, 0.0001f)
+        assertEquals(1f, water.glassScale, 0.0001f)
 
         val ripple = EffectTextureCatalog.find(EffectCatalog.LOCK_WP_RIPPLE)!!
         assertEquals(0.75f, ripple.layoutScale, 0.0001f)

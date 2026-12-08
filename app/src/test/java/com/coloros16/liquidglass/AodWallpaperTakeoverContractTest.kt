@@ -92,4 +92,24 @@ class AodWallpaperTakeoverContractTest {
         assertTrue(activity.contains("wallpaper pick dropped state="))
         assertTrue(activity.contains("aod photo pick dropped code="))
     }
+
+    /** 选了图必须能撤销：清 aod_photo 并同步，否则残留照片一直压过系统壁纸。 */
+    @Test
+    fun aodStylePhotoCanBeClearedBackToFollow() {
+        val ui = src("ui/aod/AodSettingsUi.kt")
+        assertTrue("壁纸页挂清除项", ui.contains("AodItem.ClearStylePhoto"))
+        assertTrue("声明清除控件", ui.contains("object ClearStylePhoto : AodItem()"))
+        assertTrue("只在选过图时显示", ui.contains("if (settings.aodPhoto.isNotEmpty())"))
+        assertTrue("清空配置键", ui.contains("settings.aodPhoto = \"\""))
+        assertTrue("删掉已导入图", ui.contains("AodPhotoChannel.fileFor(context, AodPhotoChannel.SLOT_STYLE).delete()"))
+        assertTrue("清完走统一落盘+同步", ui.contains("persist()\n                        Toast.makeText("))
+        assertTrue("留诊断", ui.contains("aod style photo cleared"))
+        val display = src("ui/aod/AodDisplayController.kt")
+        assertTrue("面板常开选图后要能刷新清单", display.contains("fun refreshSettingsPanel()"))
+        val activity = src("ui/SettingsActivity.kt")
+        assertTrue("导入完成即刷新面板", activity.contains("display?.refreshSettingsPanel()"))
+        val strings = File("src/main/res/values/strings.xml").readText()
+        assertTrue("有可见入口文案", strings.contains("settings_aod_wallpaper_clear_photo"))
+        assertTrue("有清除完成提示", strings.contains("settings_aod_wallpaper_cleared"))
+    }
 }

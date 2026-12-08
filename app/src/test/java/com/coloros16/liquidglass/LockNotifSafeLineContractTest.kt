@@ -9,8 +9,8 @@ import java.io.File
 /**
  * 锁屏自绘时钟不得压住通知。
  *
- * 系统通知区顶部 = `getStyleClockBottomPositionForNotification()`（时钟底边 + 边距），
- * 我们直接读通知容器位置作安全线，并把时钟块底边夹在它上方。
+ * 主通道 = 布局 hook 让系统按自绘钟几何排通知（见 `KeyguardClockLayoutContractTest`）；
+ * 兜底通道 = 读通知容器位置作安全线并把时钟块底边夹在它上方，只在布局未跟随时启用。
  */
 class LockNotifSafeLineContractTest {
 
@@ -51,7 +51,11 @@ class LockNotifSafeLineContractTest {
     fun safeLineOnlyBoundOnLockStill() {
         assertTrue(
             "锁屏静止才绑",
-            stage.contains("if (state == SceneState.LOCK && edge == null && driveSystemViews)"),
+            stage.contains("state == SceneState.LOCK && edge == null && driveSystemViews"),
+        )
+        assertTrue(
+            "布局已跟随时不再绑（安全线只作兜底）",
+            stage.contains("!ClockLayoutBridge.isLayoutFollowing()"),
         )
         assertTrue("AOD/转场绑 0", stage.contains("layer.bindNotifSafeTop(safeTop)"))
     }

@@ -1,7 +1,7 @@
 package com.coloros16.liquidglass.engine.effect
 
 import kotlin.math.abs
-import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -9,14 +9,41 @@ import kotlin.math.sqrt
 /**
  * 光栅特效的像素数学：竖条纹高度场 → 法线折射 + 三通道色散 + 阴影带。
  *
- * 高度场为周期余弦脊（原版栅格贴图是 15px 周期的凹凸条），纯 JVM，预览与 hook 共用。
+ * 高度场按原版栅格贴图的 15 texel 周期剖面采样（1080 设计宽下 15px 周期），纯 JVM，预览与 hook 共用。
  */
 object RasterEffectMath {
 
-    const val RIDGE_PERIOD_PX = 15f
-    const val DEFAULT_TRANS_WIDTH = 0.05f
-    const val DEFAULT_ALPHA_TRANS_WIDTH = 0.02f
-    const val DEFAULT_MASK_TRANS_WIDTH = 0.02f
+    /**
+     * 一屏内的脊周期数：原版 `u_RasterTextureSize.x = 1080/(15*1.0)`，
+     * 贴图坐标取 `v_texCoord.x * 72` ⇒ 不论渲染分辨率多少，一屏恒 72 个周期。
+     */
+    const val RIDGE_PERIOD_COUNT = 72f
+
+    /** 原版设计宽：法线中央差分是设计坐标的 1px（`offset = 1/u_TextureSize`）。 */
+    const val DESIGN_WIDTH_PX = 1080f
+
+    /**
+     * 单周期高度剖面：原版 `d1_15x15.png` 的一行灰度（12 行逐行一致）。
+     *
+     * 原版是 15 texel 的灰度贴图，`u_RasterTextureSize.x = 72` ⇒ 一周期正好 15 个设计像素，
+     * 1 texel = 1 设计像素；shader 的 `textureR` 用 REPEAT + 线性采样，
+     * 在像素中心处恰落在 texel 中心 ⇒ 高度就是这 15 个值的阶梯，法线是其 ±1 texel 中心差分。
+     * 用余弦拟合会抹平这个阶梯（阴影与位移剖面都不同），故直接按实测剖面取值。
+     */
+    private val RIDGE_PROFILE = intArrayOf(31, 56, 88, 123, 152, 170, 170, 153, 125, 91, 58, 32, 16, 11, 16)
+
+    /** 高度场最大值（归一后 0.6706），仅用于文档与测试口径。 */
+    const val RIDGE_MAX = 171f / 255f
+
+    /** 原版 `raster/bean/Draw1Configure` 缺省值：主题包未写这些字段时就是它们生效。 */
+    const val VENDOR_BUMP_SCALE = 3.0f
+    const val VENDOR_REFRACTION_SCALE = 0.04f
+    const val VENDOR_DISPERSION_FACTOR = 0.03f
+    const val VENDOR_SHADOW_STRENGTH = 0.03f
+    const val VENDOR_TRANS_WIDTH = 0.8f
+    const val VENDOR_ALPHA_TRANS_WIDTH = 0.4f
+    const val VENDOR_MASK_TRANS_WIDTH = 0.8f
+
     const val DISPERSION_WEIGHT_R0 = 0.9f
     const val DISPERSION_WEIGHT_R1 = 0.08f
     const val DISPERSION_WEIGHT_R2 = 0.02f
@@ -26,27 +53,37 @@ object RasterEffectMath {
 
     /** 参数：位移与色散随强度缩放，几何系数与原版 shader 同量纲。 */
     data class Params(
-        val bumpScale: Float = 1f,
-        val refractionScale: Float = 0.02f,
-        val dispersionFactor: Float = 0f,
-        val shadowStrength: Float = 0.25f,
-        val transWidth: Float = DEFAULT_TRANS_WIDTH,
-        val alphaTransWidth: Float = DEFAULT_ALPHA_TRANS_WIDTH,
-        val maskTransWidth: Float = DEFAULT_MASK_TRANS_WIDTH,
+        val bumpScale: Float = VENDOR_BUMP_SCALE,
+        val refractionScale: Float = VENDOR_REFRACTION_SCALE,
+        val dispersionFactor: Float = VENDOR_DISPERSION_FACTOR,
+        val shadowStrength: Float = VENDOR_SHADOW_STRENGTH,
+        val transWidth: Float = VENDOR_TRANS_WIDTH,
+        val alphaTransWidth: Float = VENDOR_ALPHA_TRANS_WIDTH,
+        val maskTransWidth: Float = VENDOR_MASK_TRANS_WIDTH,
         val direction: Float = 0f,
     )
 
-    /** 高度场：竖脊周期余弦，返回 0..1。 */
-    fun height(u: Float, width: Int): Float {
-        val periodCount = width / RIDGE_PERIOD_PX
-        if (periodCount <= 0f) return 0.5f
-        return 0.5f + 0.5f * cos(2f * Math.PI.toFloat() * (u * periodCount))
+    /**
+     * 高度场：按原版剖面做 REPEAT + 线性采样，等价于 shader 的 `texture2D(tex, u*72)`。
+     *
+     * 贴图坐标 `s = u*72*15 - 0.5` 是 texel 空间的采样位置（-0.5 把 texel 中心对齐到整数），
+     * 取 floor 与下一 texel 线性插值；整数位置即原版像素中心处的精确灰度。
+     */
+    fun height(u: Float): Float {
+        val t = u * RIDGE_PERIOD_COUNT
+        val f = t - floor(t)
+        val s = f * RIDGE_PROFILE.size - 0.5f
+        val i = floor(s).toInt()
+        val frac = s - i
+        val a = RIDGE_PROFILE[Math.floorMod(i, RIDGE_PROFILE.size)]
+        val b = RIDGE_PROFILE[Math.floorMod(i + 1, RIDGE_PROFILE.size)]
+        return (a + (b - a) * frac) / 255f
     }
 
-    /** 水平法线：中央差分，纵向恒为零（条纹不随 v 变）。 */
-    fun normalX(u: Float, width: Int, bump: Float): Float {
-        val du = 1f / width.coerceAtLeast(1)
-        val dx = (height(u + du, width) - height(u - du, width)) * 0.5f
+    /** 水平法线：中央差分（设计坐标 1px），纵向恒为零（条纹不随 v 变）。 */
+    fun normalX(u: Float, bump: Float): Float {
+        val du = 1f / DESIGN_WIDTH_PX
+        val dx = (height(u + du) - height(u - du)) * 0.5f
         val nx = dx * bump
         val len = sqrt(nx * nx + 1f)
         return nx / len
@@ -63,6 +100,7 @@ object RasterEffectMath {
      * 合成整幅：A/B 双图按进度沿 x 滑入混合，光栅带随进度推进，带内做折射、色散与阴影。
      *
      * [progressM] 为光栅带中心，[progressA] 为 A/B 混合边界，[direction] 非零翻转 x；
+     * [alpha] 是图层不透明度，原版把 `u_Alpha` 乘进 `pMask` ⇒ 它同时缩放折射/色散/阴影；
      * [sourceB] 为空时两张图相同（只剩光栅带效果）。
      */
     fun composePixels(
@@ -81,7 +119,8 @@ object RasterEffectMath {
         if (width <= 0 || heightPx <= 0) return out
         val bImg = sourceB ?: source
         val sameImage = bImg === source
-        val aByte = (alpha.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255)
+        val layerAlpha = alpha.coerceIn(0f, 1f)
+        val aByte = (layerAlpha * 255f).toInt().coerceIn(0, 255)
         val pm = progressM.coerceIn(0f, 1f)
         val pa = progressA.coerceIn(0f, 1f) * (1f + params.transWidth * 2f) - params.transWidth
         val flip = direction >= 0.5f
@@ -93,12 +132,12 @@ object RasterEffectMath {
         val px = 1f / width.coerceAtLeast(1)
         for (x in 0 until width) {
             val u = (x + 0.5f) * px
-            val mask = band(u, pm, params.transWidth, params.maskTransWidth)
-            val shift = normalX(u, width, params.bumpScale) * params.refractionScale * mask
+            val mask = band(u, pm, params.transWidth, params.maskTransWidth) * layerAlpha
+            val shift = normalX(u, params.bumpScale) * params.refractionScale * mask
             val du = shift * params.dispersionFactor * DISPERSION_CURVATURE * mask * DISPERSION_GAIN
             colU2[x] = (u + shift).coerceIn(0f, 1f)
             colDu[x] = du
-            colShadow[x] = (height(u, width) * mask * params.shadowStrength * 255f).roundToInt()
+            colShadow[x] = (height(u) * mask * params.shadowStrength * 255f).roundToInt()
             val xc = if (flip) 1f - u else u
             colMix[x] = smoothstep(pa - params.alphaTransWidth, pa + params.alphaTransWidth, xc)
             colFlat[x] = abs(shift) < px * 0.5f && abs(du) < px * 0.5f
@@ -220,13 +259,17 @@ object RasterEffectMath {
         return out
     }
 
-    /** 强度：0 为原图，1 为原版量级（色散系数取 0.15）。 */
+    /**
+     * 强度：0 为原图，1 为原版 `Draw1Configure` 缺省量级。
+     *
+     * 只有「效果量」三项随强度缩放；过渡带宽度是几何，不随强度变。
+     */
     fun paramsFor(strength: Float): Params {
         val s = strength.coerceIn(0f, 1f)
         return Params(
-            refractionScale = 0.02f * s,
-            dispersionFactor = 0.15f * s,
-            shadowStrength = 0.25f * s,
+            refractionScale = VENDOR_REFRACTION_SCALE * s,
+            dispersionFactor = VENDOR_DISPERSION_FACTOR * s,
+            shadowStrength = VENDOR_SHADOW_STRENGTH * s,
         )
     }
 }

@@ -221,6 +221,57 @@ class ClockHandoffPolicyTest {
         }
     }
 
+    // ---------------------------------------------------------------- 无桌面钟：原地淡出
+
+    /** 桌面没有承接钟（只有状态栏小时钟）时不许平移：HOME 锚点不是换手目标。 */
+    @Test
+    fun noDesktopWidgetFadesInPlaceInsteadOfFlyingToStatusBar() {
+        assertTrue(
+            "模块补平移 + 无桌面小部件 ⇒ 原地淡出",
+            ClockHandoffPolicy.fadeInPlace(
+                nativeTranslates = true, desktopWidget = false, edge = TransitionEdge.LOCK_TO_HOME,
+            ),
+        )
+        assertFalse(
+            "有桌面小部件照旧平移换手",
+            ClockHandoffPolicy.fadeInPlace(
+                nativeTranslates = true, desktopWidget = true, edge = TransitionEdge.LOCK_TO_HOME,
+            ),
+        )
+        assertFalse(
+            "宿主自带平移（让位档）本来就不由本模块动",
+            ClockHandoffPolicy.fadeInPlace(
+                nativeTranslates = false, desktopWidget = false, edge = TransitionEdge.LOCK_TO_HOME,
+            ),
+        )
+    }
+
+    /** 非桌面边（锁屏↔息屏）与原地淡出无关，照常走状态机。 */
+    @Test
+    fun fadeInPlaceOnlyAppliesToHomeEdges() {
+        for (edge in arrayOf(
+            TransitionEdge.LOCK_TO_AOD, TransitionEdge.AOD_TO_LOCK,
+            TransitionEdge.AOD_TO_HOME, TransitionEdge.HOME_TO_AOD,
+        )) {
+            assertEquals(
+                "edge=$edge",
+                edge.from == SceneState.HOME || edge.to == SceneState.HOME,
+                ClockHandoffPolicy.fadeInPlace(
+                    nativeTranslates = true, desktopWidget = false, edge = edge,
+                ),
+            )
+        }
+    }
+
+    /** 原地淡出取边里那颗真实在场的钟：桌面端没有钟，不能拿它的锚点。 */
+    @Test
+    fun inPlaceAnchorUsesTheClockBearingEnd() {
+        assertEquals(SceneState.LOCK, ClockHandoffPolicy.inPlaceAnchor(TransitionEdge.LOCK_TO_HOME))
+        assertEquals(SceneState.LOCK, ClockHandoffPolicy.inPlaceAnchor(TransitionEdge.HOME_TO_LOCK))
+        assertEquals(SceneState.AOD, ClockHandoffPolicy.inPlaceAnchor(TransitionEdge.AOD_TO_HOME))
+        assertEquals(SceneState.AOD, ClockHandoffPolicy.inPlaceAnchor(TransitionEdge.HOME_TO_AOD))
+    }
+
     /** 交接终点与状态机 HOME 端一致：边末系统那颗钟全灭、桌面那颗全亮。 */
     @Test
     fun handoffEndpointMatchesStateMachineHomeSide() {

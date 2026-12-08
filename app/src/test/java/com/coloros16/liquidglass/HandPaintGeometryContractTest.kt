@@ -69,11 +69,14 @@ class HandPaintGeometryContractTest {
     }
 
     @Test
-    fun realPresetDurationsLandInSecondScale() {
+    fun realPresetDurationsMatchVendorRevealPace() {
+        // 厂商揭示时长 = 总帧数 / 60（九款实测），按点数折算应落在同一量级
         val presets = intArrayOf(13001, 12815, 9936, 7199, 14400, 25918, 14398, 13029, 13932)
-        for (p in presets) {
-            val ms = HandPaintGeometry.replayDurationMs(p)
-            assertTrue("pts=$p ms=$ms", ms in 3000L..15000L)
+        val vendorMs = longArrayOf(1950, 1783, 1450, 1133, 1966, 3300, 1966, 1950, 2050)
+        for (i in presets.indices) {
+            val ms = HandPaintGeometry.replayDurationMs(presets[i])
+            val diff = kotlin.math.abs(ms - vendorMs[i]).toFloat() / vendorMs[i]
+            assertTrue("pts=${presets[i]} ms=$ms vendor=${vendorMs[i]} diff=$diff", diff <= 0.12f)
         }
     }
 
@@ -85,18 +88,22 @@ class HandPaintGeometryContractTest {
     }
 
     @Test
-    fun spiralScaleShrinksMonotonically() {
-        assertEquals(1f, HandPaintGeometry.spiralScale(0), 0.0001f)
-        val s1 = HandPaintGeometry.spiralScale(1)
-        val s2 = HandPaintGeometry.spiralScale(2)
-        assertTrue(s1 < 1f && s2 < s1)
+    fun spiralScaleFollowsVendorFormula() {
+        assertEquals(1f, HandPaintGeometry.spiralScale(0, 2), 0.0001f)
+        assertEquals(1f - 0.70710677f, HandPaintGeometry.spiralScale(1, 2), 0.0001f)
+        assertEquals(1f, HandPaintGeometry.spiralScale(0, 3), 0.0001f)
+        assertEquals(1f - 0.57735026f, HandPaintGeometry.spiralScale(1, 3), 0.0001f)
+        assertEquals(1f - 0.81649658f, HandPaintGeometry.spiralScale(2, 3), 0.0001f)
     }
 
     @Test
-    fun spiralAngleOffsetsByHalfRotationCell() {
-        assertEquals(0f, HandPaintGeometry.spiralAngleDeg(0, 6), 0.0001f)
-        assertEquals(30f, HandPaintGeometry.spiralAngleDeg(1, 6), 0.0001f)
-        assertEquals(60f, HandPaintGeometry.spiralAngleDeg(2, 6), 0.0001f)
+    fun spiralScaleShrinksMonotonically() {
+        val s1 = HandPaintGeometry.spiralScale(1, 5)
+        val s2 = HandPaintGeometry.spiralScale(2, 5)
+        assertTrue(s1 < 1f && s2 < s1)
+        assertEquals(0f, HandPaintGeometry.spiralScale(5, 5), 0.0001f)
+        assertEquals(0f, HandPaintGeometry.spiralScale(9, 5), 0.0001f)
+        assertEquals(1f, HandPaintGeometry.spiralScale(0, 0), 0.0001f)
     }
 
     @Test
@@ -152,9 +159,10 @@ class HandPaintGeometryContractTest {
     @Test
     fun copyAnglesAreEvenlySpaced() {
         val silk = HandPaintSilk(0, true, true, 5, 1, 2f, 510f, 510f, emptyList())
-        assertEquals(0f, HandPaintMotion.copyAngleDeg(silk, 0), 0.0001f)
-        assertEquals(72f, HandPaintMotion.copyAngleDeg(silk, 1), 0.0001f)
-        assertEquals(288f, HandPaintMotion.copyAngleDeg(silk, 4), 0.0001f)
+        assertEquals(36f, HandPaintMotion.copyAngleDeg(silk, 0), 0.0001f)
+        assertEquals(108f, HandPaintMotion.copyAngleDeg(silk, 1), 0.0001f)
+        assertEquals(324f, HandPaintMotion.copyAngleDeg(silk, 4), 0.0001f)
+        assertEquals(240f, HandPaintMotion.copyAngleDeg(HandPaintSilk(0, true, true, 6, 1, 2f, 510f, 510f, emptyList()), 4), 0.0001f)
     }
 
     @Test

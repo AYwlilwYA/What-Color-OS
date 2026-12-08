@@ -3,6 +3,7 @@ package com.coloros16.liquidglass.hook.aod
 import android.graphics.Bitmap
 import android.graphics.Typeface
 import com.coloros16.liquidglass.engine.edit.ClockInfo
+import com.coloros16.liquidglass.ui.aod.ClockGlyphPainter
 
 /**
  * 息屏自绘时钟的一帧输入。
@@ -29,6 +30,7 @@ class SelfDrawnClock(
     val dateTypeface: Typeface,
     val glassBackdrop: Bitmap? = null,
     val glassTint: Boolean = false,
+    val handPaint: ClockGlyphPainter.HandPaintRows? = null,
 ) {
 
     /** 与上一帧是否不同：位置类逐帧变，字型/底图类只在换配置或换底图时变。 */
@@ -39,5 +41,6 @@ class SelfDrawnClock(
             tiltX != other.tiltX || tiltY != other.tiltY || perspective != other.perspective ||
             letterSpacing != other.letterSpacing || info != other.info ||
             timeTypeface !== other.timeTypeface ||
-            glassBackdrop !== other.glassBackdrop || glassTint != other.glassTint
+            glassBackdrop !== other.glassBackdrop || glassTint != other.glassTint ||
+            handPaint != other.handPaint
 }

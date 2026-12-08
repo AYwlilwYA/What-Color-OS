@@ -77,6 +77,15 @@ class AodEditView @JvmOverloads constructor(
             invalidate()
         }
 
+    /** 锚点自身缩放（锁屏系统钟 0.62），与用户缩放相乘；真机自绘钟同值。 */
+    var anchorScale: Float = 1f
+        set(value) {
+            field = if (value > 0f) value else 1f
+            invalidate()
+        }
+
+    private fun clockScaleOf(s: LockLayoutSettings): Float = s.clockScale * anchorScale
+
     private fun anchorX(): Float =
         anchor?.first ?: EditAnchorOverlay.defaultX()
 
@@ -243,7 +252,7 @@ class AodEditView @JvmOverloads constructor(
         val center = clockCenterPx(s, w, h)
         ClockGlyphPainter.draw(
             canvas, center.first, center.second,
-            ClockLayout.fontPx(w, h, s.clockScale),
+            ClockLayout.fontPx(w, h, clockScaleOf(s)),
             timeText(), dateText(), s.clock.colorArgb, dateColor,
             typefaceOf(s), dateTypeface(), s.clock.letterSpacing, s.clock.info,
             clockPaint, subPaint, clockBounds, EditChromePainter.CLOCK_PAD_DP * density,
@@ -594,7 +603,7 @@ class AodEditView @JvmOverloads constructor(
 
     /** 只量框不绘制：变形中按新拉伸重算命中框，供左上角反算中心。 */
     private fun drawClockOffscreen(s: LockLayoutSettings, w: Float, h: Float) {
-        val size = ClockLayout.fontPx(w, h, s.clockScale)
+        val size = ClockLayout.fontPx(w, h, clockScaleOf(s))
         val probe = Paint(clockPaint).apply {
             textSize = size
             typeface = typefaceOf(s)

@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass
 
+import com.coloros16.liquidglass.engine.AodStaticSurfacePolicy
 import com.coloros16.liquidglass.engine.LazyMountPolicy
 import com.coloros16.liquidglass.engine.TransitionEdge
 import org.junit.Assert.assertFalse
@@ -149,7 +150,7 @@ class LazyMountPolicyTest {
         assertTrue("层要记录换宿主期的绘制面", layer.contains("var heldSurface: SceneState? = null"))
         assertTrue("撤层清理要连持握面一起清", layer.contains("heldSurface = null"))
         val st = funBody(hook, "staticState")
-        assertTrue("绘制面优先取持握面", st.contains("layer.heldSurface ?: hostSurface(layer)"))
+        assertTrue("绘制面优先取持握面", st.contains("AodStaticSurfacePolicy.resolve(") && st.contains("layer.heldSurface,"))
         val host = funBody(hook, "hostSurface")
         assertTrue("宿主面只按登记的舞台判", host.contains("layerStage[layer]"))
         assertTrue("按面取编辑面要跟绘制面走", funBody(hook, "surfaceOf").contains("staticState(layer)"))
@@ -174,7 +175,7 @@ class LazyMountPolicyTest {
 
         val pump = funBody(hook, "pump")
         val holdAt = pump.indexOf("holdUntilNewEdge(layer)")
-        val gateAt = pump.indexOf("surfaceGate(pumpSurface)")
+        val gateAt = pump.indexOf("surfaceGate(gateSurface)")
         assertTrue("持握判定要在", holdAt >= 0)
         assertTrue("持握判定必须先于宿主面门控（否则锁屏面关掉时会把息屏画面撤掉）", gateAt > holdAt)
         assertTrue("持握中继续跑帧", pump.substring(holdAt, gateAt).contains("return true"))
@@ -207,7 +208,7 @@ class LazyMountPolicyTest {
 
         val fn = funBody(hook, "mountOverlayStageForAodExit")
         assertTrue("同一条边只接管一次", fn.contains("if (aodExitOverlayEdge == edge) return false"))
-        assertTrue("挂的是独立窗口", fn.contains("mountOverlayStage(edge, ctx)"))
+        assertTrue("挂的是独立窗口（息屏系边按息屏面放行）", fn.contains("mountOverlayStage(edge, ctx, SceneState.AOD)"))
         assertTrue("没挂成层不许打接管成功日志", fn.contains("stage-aod-exit-ov-nomount"))
         assertTrue("取不到 context 要记一条", fn.contains("stage-aod-exit-ov-noctx"))
         assertTrue(
@@ -267,6 +268,44 @@ class LazyMountPolicyTest {
         assertTrue("已有宿主且已上屏直接返回", warm.contains("prev != null && prev.isAttachedToWindow"))
         assertTrue("只在真的换了宿主时打日志", warm.contains("if (host !== prev)"))
         assertTrue("间隔常量存在", hook.contains("private const val PREWARM_RETRY_MS = 2000L"))
+    }
+
+    /**
+     * 入息屏边预挂在窗口根上时，宿主类名判成锁屏面，但这条边画的是息屏面。
+     *
+     * 真机语义：用户「锁屏显示」关、「熄屏」开时，预挂与帧泵都必须按息屏面放行，
+     * 否则整条熄屏边被锁屏开关撤掉 ⇒ 用户看到「息屏消失」。
+     */
+    @Test
+    fun aodEntryOnForeignHostGatesByAodSurface() {
+        assertTrue(AodStaticSurfacePolicy.edgeHitsAod(TransitionEdge.HOME_TO_AOD))
+        assertTrue(AodStaticSurfacePolicy.edgeHitsAod(TransitionEdge.LOCK_TO_AOD))
+        assertTrue("离开息屏的边整条边也按息屏面画", AodStaticSurfacePolicy.edgeHitsAod(TransitionEdge.AOD_TO_LOCK))
+        assertFalse(AodStaticSurfacePolicy.edgeHitsAod(TransitionEdge.LOCK_TO_HOME))
+        assertFalse(AodStaticSurfacePolicy.edgeHitsAod(null))
+
+        val hook = File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt").readText()
+        val pump = funBody(hook, "pump")
+        assertTrue("帧泵放行按绘制面而非宿主面", pump.contains("val gateSurface"))
+        assertTrue("息屏边按息屏面放行", pump.contains("AodStaticSurfacePolicy.edgeHitsAod"))
+        assertTrue("放行面取落位面（宿主与落位不一致时不许越权）", pump.contains("staticState(layer)"))
+        assertTrue("息屏显示门控也按放行面判", pump.contains("if (gateSurface == SceneState.AOD && !displayAllowsAod())"))
+        assertTrue("撤效果日志要能分辨宿主面", pump.contains("surface=\$gateSurface host=\$pumpSurface"))
+
+        val lazy = funBody(hook, "prepareLockStage")
+        assertTrue("预挂放行不与锁屏开关连坐", lazy.contains("if (!lockShow && !aodEntry)"))
+        assertTrue("强制挂载要带绘制面", lazy.contains("forceSurface = if (aodEntry) SceneState.AOD else null"))
+
+        val attach = funBody(hook, "onAttach")
+        assertTrue("强制面优先于宿主类名", attach.contains("val paintSurface = forcedSurface ?: stateOfStage(stage)"))
+        assertTrue("挂载门控按绘制面", attach.contains("if (!surfaceGate(paintSurface))"))
+        assertTrue("息屏显示门控按绘制面", attach.contains("if (paintSurface == SceneState.AOD && !displayAllowsAod())"))
+        assertTrue("记账用绘制面", attach.contains("layer.surface = paintSurface"))
+
+        val probe = funBody(hook, "displayDozing")
+        assertTrue("只认 DOZE/DOZE_SUSPEND，灭屏不算", probe.contains("Display.STATE_DOZE"))
+        assertTrue("灭屏态不属于息屏在屏", !probe.contains("Display.STATE_OFF"))
+        assertTrue("按 TTL 复用不轮询", probe.contains("DISPLAY_DOZE_TTL_MS"))
     }
 
     /** 取函数体：断言钉语义，不钉某一行字面写法。 */

@@ -3,6 +3,7 @@ package com.coloros16.liquidglass.ui.aod
 import android.content.Context
 import android.graphics.Typeface
 import android.os.Build
+import com.coloros16.liquidglass.engine.HandPaintLayout
 import com.coloros16.liquidglass.engine.edit.ClockFonts
 import com.coloros16.liquidglass.engine.edit.ClockStyle
 import com.coloros16.liquidglass.hook.DeviceClockFont
@@ -42,9 +43,42 @@ object ClockTypefaces {
             .getOrDefault(Typeface.SANS_SERIF)
     }
 
-    /** 日期与附加信息字型。 */
+    /** 日期与附加信息字型：官方 `AodTextView` 取系统 SysSans 的 400 档。 */
     fun date(): Typeface = date
-        ?: Typeface.create("sans-serif-medium", Typeface.NORMAL).also { date = it }
+        ?: (deviceText() ?: Typeface.create("sans-serif-medium", Typeface.NORMAL)).also { date = it }
+
+    /**
+     * 手绘款息屏时钟字型：官方 `TimeView` 水平档取 ClockPGX，字重取布局 `textWidget`。
+     *
+     * 该字型是可变字型（wght 100..1000，默认 550），必须按 330 出实例，
+     * 直接用默认实例会明显偏粗偏宽。
+     */
+    fun handPaint(context: Context): Typeface {
+        handPaintFace?.let { return it }
+        val face = DeviceClockFont.obtain(context.cacheDir, CLOCK_ASSET, HandPaintLayout.CLOCK_WEIGHT)
+            ?: Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        handPaintFace = face
+        return face
+    }
+
+    @Volatile private var handPaintFace: Typeface? = null
+
+    /** 官方时间字型 asset（水平档比例字）。 */
+    private const val CLOCK_ASSET = "assets/OPlusSans2.0_ClockPGX.ttf"
+
+    /** 官方正文/日期字型（系统字库）。 */
+    private const val SYSTEM_TEXT_FONT = "/system/fonts/SysSans-En-Regular.ttf"
+
+    /** 系统正文字型的 400 档；不可用时返回 null 交调用方退系统族。 */
+    private fun deviceText(): Typeface? {
+        val file = java.io.File(SYSTEM_TEXT_FONT)
+        if (!file.isFile) return null
+        return runCatching {
+            Typeface.Builder(file)
+                .setFontVariationSettings("'wght' ${HandPaintLayout.DATE_WEIGHT}")
+                .build()
+        }.getOrNull()
+    }
 
     /** 设备时钟细体：先取息屏应用自带字型，取不到退系统 sans-serif-thin。 */
     fun deviceThin(context: Context): Typeface = thin

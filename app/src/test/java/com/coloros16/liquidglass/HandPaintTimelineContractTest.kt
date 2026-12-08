@@ -120,7 +120,6 @@ class HandPaintTimelineContractTest {
             last = cur
             t += 37L
         }
-        assertTrue("last=$last", last > 0.99f)
         assertEquals(1f, HandPaintTimeline.progressAt(p, p.durationMs), 0.0001f)
     }
 

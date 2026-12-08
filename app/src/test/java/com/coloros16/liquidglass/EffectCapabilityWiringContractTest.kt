@@ -9,6 +9,7 @@ import com.coloros16.liquidglass.engine.effect.EffectResolver
 import com.coloros16.liquidglass.engine.effect.EffectSettings
 import com.coloros16.liquidglass.engine.effect.StyleFamilyMap
 import com.coloros16.liquidglass.engine.effect.panoramaAodActiveOf
+import com.coloros16.liquidglass.ui.aod.AodForm
 import com.coloros16.liquidglass.ui.aod.AodStyleCatalog
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -197,6 +198,21 @@ class EffectCapabilityWiringContractTest {
                 StyleFamilyMap.familyOf(style.id) == EffectFamily.PANORAMA,
                 panoramaAodActiveOf(style.id),
             )
+        }
+    }
+
+    /** 形态分组真值：超级月球（跟随壁纸）与人像绘影是全景，启航/星月是局部。 */
+    @Test
+    fun formGroupingMatchesProductTruth() {
+        for (id in listOf(AodStyleCatalog.ID_FULLSCREEN, AodStyleCatalog.ID_WALLPAPER, AodStyleCatalog.ID_PORTRAIT)) {
+            assertEquals("$id 应为全景形态", AodForm.FULL, AodStyleCatalog.find(id).form)
+            assertFalse("$id 全景形态不自绘不透明底", AodStyleCatalog.find(id).paintsOpaqueBase)
+            assertTrue("$id 全景门槛应为真", panoramaAodActiveOf(id))
+        }
+        for (id in listOf(AodStyleCatalog.ID_SAIL, AodStyleCatalog.ID_STARMOON)) {
+            assertEquals("$id 应为局部形态", AodForm.PARTIAL, AodStyleCatalog.find(id).form)
+            assertTrue("$id 局部形态自绘不透明底", AodStyleCatalog.find(id).paintsOpaqueBase)
+            assertFalse("$id 全景门槛应为假", panoramaAodActiveOf(id))
         }
     }
 

@@ -38,7 +38,8 @@ class FlashCardStyleCardsContractTest {
         assertTrue(preview.contains("FlashCardEffectRenderer.renderD2(wallBase, tw, th, spIntensity)"))
         assertTrue(preview.contains("FlashCardEffectRenderer.renderD3(wallBase, tw, th, spIntensity)"))
         assertTrue(preview.contains("FlashCardEffectRenderer.renderD4(wallBase, tw, th, spIntensity)"))
-        assertTrue(preview.contains("FlashCardEffectRenderer.renderD5(wallBase, tw, th, spIntensity)"))
+        assertTrue(preview.contains("FlashCardEffectRenderer.renderD5("))
+        assertTrue(preview.contains("wallBase, tw, th, spIntensity,"))
         for (id in listOf("D2", "D3", "D4", "D5")) {
             assertTrue("守卫缺 $id", preview.contains("sp == EffectCatalog.LOCK_SP_FLASH_CARD_$id"))
         }

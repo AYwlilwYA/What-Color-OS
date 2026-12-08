@@ -38,7 +38,7 @@ class AodClockHiddenWiringContractTest {
         )
         val staticPath = hook.substringAfter("private fun applyStaticClock(").substringBefore("private val driftRuns")
         assertTrue("静止落位要乘可见度", staticPath.contains("clockVisibility(surface"))
-        val stagePath = hook.substringAfter("private fun applyClockAnchor(")
+        val stagePath = hook.substringAfter("private fun evaluateClockAnchor(")
             .substringBefore("private fun clockCurveName(")
         assertTrue(
             "转场落位取端值（真机两颗钟，按权重淡出会在离开息屏时叠影）",
@@ -64,7 +64,7 @@ class AodClockHiddenWiringContractTest {
         val src = read("ui", "aod", "AodPreviewView.kt")
         assertTrue(src.contains("var aodClockHidden: Boolean = false"))
         val factor = src.substringAfter("private fun aodClockFactor(").substringBefore("private var clockFadeLogKey")
-        assertTrue("编辑态必须放行", factor.contains("if (editDelegate.editing) 1f"))
+        assertTrue("编辑态（旧内联/元素布局）必须放行", factor.contains("if (driftFrozen()) 1f"))
         assertTrue("非编辑态走引擎判定", factor.contains("AodClockVisibility.factor(aodClockHidden, aodWeight)"))
 
         val aod = src.substringAfter("private fun drawAod(").substringBefore("private fun drawAodFrame(")

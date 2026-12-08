@@ -24,11 +24,14 @@ import com.coloros16.liquidglass.engine.effect.EffectResolver
 import com.coloros16.liquidglass.engine.effect.FlashCardSensorMotion
 import com.coloros16.liquidglass.engine.effect.RasterMediaSlots
 import com.coloros16.liquidglass.engine.effect.LiquidEffectMath
+import com.coloros16.liquidglass.engine.effect.RasterAngleSpring
+import com.coloros16.liquidglass.engine.effect.RasterGallery
 import com.coloros16.liquidglass.engine.effect.RasterRotationMotion
 import com.coloros16.liquidglass.engine.effect.SpringLattice
 import com.coloros16.liquidglass.engine.effect.TapRipple
 import com.coloros16.liquidglass.hook.aod.AodEffectOverlay
 import com.coloros16.liquidglass.hook.aod.RasterMediaStore
+import com.coloros16.liquidglass.hook.aod.SpecialAssetStore
 import com.coloros16.liquidglass.log.Lg
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
@@ -56,6 +59,10 @@ internal object WallpaperEffectHook {
     private const val LIQUID_WARP_DIVISOR = 4
     private const val LIQUID_FRAME_MIN_MS = 33L
 
+    /** 光栅弹簧的补帧间隔与最小重画间隔。 */
+    private const val RASTER_SPRING_FRAME_MS = 16L
+    private const val RASTER_FRAME_MIN_MS = 33L
+
     /** `CanvasEngine.getSourceFlag()` 的返回值：锁屏为 2，桌面为 1。 */
     private const val SOURCE_FLAG_LOCK = 2
 
@@ -69,6 +76,8 @@ internal object WallpaperEffectHook {
         val spIntensity: Float,
         val gyroGain: Float,
         val wallBlur: Float,
+        val specialArea: String,
+        val refractionGear: Int,
     )
 
     private val throttleAt = ConcurrentHashMap<String, Long>()
@@ -94,6 +103,9 @@ internal object WallpaperEffectHook {
     /** 最近一次触发构建的引擎：逐帧派生图（光栅/液态/d5）回写到它自己的缓存。 */
     @Volatile private var frameOwner: WeakReference<Any>? = null
 
+    /** 新效果帧落定时通知锁屏舞台重绘：共享壁纸下帧由舞台叠加层消费。 */
+    @Volatile private var frameListener: (() -> Unit)? = null
+
     @Volatile private var engineRef: WeakReference<Any>? = null
 
     private val rasterLoading = AtomicBoolean(false)
@@ -112,9 +124,22 @@ internal object WallpaperEffectHook {
 
     @Volatile private var rasterIndex = 0f
 
+    /** 当前图集帧数：封面 + 光栅图，缺图时按两张兜底。 */
+    @Volatile private var rasterGallerySize = 2
+
+    /** 当前进度落在图集的哪两帧上。 */
+    @Volatile private var rasterFrameA = 0
+
+    @Volatile private var rasterFrameB = 1
+
     @Volatile private var rasterFrameAt = 0L
 
     @Volatile private var rasterLowQuality = false
+
+    /** 角度弹簧：传感器角度先经它再换进度，参数同原版 RasterAnimator。 */
+    private val rasterSpring = RasterAngleSpring()
+
+    private var rasterSpringAt = 0L
 
     private val flashLoading = AtomicBoolean(false)
 
@@ -266,6 +291,10 @@ internal object WallpaperEffectHook {
                             // 素材文本可能已更新：先刷新版次，否则缓存键不变、重建永不发生。
                             RasterMediaStore.read(api)
                         }
+                        if (slot?.specialId != null) {
+                            // 蒙版/图案文本同理：先刷新版次，缓存键才会随素材变化失效。
+                            SpecialAssetStore.read(api)
+                        }
                         if (engine != null && original != null && slot != null &&
                             original.width > 0 && original.height > 0
                         ) {
@@ -282,14 +311,23 @@ internal object WallpaperEffectHook {
                             ) {
                                 // 命中也是这一帧正在画：派生帧必须回到当前引擎，不能留在上次构建的引擎。
                                 if (slot.specialId != null) frameOwner = WeakReference(engine)
-                                val replaced = args.toTypedArray()
-                                replaced[0] = cached
+                                if (!sharesWithHome()) {
+                                    val replaced = args.toTypedArray()
+                                    replaced[0] = cached
+                                    logThrottled(
+                                        "wallpaper-effect-hit",
+                                        "replace engine=${System.identityHashCode(engine)} " +
+                                            "src=${sourceFlagOf(engine)} ${cached.width}x${cached.height}",
+                                    )
+                                    return@intercept chain.proceed(replaced)
+                                }
+                                // 跟随桌面时换图会串到桌面：引擎始终画原图，效果帧交给锁屏舞台。
                                 logThrottled(
-                                    "wallpaper-effect-hit",
-                                    "replace engine=${System.identityHashCode(engine)} " +
-                                        "src=${sourceFlagOf(engine)} ${cached.width}x${cached.height}",
+                                    "wallpaper-effect-shared",
+                                    "跟随桌面：引擎保留原图，效果帧由舞台叠加 " +
+                                        "${cached.width}x${cached.height}",
                                 )
-                                return@intercept chain.proceed(replaced)
+                                return@intercept chain.proceed()
                             }
                             requestBuild(slot, original, key, engine, wallpaperId)
                         }
@@ -313,6 +351,7 @@ internal object WallpaperEffectHook {
         synchronized(engineSources) { engineSources.clear() }
         lockIndependentReadAt = 0L
         frameOwner = null
+        frameListener = null
         engineRef = null
         slotCache = null
         slotReadAt = 0L
@@ -361,6 +400,25 @@ internal object WallpaperEffectHook {
         } catch (t: Throwable) {
             SOURCE_FLAG_LOCK
         }
+    }
+
+    /** 锁屏跟随桌面：两面共用一份壁纸引擎，引擎不能换图，效果帧只能由锁屏舞台叠加层消费。 */
+    fun sharesWithHome(): Boolean = !lockWallpaperIndependent()
+
+    /** 舞台取最新效果帧：只读已发布位图（构建后不再回收），空表示尚未就绪。 */
+    fun latestFrame(): Bitmap? = synchronized(engineFrames) {
+        engineRef?.get()?.let { engineFrames[it]?.bitmap }
+    }?.takeUnless { it.isRecycled }
+
+    /** 新帧落定回调：舞台侧只做重绘，不参与帧生命周期。 */
+    fun setFrameListener(listener: (() -> Unit)?) {
+        frameListener = listener
+    }
+
+    /** 舞台需要一帧时让共享引擎按当前槽位重画一次（静态壁纸平时不出帧）。 */
+    fun requestSharedFrame() {
+        if (!sharesWithHome()) return
+        engineRef?.get()?.let(::triggerRedraw)
     }
 
     /** 锁屏壁纸是否独立于桌面；跟随桌面时两面同一张图，按 flag 判面会误伤锁屏。 */
@@ -420,6 +478,8 @@ internal object WallpaperEffectHook {
                     spIntensity,
                     (settings.param(EffectParams.LOCK_SP_GYRO_GAIN) / 100f).coerceIn(0f, 2f),
                     (settings.param(EffectParams.LOCK_WP_BLUR) / 100f).coerceIn(0f, 1f),
+                    settings.specialArea,
+                    settings.liquidRefraction,
                 )
             } else {
                 null
@@ -439,12 +499,12 @@ internal object WallpaperEffectHook {
         height: Int,
         wallpaperId: Int = wallpaperId(),
     ): String =
-        "${slot.id}|${slot.specialId}|${slot.intensity}|${slot.spIntensity}|${slot.wallBlur}" +
-            "|mv${RasterMediaStore.version}|$wallpaperId|${width}x$height"
+        "${slotIdentity(slot)}|mv${RasterMediaStore.version}|$wallpaperId|${width}x$height"
 
     /** 槽位身份：配置一变逐帧缓存必须失效，否则旧强度/旧底图的帧会被当成当前帧复用。 */
     private fun slotIdentity(slot: Slot): String =
-        "${slot.id}|${slot.specialId}|${slot.intensity}|${slot.spIntensity}|${slot.wallBlur}"
+        "${slot.id}|${slot.specialId}|${slot.intensity}|${slot.spIntensity}|${slot.wallBlur}" +
+            "|${slot.specialArea}|rg${slot.refractionGear}|sa${SpecialAssetStore.version}"
 
     private fun rasterFrameKey(
         slot: Slot,
@@ -465,6 +525,7 @@ internal object WallpaperEffectHook {
             frame.bitmap = bitmap
             frame.key = key
         }
+        frameListener?.invoke()
     }
 
     /** 逐帧派生图（半分辨率）只回写触发它的引擎，避免拿锁屏帧顶替桌面帧。 */
@@ -537,8 +598,10 @@ internal object WallpaperEffectHook {
         } else {
             RasterMediaSlots.Media()
         }
-        val mediaA = RasterMediaStore.bitmap(media.img1, width, height)
-        val mediaB = RasterMediaStore.bitmap(media.img2, width, height)
+        val gallery = RasterGallery.images(media.cover, media.img1, media.img2)
+        rasterGallerySize = gallery.size.coerceAtLeast(2)
+        val mediaA = RasterMediaStore.bitmap(gallery.getOrNull(0), width, height)
+        val mediaB = RasterMediaStore.bitmap(gallery.getOrNull(1), width, height)
         if (slot.specialId == EffectCatalog.LOCK_SP_LENTICULAR) {
             val baseWidth = (width / 2).coerceAtLeast(1)
             val baseHeight = (height / 2).coerceAtLeast(1)
@@ -599,7 +662,11 @@ internal object WallpaperEffectHook {
                     val base = if (slot.id == EffectCatalog.LOCK_WP_NONE) {
                         null
                     } else {
-                        AodEffectOverlay.renderForSurface(slot.id, null, slot.intensity, source, width, height, wallBlur = slot.wallBlur)
+                        AodEffectOverlay.renderForSurface(
+                            slot.id, null, slot.intensity, source, width, height,
+                            wallBlur = slot.wallBlur, specialArea = slot.specialArea,
+                            refractionGear = slot.refractionGear,
+                        )
                     }
                     val special = slot.specialId
                     if (special != null) {
@@ -607,6 +674,7 @@ internal object WallpaperEffectHook {
                         val out = AodEffectOverlay.renderForSurface(
                             null, special, slot.spIntensity, specialBase, width, height,
                             rasterSourceB = mediaB, wallBlur = slot.wallBlur,
+                            specialArea = slot.specialArea,
                         )
                         if (base != null && base !== source) base.recycle()
                         out
@@ -614,7 +682,7 @@ internal object WallpaperEffectHook {
                         base
                     }
                 } catch (t: Throwable) {
-                    Lg.w(TAG, "render failed ${t.javaClass.simpleName}: ${t.message}")
+                    Lg.w(TAG, "render failed ${t.javaClass.simpleName}: ${t.message}", t)
                     null
                 } finally {
                     source.recycle()
@@ -1069,6 +1137,8 @@ internal object WallpaperEffectHook {
             flashMotion.reset()
         }
         rasterIndex = 0f
+        rasterSpring.reset(0f)
+        mainHandler.removeCallbacks(rasterSpringTick)
         flashSensorX = 0f
         flashSensorY = 0f
         gyroListener = listener
@@ -1076,26 +1146,70 @@ internal object WallpaperEffectHook {
         Lg.i(TAG, "gyro mounted: 光栅随俯仰角驱动 gain=$gain")
     }
 
-    /** 光栅：俯仰角换 A/B 进度，半分辨率逐帧重画。 */
+    /**
+     * 光栅：俯仰角换图集进度，先经原版角度弹簧再逐帧重画。
+     *
+     * 目标仍按整数度去死区截断，静止噪声不会触发重画；弹簧只补「停手后收尾」这一段。
+     */
     private fun onRasterGyro(event: SensorEvent) {
-        val index: Float
-        val progress: RasterRotationMotion.Progress
+        val fixed: Float
         synchronized(gyroLock) {
             if (!gyroIntegrator.onGyro(event.values, event.timestamp)) return
-            index = gyroMapper.progress(gyroIntegrator.pitchDegrees())
-            progress = RasterRotationMotion.shaderProgress(index)
+            fixed = gyroMapper.fixedAngle(gyroIntegrator.pitchDegrees(), rasterGallerySize)
+        }
+        rasterSpring.setRange(
+            RasterRotationMotion.maxAngleFor(rasterGallerySize),
+            RasterRotationMotion.maxAngleDurationFor(rasterGallerySize),
+        )
+        if (!rasterSpring.setTarget(fixed)) return
+        logThrottled(
+            "wallpaper-effect-raster-spring",
+            "target=$fixed dur=${rasterSpring.durationFor(fixed - rasterSpring.current)}",
+        )
+        mainHandler.removeCallbacks(rasterSpringTick)
+        mainHandler.post(rasterSpringTick)
+    }
+
+    /** 弹簧补帧：只在动画期自调度，收敛即停。 */
+    private val rasterSpringTick: Runnable = Runnable {
+        if (gyroListener == null || slotCache?.specialId != EffectCatalog.LOCK_SP_LENTICULAR) {
+            rasterSpringAt = 0L
+            return@Runnable
         }
         val now = SystemClock.uptimeMillis()
-        if (abs(index - rasterIndex) < 0.02f) return
-        if (now - rasterFrameAt < 40L) return
-        rasterIndex = index
+        val dt = if (rasterSpringAt == 0L) 1f / 60f else (now - rasterSpringAt) / 1000f
+        rasterSpringAt = now
+        val angle = rasterSpring.step(dt)
+        val running = rasterSpring.isRunning
+        if (running && now - rasterFrameAt < RASTER_FRAME_MIN_MS) {
+            mainHandler.postDelayed(rasterSpringTick, RASTER_SPRING_FRAME_MS)
+            return@Runnable
+        }
         rasterFrameAt = now
-        rasterMix = progress.mix
-        rasterAlpha = progress.alpha
-        rasterDirection = progress.direction
-        rasterLowQuality = true
-        mainHandler.removeCallbacks(rasterSettle)
-        mainHandler.postDelayed(rasterSettle, 260L)
+        applyRasterIndex(gyroMapper.progressOfFixed(angle, rasterGallerySize), lowQuality = running)
+        if (running) {
+            mainHandler.postDelayed(rasterSpringTick, RASTER_SPRING_FRAME_MS)
+        } else {
+            rasterSpringAt = 0L
+            rasterLowQuality = false
+            mainHandler.removeCallbacks(rasterSettle)
+            mainHandler.postDelayed(rasterSettle, 260L)
+            logThrottled("wallpaper-effect-raster-spring-done", "done angle=$angle")
+        }
+    }
+
+    /** 把角度换出的进度落到帧对与 shader 参数，并请求重画。 */
+    private fun applyRasterIndex(index: Float, lowQuality: Boolean) {
+        if (abs(index - rasterIndex) >= 0.0005f) {
+            rasterIndex = index
+            val frame = RasterGallery.frame(index, rasterGallerySize)
+            rasterFrameA = frame.a
+            rasterFrameB = frame.b
+            rasterMix = frame.progressM
+            rasterAlpha = frame.progressA
+            rasterDirection = frame.direction
+        }
+        rasterLowQuality = lowQuality
         requestRasterFrame()
     }
 
@@ -1127,6 +1241,8 @@ internal object WallpaperEffectHook {
     }
 
     private fun unregisterGyro() {
+        mainHandler.removeCallbacks(rasterSpringTick)
+        rasterSpringAt = 0L
         val listener = gyroListener ?: return
         gyroListener = null
         val manager = Lg.processContext()?.getSystemService(SensorManager::class.java)
@@ -1151,14 +1267,19 @@ internal object WallpaperEffectHook {
             return
         }
         val media = RasterMediaStore.read(api)
-        val frameA = RasterMediaStore.bitmap(media.img1, base.width, base.height) ?: base
-        val frameB = RasterMediaStore.bitmap(media.img2, base.width, base.height)
+        val gallery = RasterGallery.images(media.cover, media.img1, media.img2)
+        rasterGallerySize = gallery.size.coerceAtLeast(2)
+        val aIndex = rasterFrameA
+        val bIndex = rasterFrameB
+        val frameA = RasterMediaStore.bitmap(gallery.getOrNull(aIndex), base.width, base.height) ?: base
+        val frameB = RasterMediaStore.bitmap(gallery.getOrNull(bIndex), base.width, base.height)
         val mix = rasterMix
         val alpha = rasterAlpha
         val direction = rasterDirection
         logThrottled(
             "wallpaper-effect-raster-frame",
-            "raster index=$rasterIndex mix=$mix alpha=$alpha dir=$direction",
+            "raster index=$rasterIndex mix=$mix alpha=$alpha dir=$direction " +
+                "gal=${gallery.size} a=$aIndex b=$bIndex",
         )
         val accepted = RuntimeWorkPolicy.guarded({ error ->
             rasterLoading.set(false)

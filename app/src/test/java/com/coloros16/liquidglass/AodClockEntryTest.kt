@@ -151,4 +151,88 @@ class AodClockEntryTest {
             assertEquals(expect, layers.aodClockScale, 0.0001f)
         }
     }
+
+    /**
+     * 系统泵实测边长与标称差近一倍（真机 HOME_TO_AOD 泵 930ms / 标称 500ms）时，
+     * 时钟仍按墙钟走满 1000ms：边内进度只认 elapsed，不认 t×标称。
+     */
+    @Test
+    fun progressOfElapsedIsWallClock() {
+        assertEquals(0f, AodClockEntry.progressOfElapsed(0L), 0.0001f)
+        assertEquals(0.5f, AodClockEntry.progressOfElapsed(500L), 0.0001f)
+        assertEquals(0.93f, AodClockEntry.progressOfElapsed(930L), 0.0001f)
+        assertEquals(1f, AodClockEntry.progressOfElapsed(1000L), 0.0001f)
+        assertEquals(1f, AodClockEntry.progressOfElapsed(1500L), 0.0001f)
+        assertEquals(0f, AodClockEntry.progressOfElapsed(-5L), 0.0001f)
+    }
+
+    @Test
+    fun engineTakesElapsedOverNominalEdgeDuration() {
+        val layers = SystemSceneMotion.Layers()
+        SystemSceneMotion.sample(
+            TransitionEdge.HOME_TO_AOD, 0.8f, layers, edgeMs = homeToAod, clockElapsedMs = 250L,
+        )
+        assertEquals(
+            "墙钟 250ms 时 t 已到 0.8 也只认 0.25 进度",
+            AodClockEntry.scaleAt(0.25f),
+            layers.aodClockScale,
+            0.0001f,
+        )
+        SystemSceneMotion.sample(
+            TransitionEdge.LOCK_TO_AOD, 0.1f, layers, edgeMs = lockToAod, clockElapsedMs = 600L,
+        )
+        assertEquals(
+            "墙钟 600ms 时 t 才 0.1 也要走 0.6 进度",
+            AodClockEntry.scaleAt(0.6f),
+            layers.aodClockScale,
+            0.0001f,
+        )
+    }
+
+    @Test
+    fun engineFallsBackToNominalWhenElapsedUnknown() {
+        val layers = SystemSceneMotion.Layers()
+        SystemSceneMotion.sample(TransitionEdge.HOME_TO_AOD, 0.8f, layers, clockElapsedMs = -1L)
+        assertEquals(
+            AodClockEntry.scaleAt(AodClockEntry.progress(0.8f, homeToAod)),
+            layers.aodClockScale,
+            0.0001f,
+        )
+    }
+
+    @Test
+    fun dragIgnoresElapsedAndFollowsFinger() {
+        val layers = SystemSceneMotion.Layers()
+        SystemSceneMotion.sample(
+            TransitionEdge.HOME_TO_AOD, 0.4f, layers, direct = true, clockElapsedMs = 900L,
+        )
+        assertEquals("拖动 1:1，不被墙钟拉走", AodClockEntry.scaleAt(0.4f), layers.aodClockScale, 0.0001f)
+    }
+
+    /**
+     * 补尾接实测边末：真机 HOME_TO_AOD 泵 930ms + 起播滞后时，补尾只剩几十毫秒，
+     * 整条时钟仍是 1000ms；标称 500ms 会让补尾多跑 500ms（实测 1345ms 的旧缺陷）。
+     */
+    @Test
+    fun tailUsesMeasuredElapsedAtEdgeEnd() {
+        val measured = 930L
+        val tail = AodClockEntry.tailMs(measured)
+        assertEquals(70L, tail)
+        assertEquals(
+            AodClockEntry.progressOfElapsed(measured),
+            AodClockEntry.tailProgress(0L, measured),
+            0.0001f,
+        )
+        assertEquals(1f, AodClockEntry.tailProgress(tail, measured), 0.0001f)
+        assertTrue(AodClockEntry.tailDone(tail, measured))
+        assertFalse(AodClockEntry.tailDone(tail - 1L, measured))
+        assertEquals("整条时钟总时长仍为 ROM 的 1000ms", 1000L, measured + tail)
+    }
+
+    @Test
+    fun tailVanishesWhenMeasuredEdgeAlreadyCoversClock() {
+        assertEquals(0L, AodClockEntry.tailMs(1000L))
+        assertTrue(AodClockEntry.tailDone(0L, 1000L))
+        assertEquals(1f, AodClockEntry.tailProgress(0L, 1000L), 0.0001f)
+    }
 }

@@ -620,6 +620,17 @@ object Prefs {
     const val KEY_ALIVE_AOD_WALLPAPER = "alive_aod_wallpaper"
     const val DEFAULT_ALIVE_AOD_WALLPAPER = false
 
+    /** 跟随壁纸来源：AOD「跟随壁纸」样式取哪张壁纸。普通字符串键，不进效果配置文本。 */
+    const val KEY_AOD_WALLPAPER_SOURCE = "aod.wallpaper.source"
+    /** 来源取值：桌面壁纸。 */
+    const val AOD_WALLPAPER_SOURCE_HOME = "home"
+    /** 来源取值：桌面和锁屏壁纸（息屏由锁屏进出，取锁屏那张）。 */
+    const val AOD_WALLPAPER_SOURCE_HOME_LOCK = "home_lock"
+    /** 来源取值：锁屏壁纸。 */
+    const val AOD_WALLPAPER_SOURCE_LOCK = "lock"
+    /** 来源默认值：桌面壁纸（与既有行为一致）。 */
+    const val DEFAULT_AOD_WALLPAPER_SOURCE = AOD_WALLPAPER_SOURCE_HOME
+
     /** 月球锁屏落地点下标：壁纸服务写入框架侧，AOD 蒙层读取以逐帧对齐交接。 */
     const val KEY_MOON_LOCK_LANDING = "moon_lock_landing"
 
@@ -649,6 +660,11 @@ object Prefs {
     const val KEY_EFFECT_CONFIG = "effect_config"
     /** 效果体系配置默认值（空 = 默认）。 */
     const val DEFAULT_EFFECT_CONFIG = ""
+
+    /** 特殊效果自定义蒙版素材（JSON：name + base64 PNG），App 写入、hook 读取。 */
+    const val KEY_EFFECT_SPECIAL_MASK = "effect_special_mask"
+    /** 闪卡 D5 图案素材（JSON：name + base64 PNG），App 写入、hook 读取。 */
+    const val KEY_EFFECT_SPECIAL_PATTERN = "effect_special_pattern"
 
     // ---------- 锁屏 / 息屏编辑（doc/spec/168） ----------
     /** 锁屏编辑配置（版本化文本，见 LockLayoutSettings.toText/parse）；空串 = 全默认。 */

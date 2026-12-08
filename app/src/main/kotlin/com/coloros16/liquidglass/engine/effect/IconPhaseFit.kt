@@ -5,6 +5,8 @@ package com.coloros16.liquidglass.engine.effect
  *
  * 用户配的时长与错峰是「期望节奏」，边长是硬约束；
  * 期望超出边长时两者等比压缩，保持错峰形状不变、不改用户配置的默认值。
+ *
+ * 逐图标错峰模型的储备件：现行图标入场是整组网格，生产无调用方。
  */
 object IconPhaseFit {
 

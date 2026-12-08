@@ -41,8 +41,11 @@ class EffectSettings {
     /** 锁屏液态效果减弱：同上，作用于锁屏面。 */
     var lockGlassWeak: Boolean = false
 
-    /** 特殊效果作用范围：全图 / 主体 / 背景 / 自定义蒙版。 */
-    var specialArea: String = AREA_FULL
+    /** 特殊效果作用范围：auto 按效果族默认，其余为显式全图 / 主体 / 背景 / 自定义蒙版。 */
+    var specialArea: String = AREA_AUTO
+
+    /** 特殊效果维度是否已由新版本写入（旧配置没有该标记，解析时按未生效迁移）。 */
+    var specialDims: Boolean = false
 
     /** 自定义蒙版文件名（模块私有目录内 PNG，空 = 无）。 */
     var specialMask: String = ""
@@ -50,7 +53,7 @@ class EffectSettings {
     /** 液态折射档（1–4），只对液态特殊效果生效。 */
     var liquidRefraction: Int = DEFAULT_REFRACTION
 
-    /** 闪卡图案名（空 = 无），只对闪卡 style 3 生效。 */
+    /** 闪卡图案名（空 = 无），只对闪卡 style 5（d5 聚光）生效。 */
     var flashPattern: String = ""
 
     private val paramOverrides: MutableMap<String, Float> = LinkedHashMap()
@@ -107,6 +110,7 @@ class EffectSettings {
         out.append("special_mask=").append(specialMask).append('\n')
         out.append("liquid_refraction=").append(liquidRefraction).append('\n')
         out.append("flash_pattern=").append(flashPattern).append('\n')
+        out.append("special_dims=1\n")
         for ((key, value) in paramOverrides) {
             out.append("p.").append(key).append('=').append(value).append('\n')
         }
@@ -120,16 +124,17 @@ class EffectSettings {
         const val VERSION = "v1"
         const val DEFAULT_STYLE_ID = "aod.sail"
 
-        /** 特殊效果作用范围：全图 / 主体 / 背景 / 自定义蒙版。 */
+        /** 特殊效果作用范围：auto 按族默认，其余为全图 / 主体 / 背景 / 自定义蒙版。 */
+        const val AREA_AUTO = "auto"
         const val AREA_FULL = "full"
         const val AREA_SUBJECT = "subject"
         const val AREA_BACKGROUND = "background"
         const val AREA_CUSTOM = "custom"
 
-        /** 液态折射档范围（对应 alive 的 1–4 档）。 */
+        /** 液态折射档范围（对应 alive 的 1–4 档）；默认 1 与原版默认及当前实现值一致。 */
         const val MIN_REFRACTION = 1
         const val MAX_REFRACTION = 4
-        const val DEFAULT_REFRACTION = 2
+        const val DEFAULT_REFRACTION = 1
 
         /** id 上限：照片键存的是 SAF content URI，长路径编码后可达数百字符。 */
         const val MAX_ID_LEN = 512
@@ -151,6 +156,13 @@ class EffectSettings {
                 val key = line.substring(0, eq).trim()
                 val value = line.substring(eq + 1).trim()
                 applyLine(settings, key, value)
+            }
+            if (!settings.specialDims) {
+                // 旧配置没有维度标记：这些键此前从未被消费，恢复族默认与原版默认，避免接线后可见跳变。
+                settings.specialArea = AREA_AUTO
+                settings.specialMask = ""
+                settings.liquidRefraction = DEFAULT_REFRACTION
+                settings.flashPattern = ""
             }
             return settings
         }
@@ -194,11 +206,12 @@ class EffectSettings {
                     settings.liquidRefraction = it.coerceIn(MIN_REFRACTION, MAX_REFRACTION)
                 }
                 "flash_pattern" -> parseId(value)?.let { settings.flashPattern = it }
+                "special_dims" -> parseFlag(value)?.let { settings.specialDims = it }
             }
         }
 
         private fun parseArea(value: String): String? = when (value.lowercase(Locale.ROOT)) {
-            AREA_FULL, AREA_SUBJECT, AREA_BACKGROUND, AREA_CUSTOM -> value.lowercase(Locale.ROOT)
+            AREA_AUTO, AREA_FULL, AREA_SUBJECT, AREA_BACKGROUND, AREA_CUSTOM -> value.lowercase(Locale.ROOT)
             else -> null
         }
 

@@ -74,16 +74,16 @@ class EditCanvasAnchorContractTest {
         }
     }
 
-    /** ★手绘息屏差最大：锚点 0.720 对缺省 0.45，纵向 429.7px。 */
+    /** 手绘息屏锚点按官方版式落在画布下方：0.4655 对缺省 0.45，纵向 24.7px。 */
     @Test
     fun handPaintAodGapIsQuantified() {
         val s = defaults(EditSurface.AOD)
         val a = anchorOf(AodStyleCatalog.ID_HANDPAINT, SceneState.AOD)!!
         val previewY = visualY(s.clockY, a.centerY, EditSurface.AOD) * h
         val oldY = s.clockY * h
-        assertEquals("手绘息屏锚点 0.720", 0.720f, a.centerY, 1e-6f)
+        assertEquals("手绘息屏锚点 0.4655", 0.4655f, a.centerY, 1e-6f)
         assertEquals("引擎缺省 0.45", 0.45f, s.clockY, 1e-6f)
-        assertEquals("旧写法纵向偏 -429.7px", -429.7f, oldY - previewY, 0.2f)
+        assertEquals("旧写法纵向偏 -24.7px", -24.7f, oldY - previewY, 0.2f)
     }
 
     /** 两族锁屏的横向与纵向偏差都量化，防「只修一轴」。 */
@@ -172,14 +172,15 @@ class EditCanvasAnchorContractTest {
     fun controllerInjectsAnchorFromSameCatalogAsPreview() {
         val c = controller()
         assertTrue("控制器有样式来源入参", c.contains("styleIdOf: () -> String"))
-        assertTrue("bind 注入锚点", c.contains("view.anchor = anchorOfSurface()"))
-        assertTrue("refresh 也注入（换样式后要跟）", c.contains("canvas?.anchor = anchorOfSurface()"))
+        assertTrue("bind 注入锚点", c.contains("view.anchor = anchorOfSurface()?.let { it.centerX to it.centerY }"))
+        assertTrue("bind 注入锚点缩放", c.contains("view.anchorScale = anchorOfSurface()?.scale ?: 1f"))
+        assertTrue("refresh 也注入（换样式后要跟）", c.contains("canvas?.anchor = anchorOfSurface()?.let { it.centerX to it.centerY }"))
         val b = body(c, "anchorOfSurface")
         // 钉「目录 + 来源」两件事，不钉拼接写法（中间插诊断变量是合理改写）
         assertTrue("有样式来源", b.contains("styleIdOf()"))
         assertTrue("走同一份目录", b.contains("AodSceneCatalog.forStyle("))
         assertTrue("按面取态", b.contains("if (surface == EditSurface.AOD) SceneState.AOD else SceneState.LOCK"))
-        assertTrue("取不到契约回 null", b.contains("return null"))
+        assertTrue("无契约回落编辑基线（不可再回 null 甩缺省位）", b.contains("ClockAnchorCompose.baseOf(surface)"))
     }
 
     /**
@@ -207,11 +208,11 @@ class EditCanvasAnchorContractTest {
         val newConfig = ClockLayout.visualToConfig(
             visualY, a.centerY, EditAnchorOverlay.defaultYOf(EditSurface.AOD),
         )
-        assertEquals("旧写法把 0.720 写进配置", 0.720f, oldConfig, 1e-6f)
+        assertEquals("旧写法把 0.4655 写进配置", 0.4655f, oldConfig, 1e-6f)
         assertEquals("新写法保持缺省 0.45", 0.45f, newConfig, 1e-6f)
         assertTrue(
             "旧写法一旦写回，换样式后位置会被带过去",
-            kotlin.math.abs(oldConfig - newConfig) > 0.2f,
+            kotlin.math.abs(oldConfig - newConfig) > 0.01f,
         )
     }
 

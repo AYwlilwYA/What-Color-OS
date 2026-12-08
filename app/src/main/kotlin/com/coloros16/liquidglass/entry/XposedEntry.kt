@@ -368,9 +368,17 @@ class XposedEntry : XposedModule() {
         installStep("StatusBarClockAnchorHook") { StatusBarClockAnchorHook.install(this, classLoader) }
         // 锁屏时钟高度基准（HOME 锚点缩放的分子分母）
         installStep("LockClockHeightHook") { LockClockHeightHook.install(this, classLoader) }
+        // 自绘时钟几何参与原生锁屏布局（C16 时钟底边 getter / C15 两个 padding + 通知可用高度）
+        installStep("KeyguardClockLayoutHook") {
+            com.coloros16.liquidglass.hook.KeyguardClockLayoutHook.install(this, classLoader)
+        }
         // 三态转场舞台：把自绘遮罩层挂进 AOD 根布局，消费求值桥输出
         installStep("AodStageHook") {
             com.coloros16.liquidglass.hook.aod.AodStageHook.install(this, classLoader)
+        }
+        // 锁屏灭屏的连续息屏：延长系统亮屏窗口并直接进息屏，消掉中间的黑屏段
+        installStep("AodContinuousHook") {
+            com.coloros16.liquidglass.hook.aod.AodContinuousHook.install(this, classLoader)
         }
         // 路线 B V2：薄信号 + 自驱时间轴 + 常驻独立幕布（开关默认关，关时零建窗）
         installStep("AodStageV2Controller") {

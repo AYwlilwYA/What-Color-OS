@@ -155,13 +155,18 @@ class ClockResizeAnchorContractTest {
         val delegate = src("ui/aod/AodPreviewEditDelegate.kt")
         assertTrue("必须有编辑态判据", delegate.contains("val editing: Boolean get() = interactive && selection != null"))
         val view = src("ui/aod/AodPreviewView.kt")
+        // 冻结判据同时覆盖旧内联编辑与元素布局编辑（布局拖拽时漂移会让选框追不上元素）
+        assertTrue(
+            "必须有冻结判据",
+            view.contains("private fun driftFrozen(): Boolean = editDelegate.editing || elementOffsetsOverride != null"),
+        )
         val uses = Regex("""AodDrift\.offsetY\(""").findAll(view).count()
-        val guarded = Regex("""editDelegate\.editing[^\n]*\n?[^\n]*AodDrift\.offsetY|if \(editDelegate\.editing\) 0f else AodDrift\.offsetY""").findAll(view).count()
-        assertTrue("三处漂移调用都必须被编辑态门控", uses == 3 && guarded >= 2)
+        val guarded = Regex("""if \(driftFrozen\(\)\)""").findAll(view).count()
+        assertTrue("七处漂移调用都必须被冻结态门控", uses == 7 && guarded >= 7)
         val clock = body(view, "drawSceneClock")
         assertTrue("场景时钟漂移按息屏权重渐变", clock.contains("AodDrift.offsetY(SystemClock.uptimeMillis()) * aodWeight"))
-        assertTrue("场景时钟漂移必须门控编辑态", clock.contains("if (editDelegate.editing)"))
-        assertTrue("启航/照片漂移必须门控", view.contains("if (editDelegate.editing) 0f else AodDrift.offsetY"))
+        assertTrue("场景时钟漂移必须门控冻结态", clock.contains("if (driftFrozen())"))
+        assertTrue("启航/照片漂移必须门控", view.contains("if (driftFrozen()) 0f else AodDrift.offsetY"))
     }
 
     /** 阳性对照：漂移幅度足以造成观测到的十几像素顶部漂移。 */

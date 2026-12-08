@@ -3702,11 +3702,10 @@ object BlurDrawHook {
                 else -> -1
             }
             if (brightness < 0) {
-                return when (lastQsNeedLightAnswer) {
-                    1 -> true
-                    2 -> false
-                    else -> chain.proceed()
-                }
+                // 没有任何亮度数据时默认按浅色（白字）；实测回来若底是浅色再改深色。
+                // 交还系统会让它按自己的旧值先写黑字，等我们判完才翻白。
+                lastQsNeedLightAnswer = 1
+                return true
             }
             val previous = when (lastQsNeedLightAnswer) {
                 1 -> 0xFFFFFFFF.toInt()
@@ -12890,8 +12889,9 @@ object BlurDrawHook {
     private fun applyLocalTextContrast(chain: XposedInterface.Chain): Any? {
         // 防自循环：onDraw/快照更新重采样直接调 setTextColor(injected) 时跳过（见 maybeResampleTextContrast）
         if (textContrastResampling) return chain.proceed()
-        // 面板运动中不判色：亮度帧是中间态，跟着手势翻色就是「所有文字疯狂变色」；缓存登记保持不动
-        if (!textDecisionSettled()) return chain.proceed()
+        // 面板运动中已有可见抓图时不判色：亮度帧是中间态，跟着手势翻色就是「所有文字疯狂变色」；
+        // 可见图还没回来（面板刚下拉）时按面板底下的快照判，否则首帧只能留系统黑字。
+        if (motionBlocksColor()) return chain.proceed()
         val textView = try {
             chain.getThisObject() as? TextView
         } catch (t: Throwable) {
@@ -13031,8 +13031,8 @@ object BlurDrawHook {
      *  防自循环：[textContrastResampling] 标志 + 直接调 setTextColor（不递归）。 */
     private fun maybeResampleTextContrast(textView: TextView) {
         if (textContrastResampling) return
-        // 面板运动中不判色：保持当前色，等停稳后的实测亮度再重采样
-        if (!textDecisionSettled()) return
+        // 面板运动中已有可见抓图时保持当前色，等停稳后的实测亮度再重采样
+        if (motionBlocksColor()) return
         val entry = textContrastCache[textView] ?: return  // 未登记 → O(1) 快速跳过
         // [2026-08-13 状态栏排除] 状态栏文字绝不参与文字变色（保持系统原样）
         if (TextScopeMatcher.isInStatusBarArea(textView)) {
@@ -13452,7 +13452,7 @@ object BlurDrawHook {
      * 且实测必须晚于本次亮屏，亮屏前那次扫描的亮度不算数。
      */
     internal fun colorDecisionReady(): Boolean {
-        if (isMotionActive) return false
+        if (motionBlocksColor()) return false
         if (!colorDataTrusted()) return false
         if ((isShadeActiveNow() || isHeadsUpHostActive()) && !visibleFresh) return false
         return true
@@ -13483,6 +13483,10 @@ object BlurDrawHook {
 
     /** 面板是否已停稳（非拖动 / 回弹 / 翻页）；运动期保持当前文字色。 */
     internal fun textDecisionSettled(): Boolean = !isMotionActive
+
+    /** 运动期是否冻结文字色：只有手头已有本场景可见抓图时才冻结（滚动时字下背景确实在变）；
+     *  可见图还没回来时按面板底下的快照判，否则首帧只能留系统旧色。 */
+    internal fun motionBlocksColor(): Boolean = isMotionActive && visibleFresh
 
     /** 下拉面板此刻是否活跃（含收起收尾）：活跃态文字只认可见抓图。 */
     internal fun shadeActiveNow(): Boolean = isShadeActiveNow()

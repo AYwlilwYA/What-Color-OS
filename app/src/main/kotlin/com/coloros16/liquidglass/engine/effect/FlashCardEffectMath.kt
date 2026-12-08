@@ -406,6 +406,10 @@ object FlashCardEffectMath {
         val seed: Int = 0x5D5B0A5,
         val sensorX: Float = 0f,
         val sensorY: Float = 0f,
+        /** 自定义图案（ARGB）；为空时用内置程序化软圆。 */
+        val pattern: IntArray? = null,
+        val patternWidth: Int = 0,
+        val patternHeight: Int = 0,
     )
 
     /**
@@ -479,8 +483,7 @@ object FlashCardEffectMath {
                 val dy = (y + 0.5f - centerY) / half
                 for (x in x0..x1) {
                     val dx = (x + 0.5f - centerX) / half
-                    val d = sqrt(dx * dx + dy * dy)
-                    val mask = 1f - smoothstep(0.62f, 0.92f, d)
+                    val mask = patternMaskAt(p, dx, dy)
                     if (mask <= 0f) continue
                     val idx = y * width + x
                     val prev = cov[idx] / D5_COVERAGE_SCALE.toFloat()
@@ -490,6 +493,27 @@ object FlashCardEffectMath {
             }
         }
         return cov
+    }
+
+    /** 图案覆盖：有自定义图案按局部 UV 采样亮度×alpha，否则用内置软圆。 */
+    private fun patternMaskAt(p: D5Params, dx: Float, dy: Float): Float {
+        val pattern = p.pattern
+        if (pattern == null || p.patternWidth <= 0 || p.patternHeight <= 0) {
+            val d = sqrt(dx * dx + dy * dy)
+            return 1f - smoothstep(0.62f, 0.92f, d)
+        }
+        val u = ((dx + 1f) * 0.5f).coerceIn(0f, 1f)
+        val v = ((dy + 1f) * 0.5f).coerceIn(0f, 1f)
+        val px = min(p.patternWidth - 1, (u * p.patternWidth).toInt())
+        val py = min(p.patternHeight - 1, (v * p.patternHeight).toInt())
+        val c = pattern[py * p.patternWidth + px]
+        val a = (c ushr 24) and 0xFF
+        if (a == 0) return 0f
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        val lum = (r * 299 + g * 587 + b * 114) / 1000
+        return (lum * a) / (255f * 255f)
     }
 
     /** 光束场：极坐标多频正弦叠加，按原版 d3_beam.glsl 逐式直译。 */

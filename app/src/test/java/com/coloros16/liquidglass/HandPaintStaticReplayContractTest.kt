@@ -49,11 +49,23 @@ class HandPaintStaticReplayContractTest {
     }
 
     @Test
-    fun worldStillSemanticsRequireNullEdge() {
+    fun replayFollowsAodFaceNotEdgePresence() {
+        val w = world()
+        assertTrue("重放跟息屏面（含进息屏边）", w.contains("val aodFace = state == SceneState.AOD || (edge != null && edge.to == SceneState.AOD)"))
+        assertTrue("离场才停播", w.contains("if (!aodFace) HandPaintTimeline.stop(handPaintPlay)"))
+        assertTrue("进度只在息屏面按时间轴取", w.contains("val progress = if (aodFace) HandPaintTimeline.progressAt(handPaintPlay, now) else 1f"))
+        assertTrue("静息判据仍以边为空为静止语义", w.contains("val still = edge == null && aodFace"))
+    }
+
+    /** 静止段参数逐帧不变，bindWorld 不会触发重绘；重放期必须每帧显式要一帧。 */
+    @Test
+    fun stillLoopForcesRedrawWhileReplayRuns() {
+        val h = hook()
         assertTrue(
-            "手绘静止播放以 edge==null 为前提",
-            world().contains("val still = edge == null && state == SceneState.AOD"),
+            "静止帧循环在重放期显式重绘",
+            h.contains("if (AodWorldLayer.handPaintPlaying()) {") && h.contains("layer.postInvalidate()"),
         )
+        assertFalse("不得改成定时轮询", h.contains("postDelayed(invalidateRun"))
     }
 
     /** 静止重放走 worldEdge（静止即 null），已结束的边不会送到门；门本身覆盖含息屏四边。 */
@@ -89,7 +101,7 @@ class HandPaintStaticReplayContractTest {
     fun leavingStillStopsPlaySoNextEntryReplays() {
         assertTrue(
             "离场必须停播，否则同款播完后无法重放",
-            world().contains("if (!still) HandPaintTimeline.stop(handPaintPlay)"),
+            world().contains("if (!aodFace) HandPaintTimeline.stop(handPaintPlay)"),
         )
     }
 
@@ -111,8 +123,8 @@ class HandPaintStaticReplayContractTest {
             "单帧补画必须按对称副本折算上限",
             r.contains("val budget = HandPaintGeometry.pointsPerFrame(silk.spirals, silk.rotates, silk.mirror)"),
         )
-        assertTrue("必须真的截断到预算", r.contains("minOf(range[1], range[0] + budget)"))
-        assertTrue("必须回报未补完的点数", r.contains("pending = range[1] - end"))
+        assertTrue("必须真的截断到预算", r.contains("minOf(to, from + budget)"))
+        assertTrue("必须回报未补完的点数", r.contains("pending = rest") && r.contains("rest += to - end"))
     }
 
     /** 阳性对照：整段一次画完就是解锁转场卡数百毫秒的成因。 */
@@ -127,7 +139,7 @@ class HandPaintStaticReplayContractTest {
     @Test
     fun worldKeepsRequestingFramesWhilePointsPending() {
         val w = world()
-        assertTrue("未补完必须续帧", w.contains("if (pend > 0 || (still && HandPaintTimeline.needsFrame(handPaintPlay, now))) onFrameReady()"))
+        assertTrue("未补完必须续帧", w.contains("if (pend > 0 || (aodFace && HandPaintTimeline.needsFrame(handPaintPlay, now))) onFrameReady()"))
         assertTrue("挂载方要看见未补完", w.contains("if ((handPaintRenderer?.pending() ?: 0) > 0) return true"))
         assertTrue("日志要带未补完数", w.contains("pend=\$pend"))
     }
@@ -156,5 +168,50 @@ class HandPaintStaticReplayContractTest {
             "阳性对照：只退出 loading 不复位 requested，下一帧会早退",
             w.contains("if (handPaintRequested == style) return"),
         )
+    }
+
+    /**
+     * 静止态重放起播必须立刻武装帧回调：平时静止态只按防烧屏时刻唤醒，
+     * 2~3 秒的重放等不到唤醒就会停在半幅（真机 08:06 实测停在 33%）。
+     */
+    @Test
+    fun stillReplayWakesFramePumpOnStart() {
+        val layer = File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodTransitionLayer.kt").readText()
+        assertTrue(
+            "手绘分支必须请挂载方续帧（仅静止态）",
+            layer.contains("if (worldState == SceneState.AOD && worldEdge == null) stillReplayWake?.invoke(this)"),
+        )
+        val h = hook()
+        assertTrue("舞台必须注入续帧请求", h.contains("layer.stillReplayWake = ::wakeStillReplayFrames"))
+        assertTrue("复用挂层时同样要注入", h.contains("existing.stillReplayWake = ::wakeStillReplayFrames"))
+        assertTrue("武装必须走静止帧回调", h.contains("startDriftFrames(layer)"))
+        assertTrue("重复请求要幂等", h.contains("if (driftFrames.containsKey(layer)) return"))
+        assertFalse(
+            "续帧请求不得变成定时轮询",
+            h.contains("postDelayed(run, 16") || h.contains("while (true)"),
+        )
+    }
+
+    /**
+     * 官方 BrushLineWidth=1 是 1008 画布单位，画到 540 边长只剩 0.54px；
+     * 下限取 1px 等于按 1.86 倍笔宽画，和官方画布单位口径不符。
+     */
+    @Test
+    fun strokeWidthAllowsSubPixelToMatchVendorArt() {
+        val r = renderer()
+        assertTrue(
+            "笔画宽度必须按画布单位等比缩放，不得钳到 1px",
+            r.contains("(silk.brushLineWidth * fit[0]).coerceAtLeast(MIN_STROKE_PX)"),
+        )
+        assertTrue("下限只防零宽", r.contains("const val MIN_STROKE_PX = 0.1f"))
+        assertFalse("不得再出现 1px 下限", r.contains("coerceAtLeast(1f)"))
+    }
+
+    @Test
+    fun multiSilkReplayAdvancesAllSilks() {
+        val w = world()
+        assertTrue("世界层必须整组交给渲染器", w.contains("r.advance(style, silks, progress)"))
+        assertTrue("时长按总帧数", w.contains("val totalFrames = silks.sumOf { it.totalFrames }"))
+        assertTrue("收口按总点数", w.contains("r.drawn() >= totalPoints"))
     }
 }

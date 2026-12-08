@@ -128,7 +128,10 @@ class EffectTextureBlurSliderTest {
             val at = hook.indexOf(fn)
             assertTrue("找不到 $fn", at >= 0)
             val span = hook.substring(at, minOf(hook.length, at + 400))
-            assertTrue("$fn 要带模糊强度", span.contains("\${slot.wallBlur}"))
+            assertTrue(
+                "$fn 要带模糊强度（keyOf 经 slotIdentity 继承）",
+                span.contains("\${slot.wallBlur}") || span.contains("slotIdentity(slot)"),
+            )
         }
     }
 

@@ -80,7 +80,20 @@ class AodSystemContentHideContractTest {
     fun tiesHideToSelfClockBinding() {
         val b = body(stage(), "syncSelfClock")
         assertTrue("非息屏面恢复系统内容", b.contains("syncSystemAodContent(layer, active = false)"))
-        assertTrue("自绘在场才隐系统内容", b.contains("syncSystemAodContent(layer, active = clock != null && surface == EditSurface.AOD)"))
+        assertTrue("自绘在场才隐系统内容", b.contains("active = clock != null && (surface == EditSurface.AOD || enteringAod)"))
+        assertTrue("进入息屏的边也按息屏现场让位", b.contains("val enteringAod = edge != null && edge.to == SceneState.AOD"))
+    }
+
+    /** 桌面→息屏实测 0.55s 纯黑：系统新建的息屏根带不透明黑底、后入窗口根压在我方层上。 */
+    @Test
+    fun entryEdgeHidesFreshAodRoot() {
+        val b = body(stage(), "syncSelfClock").replace("\r\n", "\n")
+        val at = b.indexOf("val enteringAod")
+        assertTrue("先判边", at >= 0)
+        val tail = b.substring(at)
+        val call = tail.indexOf("syncSystemAodContent(")
+        assertTrue("边判定之后跟随让位调用", call >= 0)
+        assertTrue("让位条件含进入息屏的边", tail.substring(call).contains("|| enteringAod"))
     }
 
     @Test

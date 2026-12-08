@@ -20,11 +20,23 @@ class ClockFontCandidatesContractTest {
         assertTrue("APK 候选必须全部排在设备字库之前", lastApk < firstFile)
     }
 
+    /** 原版 TimeView 横排取 ClockPGX、竖排取 ClockGX；本模块时钟一律横排。 */
     @Test
-    fun clockAssetOrderIsMonospaceFirst() {
+    fun clockAssetOrderIsProportionalFirst() {
         assertEquals(
-            listOf("assets/OPlusSans2.0_ClockGX.ttf", "assets/OPlusSans2.0_ClockPGX.ttf"),
+            listOf("assets/OPlusSans2.0_ClockPGX.ttf", "assets/OPlusSans2.0_ClockGX.ttf"),
             ClockFontCandidates.CLOCK_ASSETS,
+        )
+    }
+
+    /** 原版布局 TimeView textWidget 绝大多数是 330；可变字型默认实例是 550，不能直接用。 */
+    @Test
+    fun defaultWeightMatchesVendorLayout() {
+        assertEquals(330, ClockFontCandidates.DEFAULT_WEIGHT)
+        val device = File("src/main/kotlin/com/coloros16/liquidglass/hook/DeviceClockFont.kt").readText()
+        assertTrue(
+            "默认解析必须按 DEFAULT_WEIGHT 出实例",
+            device.contains("buildVariant(file, ClockFontCandidates.DEFAULT_WEIGHT)"),
         )
     }
 

@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass
 
+import com.coloros16.liquidglass.engine.HandPaintLayout
 import com.coloros16.liquidglass.engine.HandPaintSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -111,13 +112,13 @@ class HandPaintLayoutTruthContractTest {
 
     @Test
     fun centerYFractionIsSharedConstant() {
-        assertEquals(0.38f, HandPaintSource.CENTER_Y, 0f)
+        assertEquals(HandPaintLayout.CANVAS_CENTER_Y, HandPaintSource.CENTER_Y, 0f)
         val r = com.coloros16.liquidglass.engine.HandPaintGeometry.presentRect(
             HandPaintSource.canvasPx(3f), HandPaintSource.CENTER_Y, 1080f, 2376f,
         )
         assertEquals(540f, r[2], 0.001f)
         assertEquals(270f, r[0], 0.001f)
-        assertEquals(2376f * 0.38f - 270f, r[1], 0.01f)
+        assertEquals(2376f * HandPaintLayout.CANVAS_CENTER_Y - 270f, r[1], 0.01f)
     }
 
     @Test

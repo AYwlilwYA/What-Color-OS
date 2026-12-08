@@ -1,5 +1,7 @@
 package com.coloros16.liquidglass.engine
 
+import kotlin.math.sqrt
+
 /**
  * 手绘笔画的画布坐标换算与累积推进：纯 JVM，预览与 hook 共用。
  *
@@ -11,17 +13,73 @@ object HandPaintGeometry {
     /** 厂商画布基准边长（中心点 510 ⇒ 1020；款 6 中心 680 ⇒ 1360）。 */
     const val BASE_CENTER_RATIO = 0.5f
 
+    /** 一条丝线在全局时间轴上的帧窗口：起帧与帧数。 */
+    data class SilkWindow(val startFrame: Int, val frames: Int)
+
+    /**
+     * 多丝线的播放窗口：厂商 `TotalFrameCount` = 各丝线 `TotalFrames` 之和，
+     * 即几条丝线按顺序接力揭示，不是同时开画。
+     *
+     * 帧数缺失（老数据）时按点数比例分配，保证窗口首尾相接不漏点。
+     */
+    fun silkWindows(silks: List<HandPaintSilk>): List<SilkWindow> {
+        if (silks.isEmpty()) return emptyList()
+        val useFrames = silks.all { it.totalFrames > 0 }
+        val weights = silks.map { if (useFrames) it.totalFrames else it.points.size }
+        val total = weights.sum()
+        // 权重不可用（全空）时按等分兜底，保证时间轴仍能推进
+        val shares = if (total >= silks.size && total > 0) {
+            weights
+        } else {
+            List(silks.size) { 1 }
+        }
+        val sum = shares.sum()
+        var start = 0
+        val out = ArrayList<SilkWindow>(silks.size)
+        for (i in shares.indices) {
+            val frames = if (i == shares.lastIndex) (sum - start).coerceAtLeast(1) else shares[i]
+            out.add(SilkWindow(start, frames))
+            start += frames
+        }
+        return out
+    }
+
+    /**
+     * 全局进度 → 某条丝线的局部进度：窗口外恒 0/1，窗口内线性。
+     */
+    fun silkProgress(globalProgress: Float, window: SilkWindow, totalFrames: Int): Float {
+        if (window.frames <= 0 || totalFrames <= 0) return 1f
+        val frame = globalProgress.coerceIn(0f, 1f) * totalFrames
+        val local = (frame - window.startFrame) / window.frames
+        return local.coerceIn(0f, 1f)
+    }
+
+    /** 多条丝线的总帧数（缺失时用点数近似）。 */
+    fun totalFrames(silks: List<HandPaintSilk>): Int {
+        val sum = silks.sumOf { if (it.totalFrames > 0) it.totalFrames else 0 }
+        if (sum > 0 && silks.all { it.totalFrames > 0 }) return sum
+        return silks.sumOf { it.points.size }
+    }
+
     /**
      * 每千点耗时（毫秒）：完整重放时长的唯一系数。
      *
-     * 厂商只给窗口动画帧数（约 2s），完整重放无系统真值 ⇒ 此系数属自拟，
-     * 取每秒约两千点，使万点级轨迹落在数秒量级而不是一闪而过。
+     * 厂商按 60fps 播完整个动画帧序列，轨迹点就在这些帧里逐段揭示 ⇒
+     * 全量揭示时长 = 总帧数 / 60；九款实测 127~157ms/千点，取 142 使单系数偏差最小。
+     * 停笔点已在解析期折叠，故本系数只含画的时间、不含停笔时间。
      */
-    const val REPLAY_MS_PER_KILO_POINT = 500L
+    const val REPLAY_MS_PER_KILO_POINT = 142L
 
-    /** 重放时长上下限（毫秒）：点数极少或极多时都钳住。 */
-    const val REPLAY_MIN_MS = 2000L
+    /**
+     * 重放时长上下限（毫秒）：点数极少时给下限避免一闪而过。
+     *
+     * 下限低于九款最小实测（1022ms），不改变任何预设的厂商揭示时长。
+     */
+    const val REPLAY_MIN_MS = 800L
     const val REPLAY_MAX_MS = 20000L
+
+    /** 厂商揭示帧率：息屏实际播放按 60fps 走完全部帧（真机 171 帧 ≈ 2.85s 实测）。 */
+    const val REPLAY_FPS = 60
 
     /** 由中心点推画布边长（厂商中心恒为边长一半）。 */
     fun canvasSide(centerX: Float, centerY: Float): Float =
@@ -49,10 +107,16 @@ object HandPaintGeometry {
      *
      * 返回 `[left, top, side]`；边长不超过目标短边（小图不铺满整屏）。
      */
-    fun presentRect(canvasPx: Float, centerYFraction: Float, targetW: Float, targetH: Float): FloatArray {
+    fun presentRect(
+        canvasPx: Float,
+        centerYFraction: Float,
+        targetW: Float,
+        targetH: Float,
+        centerXFraction: Float = 0.5f,
+    ): FloatArray {
         if (targetW <= 0f || targetH <= 0f) return floatArrayOf(0f, 0f, 0f)
         val side = canvasPx.coerceIn(0f, minOf(targetW, targetH))
-        val left = (targetW - side) * 0.5f
+        val left = targetW * centerXFraction - side * 0.5f
         val top = targetH * centerYFraction - side * 0.5f
         return floatArrayOf(left, top, side)
     }
@@ -67,7 +131,17 @@ object HandPaintGeometry {
      *
      * 停笔已在解析期折叠，故点数即有效笔画量，时长不含停顿。
      */
-    fun replayDurationMs(effectivePoints: Int): Long {
+    fun replayDurationMs(effectivePoints: Int): Long = replayDurationMs(effectivePoints, 0)
+
+    /**
+     * 完整重放时长（按帧优先）：有厂商总帧数就按 60fps 折算，与厂商揭示同速。
+     *
+     * 帧数缺失的老数据退回点数折算；两端同样钳到上下限。
+     */
+    fun replayDurationMs(effectivePoints: Int, totalFrames: Int): Long {
+        if (totalFrames > 0) {
+            return (totalFrames.toLong() * 1000L / REPLAY_FPS).coerceIn(REPLAY_MIN_MS, REPLAY_MAX_MS)
+        }
         if (effectivePoints <= 0) return REPLAY_MIN_MS
         val ms = effectivePoints.toLong() * REPLAY_MS_PER_KILO_POINT / 1000L
         return ms.coerceIn(REPLAY_MIN_MS, REPLAY_MAX_MS)
@@ -82,23 +156,16 @@ object HandPaintGeometry {
         if (mirror) floatArrayOf(-1f, centerPx) else floatArrayOf(1f, centerPx)
 
     /**
-     * 螺旋层的半径缩放：第 s 层（0 基）按等比递减。
+     * 螺旋层的半径缩放：第 i 层（0 基）= `1 - sqrt(i / spirals)`。
      *
-     * ⚠️ 层间半径比无系统真值，此处为自拟基线，标注可调。
+     * 取自厂商 `Pattern::setSpiralCopies`：逐层把 `i/n` 开方后从 1 里减掉，
+     * 第 0 层恒为 1（原始轨迹），其后各层向中心收拢；层与层之间没有角偏移。
      */
-    const val SPIRAL_RADIUS_STEP = 0.72f
-
-    fun spiralScale(spiralIndex: Int): Float {
+    fun spiralScale(spiralIndex: Int, spirals: Int): Float {
+        val n = if (spirals > 0) spirals else 1
         if (spiralIndex <= 0) return 1f
-        var s = 1f
-        repeat(spiralIndex) { s *= SPIRAL_RADIUS_STEP }
-        return s
-    }
-
-    /** 螺旋层的角偏移（度）：层间错开半个旋转格，避免完全重叠。 */
-    fun spiralAngleDeg(spiralIndex: Int, rotates: Int): Float {
-        val rot = if (rotates > 0) rotates else 1
-        return spiralIndex * (360f / rot) * 0.5f
+        if (spiralIndex >= n) return 1f - sqrt(1f)
+        return 1f - sqrt(spiralIndex.toFloat() / n)
     }
 
     /** 低透明度笔触的 alpha 字节：厂商 A ∈ [0, 0.0993]，多次叠加成色。 */

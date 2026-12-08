@@ -61,8 +61,18 @@ class EffectInputBackdropParityContractTest {
     @Test
     fun effectInputGoesThroughFourWayPolicy() {
         val src = body(stage(), "applyEffect")
-        assertTrue("走四路策略", src.contains("AodWorldLayer.backdropOrNull(src.useSystemWallpaper)"))
-        assertFalse("不得只取系统壁纸", src.contains("AodWorldLayer.wallpaperOrNull()"))
+        assertTrue(
+            "跟随壁纸样式走 AOD 底图入口，其余走四路策略",
+            src.contains("AodWorldLayer.aodBaseOrNull(src.useSystemWallpaper)") &&
+                src.contains("AodWorldLayer.backdropOrNull(src.useSystemWallpaper)"),
+        )
+        // 全景息屏例外：底图由本层自绘锁屏壁纸，效果纹理必须取同一张，不得走样式照片/场景天空优先链。
+        assertTrue(
+            "全景息屏按面直取锁屏壁纸",
+            src.contains("val fullAod = aodGlassWallpaper() && staticState(layer) == SceneState.AOD") &&
+                src.contains("AodWorldLayer.wallpaperOrNull() ?: AodWorldLayer.homeWallpaperOrNull()"),
+        )
+        assertTrue("锁屏壁纸直取只在全景息屏分支", src.contains("if (fullAod) {"))
         assertFalse(
             "不得再用开关三元门控",
             src.contains("if (backdropSource().useSystemWallpaper)"),
@@ -80,7 +90,9 @@ class EffectInputBackdropParityContractTest {
         )
         assertTrue(
             "构建收同一个 wall",
-            src.contains("AodEffectOverlay.request(\n            drawId, special, slot.intensity, wall, layer.width, layer.height"),
+            Regex(
+                """AodEffectOverlay\.request\(\s*drawId, special, slot\.intensity, wall, layer\.width, layer\.height""",
+            ).containsMatchIn(src),
         )
         assertEquals("底图只取一次", 1, Regex("val wall = ").findAll(src).count())
     }
@@ -109,15 +121,53 @@ class EffectInputBackdropParityContractTest {
             body(w, "drawWallpaperBase").contains("backdropOrNull(useSystemWallpaper)"),
         )
         assertTrue(
-            "效果层同一策略",
-            body(stage(), "applyEffect").contains("backdropOrNull(src.useSystemWallpaper)"),
+            "效果层同一 AOD 底图入口",
+            body(stage(), "applyEffect").contains("AodWorldLayer.aodBaseOrNull(src.useSystemWallpaper)"),
+        )
+        val aod = body(w, "aodBaseOrNull")
+        assertTrue(
+            "跟随壁纸按来源取图",
+            aod.contains("followsWallpaperStyle()") && aod.contains("wallpaperForSourceOrNull()"),
+        )
+        assertTrue(
+            "只看壁纸，不吃照片（与预览 drawMoonScene 同口径）",
+            !aod.contains("stylePhotoOrNull()"),
+        )
+        assertTrue(
+            "息屏底图同一入口",
+            body(w, "drawWallpaperOrMoon").contains("aodBaseOrNull(useSystemWallpaper)"),
+        )
+    }
+
+    /**
+     * 「跟随壁纸」源图取不到必须直接交回 null（⇒ 月球），不得回落四路策略。
+     *
+     * 四路策略里第三路是模块自带场景天空；一旦回落，动态壁纸工况下场景天空常驻，
+     * 月球分支永远不可达（真机实证：动态壁纸下 AOD 画面固定是银河，无月球）。
+     */
+    @Test
+    fun followsWallpaperStyleNeverFallsThroughToSceneSky() {
+        val src = body(world(), "aodBaseOrNull").replace("\r\n", "\n")
+        assertTrue(
+            "跟随壁纸分支直接返回源图（可为 null）",
+            src.contains("if (followsWallpaperStyle()) return wallpaperForSourceOrNull()"),
+        )
+        assertTrue(
+            "非跟随壁纸样式仍走四路策略",
+            src.contains("return backdropOrNull(useSystemWallpaper)"),
+        )
+        assertTrue(
+            "回落四路策略确实会命中场景天空（本契约的前提）",
+            BackdropSourcePolicy.backdropKind(
+                hasStylePhoto = false, useSystemWallpaper = true,
+                hasSystemWallpaper = false, hasSceneSky = true,
+            ) == BackdropSourcePolicy.Kind.SCENE_SKY,
         )
     }
 
     /** 预览侧三个场景分支都取 backdropSource 再喂效果层。 */
     @Test
-    fun previewSceneBranchesFeedBackdropToEffect() {
-        val pv = preview()
+    fun previewSceneBranchesFeedBackdropToEffect() {        val pv = preview()
         for (fn in listOf("drawSailScene", "drawPhotoScene", "drawHandPaintScene")) {
             val b = body(pv, fn)
             assertTrue("$fn 取当前底图", b.contains("val backdrop = backdropSource()"))
@@ -125,7 +175,7 @@ class EffectInputBackdropParityContractTest {
         }
         assertTrue(
             "效果层构建吃传入底图",
-            body(pv, "drawEffectBackdrop").contains("requestEffectLayer(backdrop, w, h)"),
+            body(pv, "drawEffectBackdrop").contains("requestEffectLayer(backdrop, w, h, aod)"),
         )
     }
 
@@ -247,7 +297,7 @@ class EffectInputBackdropParityContractTest {
         assertTrue("按结论判重", src.contains("if (key == lastEffectInputKey) return"))
         assertTrue("键含底图身份", src.contains("System.identityHashCode(wall)"))
         assertTrue("缺图走统一原因串", src.contains("AodWorldLayer.backdropMissReason(useSystemWallpaper)"))
-        assertTrue("有图回显实际来源", src.contains("AodWorldLayer.backdropSourceTag(useSystemWallpaper)"))
+        assertTrue("有图回显实际来源", src.contains("AodWorldLayer.sourceTagOf(wall)"))
         assertTrue("applyEffect 里调用", body(stage(), "applyEffect").contains("logEffectInput("))
     }
 
@@ -259,12 +309,16 @@ class EffectInputBackdropParityContractTest {
      */
     @Test
     fun sourceTagIsIdentityBasedNotCapabilityBased() {
-        val src = body(world(), "backdropSourceTag")
-        assertTrue("先取实际那张", src.contains("val bmp = backdropOrNull(useSystemWallpaper) ?: return \"none\""))
+        val src = body(world(), "sourceTagOf")
+        assertTrue("按传入那张判身份", src.contains("bmp == null"))
         assertTrue("照片按身份", src.contains("bmp === stylePhotoOrNull()"))
         assertTrue("场景按身份", src.contains("bmp === sceneSkyOrNull()"))
         assertTrue("壁纸按身份", src.contains("bmp === wallpaperOrNull()"))
         assertFalse("不得按能力位猜", src.contains("if (stylePhotoOrNull() != null)"))
+        assertTrue(
+            "取图入口复用同一判据",
+            body(world(), "backdropSourceTag").contains("sourceTagOf(backdropOrNull(useSystemWallpaper))"),
+        )
     }
 
     /** 手绘诊断改用身份标签：修前「有照片就报 photo」会与实际取到的图不符。 */

@@ -13,6 +13,30 @@ object RasterRotationMotion {
     const val DEFAULT_END_ANGLE = 51f
     const val NOT_RESPONSE_ANGLE = 3f
 
+    /** 原版 `RIEffectConfigure.updateRasterParams`：端角随图集帧数分档。 */
+    fun endAngleFor(imageCount: Int): Float = when (imageCount) {
+        2 -> 23f
+        3 -> 38f
+        4 -> 51f
+        else -> DEFAULT_END_ANGLE
+    }
+
+    /** 弹簧长档阈值，同 `maxAngleMap`（2/3/4 张 → 15/20/30）。 */
+    fun maxAngleFor(imageCount: Int): Float = when (imageCount) {
+        2 -> 15f
+        3 -> 20f
+        4 -> 30f
+        else -> 30f
+    }
+
+    /** 长档时长，同 `maxAngleDurationMap`（2/3/4 张 → 1.5/2/3 秒）。 */
+    fun maxAngleDurationFor(imageCount: Int): Float = when (imageCount) {
+        2 -> 1.5f
+        3 -> 2f
+        4 -> 3f
+        else -> 3f
+    }
+
     /** 角速度积分：陀螺仪三轴按事件间隔累加成弧度。 */
     class Integrator {
         private var lastTimestampNanos = 0L
@@ -52,13 +76,19 @@ object RasterRotationMotion {
         fun yawDegrees(): Float = Math.toDegrees(accZ.toDouble()).toFloat()
     }
 
-    /** 角度到图片索引进度：起步校准偏移、3° 死区、最大角截断、负角度反向。 */
+    /**
+     * 角度到图片索引进度：起步校准偏移、3° 死区、端角截断、负角度反向。
+     *
+     * [endAngleOverride] 非空时压过分档表，仅供特殊用例。
+     */
     class AngleMapper(
-        private val endAngle: Float = DEFAULT_END_ANGLE,
+        private val endAngleOverride: Float? = null,
         private val notResponseAngle: Float = NOT_RESPONSE_ANGLE,
         private val imageCount: Int = 2,
         private val offsetSamples: Int = 2,
     ) {
+        private fun endAngleForCount(count: Int): Float =
+            endAngleOverride ?: RasterRotationMotion.endAngleFor(count)
         private var offset = 0f
         private var captured = 0
 
@@ -70,8 +100,17 @@ object RasterRotationMotion {
             captured = 0
         }
 
-        /** 返回有符号图片索引进度，负值表示反向。 */
-        fun progress(pitchDegrees: Float): Float {
+        /** 返回有符号图片索引进度，负值表示反向；[count] 为图集帧数。 */
+        fun progress(pitchDegrees: Float, count: Int = imageCount): Float =
+            progressOfFixed(fixedAngle(pitchDegrees, count), count)
+
+        /**
+         * 取整、起步校准、死区与端角截断后的有符号角度。
+         *
+         * 原版 `T5/t.y` 在这一段之后接弹簧动画，再把中间角度除以每图角度。
+         */
+        fun fixedAngle(pitchDegrees: Float, count: Int = imageCount): Float {
+            val endAngle = endAngleForCount(count)
             val angle = pitchDegrees.roundToInt().toFloat()
             if (captured < offsetSamples) {
                 captured++
@@ -84,22 +123,25 @@ object RasterRotationMotion {
                 magnitude > endAngle -> endAngle - notResponseAngle
                 else -> magnitude - notResponseAngle
             }
-            val signed = if (delta < 0f) -clipped else clipped
-            val perImage = (endAngle - notResponseAngle) / (imageCount - 1).coerceAtLeast(1)
-            val index = if (perImage >= 2f) signed / perImage else signed / 10f
-            return (index * gain.coerceAtLeast(0f)).coerceIn(-1f, 1f)
+            return if (delta < 0f) -clipped else clipped
+        }
+
+        /** 角度换图集进度：弹簧中间角度也走这里，故不再取整。 */
+        fun progressOfFixed(fixedAngle: Float, count: Int = imageCount): Float {
+            val frames = count.coerceAtLeast(2)
+            val perImage = (endAngleForCount(count) - notResponseAngle) / (frames - 1).toFloat()
+            val index = if (perImage >= 2f) fixedAngle / perImage else fixedAngle / 10f
+            val limit = (frames - 1).toFloat()
+            return (index * gain.coerceAtLeast(0f)).coerceIn(-limit, limit)
         }
     }
 
     /** shader 入参：A/B 混合中点、A 可见度、方向翻转。 */
     data class Progress(val mix: Float, val alpha: Float, val direction: Float)
 
-    fun shaderProgress(index: Float): Progress {
-        val p = index.coerceIn(-0.9999f, 0.9999f)
-        return Progress(
-            mix = if (p <= 0f) p + 1f else p,
-            alpha = abs(p),
-            direction = if (p < 0f) 1f else 0f,
-        )
+    /** 图集进度换 shader 三参；[count] 为图集帧数，缺省按两张图。 */
+    fun shaderProgress(index: Float, count: Int = 2): Progress {
+        val frame = RasterGallery.frame(index, count)
+        return Progress(frame.progressM, frame.progressA, frame.direction)
     }
 }

@@ -3,6 +3,7 @@ package com.coloros16.liquidglass.ui.aod
 import com.coloros16.liquidglass.engine.ClockAnchor
 import com.coloros16.liquidglass.engine.ContentAnchor
 import com.coloros16.liquidglass.engine.FullAodMotion
+import com.coloros16.liquidglass.engine.HandPaintLayout
 import com.coloros16.liquidglass.engine.HandPaintSource
 import com.coloros16.liquidglass.engine.PhotoStyle
 import com.coloros16.liquidglass.engine.PhotoStyleMotion
@@ -43,9 +44,13 @@ object AodSceneCatalog {
     /** 照片类样式的时钟三态锚点。 */
     private val photoClockAnchors = sailClockAnchors
 
-    /** 手绘：花在中心偏上，时钟落在花下方，展开后与锁屏同位。 */
+    /** 手绘：花与时钟按官方版式紧贴竖排（画布在上、时钟在下），展开后与锁屏同位。 */
     private val handPaintClockAnchors = mapOf(
-        SceneState.AOD to ClockAnchor(centerX = 0.50f, centerY = 0.72f, scale = 0.86f),
+        SceneState.AOD to ClockAnchor(
+            centerX = 0.50f,
+            centerY = HandPaintLayout.CLOCK_CENTER_Y,
+            scale = HandPaintLayout.CLOCK_SCALE,
+        ),
         SceneState.LOCK to ClockAnchor(centerX = 0.36f, centerY = 0.155f, scale = 0.62f),
         SceneState.HOME to ClockAnchor(centerX = 0.42f, centerY = 0.105f, scale = 0.46f, alpha = 0f),
     )

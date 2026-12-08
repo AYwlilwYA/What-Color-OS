@@ -126,22 +126,24 @@ class LensClockFadeContractTest {
     @Test
     fun fadeIsAppliedAtCallSite() {
         val s = stage()
+        val eval = body(s, "evaluateClockAnchor")
         assertTrue(
             "必须套在时钟写入链上",
             Regex(
-                """withLensClockFade\(\s*withHandPaintFade\(withDrift\(base, surface, driftWeight\), state, edge\), surface, edge, t,""",
-            ).containsMatchIn(s),
+                """withLensClockFade\(\s*withHandPaintFade\(withDrift\(base, driftWeight\), state, edge\), surface, edge, t,""",
+            ).containsMatchIn(eval),
         )
+        val apply = body(s, "applyClockAnchor")
         assertTrue(
             "自绘绑定用叠加链结果，系统时钟写入用自绘让位后的锚点",
             Regex(
                 """val systemAnchor = syncSelfClock\(\s*layer, surface, state, applied, edge, t, driveSystemViews = driveSystemClock,""",
-            ).containsMatchIn(s) &&
-                Regex("""ClockAnchorApply\.apply\(\s*clock, state, systemAnchor,""").containsMatchIn(s),
+            ).containsMatchIn(apply) &&
+                Regex("""ClockAnchorApply\.apply\(\s*clock, state, systemAnchor,""").containsMatchIn(apply),
         )
         assertTrue(
             "隐藏息屏时钟只能乘在叠加链结果上，不许另起一套写法",
-            s.contains("val applied = faded.copy(alpha = faded.alpha * visible)"),
+            eval.contains("faded.copy(alpha = faded.alpha * visible)"),
         )
     }
 
@@ -155,7 +157,7 @@ class LensClockFadeContractTest {
 
     @Test
     fun alphaIsLogged() {
-        assertTrue("时钟 alpha 必须可诊断", stage().contains("a=\${\"%.3f\".format(faded.alpha)}"))
+        assertTrue("时钟 alpha 必须可诊断", stage().contains("a=\${\"%.3f\".format(applied.alpha)}"))
     }
 
     /** 静止态不受影响：edge 为空直接返回原锚点。 */

@@ -101,6 +101,8 @@ class PhotoSceneRenderer(context: Context) {
         cropSize: Float = 1f,
         cropAngle: Float = 0f,
         revealPhoto: Bitmap? = null,
+        centerDx: Float = 0f,
+        centerDy: Float = 0f,
     ) {
         if (width <= 0f || height <= 0f) return
         val shader = program ?: return
@@ -129,8 +131,8 @@ class PhotoSceneRenderer(context: Context) {
             )
             shader.setFloatUniform(
                 "uCenter",
-                width * (values[PhotoStyle.SLOT_X] + 0.5f),
-                height * (0.5f - values[PhotoStyle.SLOT_Y]),
+                width * (values[PhotoStyle.SLOT_X] + 0.5f + centerDx),
+                height * (0.5f - values[PhotoStyle.SLOT_Y] + centerDy),
             )
             shader.setFloatUniform("uSide", side)
             shader.setFloatUniform("uAngle", values[PhotoStyle.SLOT_ROTATION])

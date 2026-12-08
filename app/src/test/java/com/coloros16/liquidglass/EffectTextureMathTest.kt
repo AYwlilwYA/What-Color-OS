@@ -40,9 +40,50 @@ class EffectTextureMathTest {
         val t = texel(64, -64, 200)
         assertEquals(64f / 127f, EffectTextureMath.normalX(t), 0.0001f)
         assertEquals(-64f / 127f, EffectTextureMath.normalY(t), 0.0001f)
-        assertEquals(200f / 255f, EffectTextureMath.height(t), 0.0001f)
+        assertEquals(1f, EffectTextureMath.height(t), 0.0001f)
         val nz = EffectTextureMath.normalZ(EffectTextureMath.normalX(t), EffectTextureMath.normalY(t))
         assertTrue(nz > 0f && nz <= 1f)
+    }
+
+    @Test
+    fun heightIsDecodedFromAlphaChannel() {
+        assertEquals(1f, EffectTextureMath.height(0xFF000000.toInt()), 0.0001f)
+        assertEquals(0f, EffectTextureMath.height(0x7F000000), 0.004f)
+        assertEquals(-1f, EffectTextureMath.height(0x00000000), 0.0001f)
+        assertEquals(0f, EffectTextureMath.height(0x7FFF0000), 0.004f)
+    }
+
+    @Test
+    fun patternZoomDensifiesScreenSpaceTiling() {
+        val wave = spec(EffectCatalog.LOCK_WP_STRIPES_COARSE).copy(
+            texturePath = "synthetic",
+            layoutScale = 1f,
+            region = intArrayOf(0, 0, 0, 0),
+            wrapX = TextureWrap.REPEAT,
+            wrapY = TextureWrap.REPEAT,
+            glassScale = 1f,
+        )
+        val src = IntArray(20)
+        for (x in 0 until 20) src[x] = if (x < 10) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+        val plain = EffectTextureMath.sampleGrid(src, 20, 1, wave, 360, 40)
+        val zoomed = EffectTextureMath.sampleGrid(src, 20, 1, wave, 360, 40, 1.1f)
+        val base = countEdges(plain, 360, 40, 0)
+        val dense = countEdges(zoomed, 360, 40, 0)
+        assertTrue("zoom must add cycles: base=$base dense=$dense", dense > base)
+        val ratio = dense.toFloat() / base
+        assertEquals(1.1f, ratio, 0.06f)
+    }
+
+    /** 按 R 通道阈值数同一条横线的亮暗边数。 */
+    private fun countEdges(grid: IntArray, width: Int, height: Int, row: Int): Int {
+        var edges = 0
+        var last = (grid[row * width] ushr 16 and 0xFF) >= 128
+        for (x in 1 until width) {
+            val now = (grid[row * width + x] ushr 16 and 0xFF) >= 128
+            if (now != last) edges++
+            last = now
+        }
+        return edges
     }
 
     @Test

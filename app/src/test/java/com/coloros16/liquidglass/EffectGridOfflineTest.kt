@@ -28,7 +28,7 @@ class EffectGridOfflineTest {
         return a
     }
 
-    /** 独立参照实现：直接按定义算，不复用被测函数的中间量。 */
+    /** 独立参照实现：按原版 calcNormalScale + PatternShader 的 UV 公式算。 */
     private fun referenceGrid(
         pixels: IntArray, sw: Int, sh: Int, spec: EffectTextureSpec, w: Int, h: Int,
     ): IntArray {
@@ -38,25 +38,58 @@ class EffectGridOfflineTest {
         val bottom = if (spec.hasRegion) spec.region[3] else sh
         val rw = maxOf(1, right - left)
         val rh = maxOf(1, bottom - top)
-        val scale = maxOf(0.01f, spec.layoutScale)
-        fun coord(v: Float, span: Int, wrap: TextureWrap): Int {
-            if (span <= 1) return 0
-            val raw = when (wrap) {
-                TextureWrap.REPEAT -> {
-                    val m = v % span
-                    if (m < 0f) m + span else m
-                }
-                TextureWrap.STRETCH -> v / span * (span - 1)
-                TextureWrap.CROP_OR_STRETCH -> v
+        val layout = 360f
+        val nx = when (spec.wrapX) {
+            TextureWrap.REPEAT -> layout / rw * spec.layoutScale
+            TextureWrap.CROP_OR_STRETCH -> minOf(layout / rw * spec.layoutScale, 1f)
+            TextureWrap.STRETCH -> 1f
+        }
+        val rawY = h.toFloat() / w * nx * rw / rh
+        val ny = when (spec.wrapY) {
+            TextureWrap.REPEAT -> rawY
+            TextureWrap.CROP_OR_STRETCH -> minOf(rawY, 1f)
+            TextureWrap.STRETCH -> 1f
+        }
+        val gs = spec.glassScale
+        fun texelAt(dx: Int, dy: Int): Int {
+            val xx = (left + dx).coerceIn(0, sw - 1)
+            val yy = (top + dy).coerceIn(0, sh - 1)
+            return pixels[yy * sw + xx]
+        }
+        fun bilinear(fx: Float, fy: Float): Int {
+            var x0 = fx.toInt()
+            var y0 = fy.toInt()
+            val tx = fx - x0
+            val ty = fy - y0
+            x0 = ((x0 % rw) + rw) % rw
+            y0 = ((y0 % rh) + rh) % rh
+            val x1 = (x0 + 1) % rw
+            val y1 = (y0 + 1) % rh
+            val p00 = texelAt(x0, y0)
+            val p10 = texelAt(x1, y0)
+            val p01 = texelAt(x0, y1)
+            val p11 = texelAt(x1, y1)
+            val w00 = (1f - tx) * (1f - ty)
+            val w10 = tx * (1f - ty)
+            val w01 = (1f - tx) * ty
+            val w11 = tx * ty
+            var res = 0
+            for (shift in intArrayOf(0, 8, 16, 24)) {
+                val c = ((p00 ushr shift and 0xFF) * w00 + (p10 ushr shift and 0xFF) * w10 +
+                    (p01 ushr shift and 0xFF) * w01 + (p11 ushr shift and 0xFF) * w11 + 0.5f)
+                    .toInt().coerceIn(0, 255)
+                res = res or (c shl shift)
             }
-            return raw.toInt().coerceIn(0, span - 1)
+            return res
         }
         val out = IntArray(w * h)
         for (y in 0 until h) {
+            val v = (y + 0.5f) / h
+            val fy = ny * (0.5f + gs * (v - 0.5f)) * rh
             for (x in 0 until w) {
-                val sy = coord(y.toFloat() / h * rh * scale, rh, spec.wrapY)
-                val sx = coord(x.toFloat() / w * rw * scale, rw, spec.wrapX)
-                out[y * w + x] = pixels[(top + sy) * sw + left + sx]
+                val u = (x + 0.5f) / w
+                val fx = nx * (0.5f + gs * (u - 0.5f)) * rw
+                out[y * w + x] = bilinear(fx, fy)
             }
         }
         return out
@@ -81,6 +114,26 @@ class EffectGridOfflineTest {
             val got = EffectTextureMath.sampleGrid(px, sw, sh, s, 24, 40)
             val want = referenceGrid(px, sw, sh, s, 24, 40)
             assertArrayEquals(s.effectId, want, got)
+        }
+    }
+
+    @Test
+    fun tileCountsMatchOriginalNormalScale() {
+        // 原版锁屏壁纸静态终态：uGlassCenterScale=1（进厂动画结束），铺贴数 = layoutWidth/贴图宽 × density。
+        val expected = mapOf(
+            EffectCatalog.LOCK_WP_STRIPES_FINE to 360f / 14f * 1.0f,
+            EffectCatalog.LOCK_WP_STRIPES_COARSE to 360f / 120f * 2.93f,
+            EffectCatalog.LOCK_WP_LIGHT_STRIPES to 360f / 40f * 0.99f,
+            EffectCatalog.LOCK_WP_GRID to 360f / 482f * 8.04f,
+            EffectCatalog.LOCK_WP_WATER to 360f / 111f * 2.88f,
+            EffectCatalog.LOCK_WP_RIPPLE to 1f,
+        )
+        for ((id, want) in expected) {
+            val s = spec(id)
+            val (sw, sh) = sourceSize(id)
+            val r = EffectTextureMath.region(s, sw, sh)
+            val ns = EffectTextureMath.normalScale(s, r[2], r[3], 1080, 2376)
+            assertEquals(id, want, ns[0] * s.glassScale, 0.02f)
         }
     }
 
@@ -170,10 +223,9 @@ class EffectGridOfflineTest {
 
     @Test
     fun stretchWrapIsMonotonicAcrossRow() {
-        val sw = 12
-        val sh = 12
-        val px = ramp(sw, sh)
         val s = spec(EffectCatalog.LOCK_WP_RIPPLE)
+        val (sw, sh) = sourceSize(s.effectId)
+        val px = ramp(sw, sh)
         assertEquals(TextureWrap.STRETCH, s.wrapX)
         val got = EffectTextureMath.sampleGrid(px, sw, sh, s, 16, 2)
         val reds = got.sliceArray(0 until 16).map { (it shr 16) and 0xFF }

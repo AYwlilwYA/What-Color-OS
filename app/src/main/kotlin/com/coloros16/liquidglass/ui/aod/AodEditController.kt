@@ -16,6 +16,8 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import com.coloros16.liquidglass.R
+import com.coloros16.liquidglass.engine.ClockAnchor
+import com.coloros16.liquidglass.engine.ClockAnchorCompose
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.edit.ClockFonts
 import com.coloros16.liquidglass.engine.edit.ClockInfo
@@ -70,7 +72,8 @@ class AodEditController(
         val view = root.findViewById<AodEditView>(R.id.aodEditCanvas) ?: return missing("aodEditCanvas")
         canvas = view
         view.surface = surface
-        view.anchor = anchorOfSurface()
+        view.anchor = anchorOfSurface()?.let { it.centerX to it.centerY }
+        view.anchorScale = anchorOfSurface()?.scale ?: 1f
         view.settings = settings
         view.listener = object : AodEditView.Listener {
             override fun onClockTapped() = showClockPanel()
@@ -109,7 +112,8 @@ class AodEditController(
 
     fun refresh() {
         settings = readLayout(surface)
-        canvas?.anchor = anchorOfSurface()
+        canvas?.anchor = anchorOfSurface()?.let { it.centerX to it.centerY }
+        canvas?.anchorScale = anchorOfSurface()?.scale ?: 1f
         canvas?.settings = settings
         canvas?.invalidate()
         rebuildWidgetRows()
@@ -477,20 +481,22 @@ class AodEditController(
     }
 
     /**
-     * 该编辑面的样式时钟锚点：与预览取同一份契约，取不到契约时返回 null 走缺省位。
+     * 该编辑面的样式时钟锚点：与预览取同一份契约，无契约时回落编辑基线。
      *
-     * 息屏面取 AOD 锚点、锁屏面取 LOCK 锚点；样式无世界契约（文字/人像等）本就没有锚点。
+     * 息屏面取 AOD 锚点、锁屏面取 LOCK 锚点；无世界契约（文字/人像等）与 hook
+     * `baseOf` 同源，锁屏取该系统款的原生钟位（数值由引擎件定，此处不写死），
+     * 而不是把钟甩回编辑缺省哨兵位。
      */
-    private fun anchorOfSurface(): Pair<Float, Float>? {
+    private fun anchorOfSurface(): ClockAnchor? {
         val state = if (surface == EditSurface.AOD) SceneState.AOD else SceneState.LOCK
         val styleId = styleIdOf()
         val a = runCatching {
             AodSceneCatalog.forStyle(styleId)?.clockAnchors?.get(state)
+                ?: ClockAnchorCompose.baseOf(surface)
         }.getOrNull()
         // 取的款与最终锚点必须能取证：两套存储并存时这里取错款只会表现为「位置不对」，没有别的痕迹
-        Lg.i(TAG, "edit-anchor surface=$surface style=$styleId y=${a?.centerY ?: "(none)"}")
-        if (a == null) return null
-        return a.centerX to a.centerY
+        Lg.i(TAG, "edit-anchor surface=$surface style=$styleId y=${a?.centerY ?: "(none)"} scale=${a?.scale}")
+        return a
     }
 
     private fun bindRow(id: Int, title: Int, desc: Int, icon: Int, onClick: () -> Unit) {

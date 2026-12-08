@@ -192,6 +192,37 @@ class FlashCardEffectMathTest {
     }
 
     @Test
+    fun `第五样式自定义图案全透明时不出亮斑`() {
+        val w = 108
+        val h = 240
+        val src = IntArray(w * h) { 0xFF404040.toInt() }
+        val clear = IntArray(8 * 8)
+        val p = FlashCardEffectMath.D5Params(
+            pattern = clear, patternWidth = 8, patternHeight = 8,
+        )
+        val out = FlashCardEffectMath.composeD5Pixels(
+            src, w, h, FlashCardEffectMath.paramsFor(1f), 0f, p,
+        )
+        assertTrue("全透明图案应完全不出亮斑", src.contentEquals(out))
+    }
+
+    @Test
+    fun `第五样式自定义图案不透明时提亮`() {
+        val w = 108
+        val h = 240
+        val src = IntArray(w * h) { 0xFF404040.toInt() }
+        val white = IntArray(8 * 8) { 0xFFFFFFFF.toInt() }
+        val p = FlashCardEffectMath.D5Params(
+            pattern = white, patternWidth = 8, patternHeight = 8,
+        )
+        val out = FlashCardEffectMath.composeD5Pixels(
+            src, w, h, FlashCardEffectMath.paramsFor(1f), 0f, p,
+        )
+        fun sum(a: IntArray) = a.sumOf { it and 0xFF }
+        assertTrue("不透明图案应提亮", sum(out) > sum(src))
+    }
+
+    @Test
     fun `光带姿态为零时与不传姿态逐像素一致`() {
         val a = FloatArray(3)
         val b = FloatArray(3)

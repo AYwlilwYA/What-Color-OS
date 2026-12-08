@@ -80,13 +80,46 @@ class RasterRotationMotionTest {
     }
 
     @Test
+    fun `三帧图集按三十八度端角跨度到二`() {
+        val m = RasterRotationMotion.AngleMapper()
+        m.progress(0f, 3)
+        m.progress(0f, 3)
+        // 3 张图：endAngle=38、每图 (38-3)/2=17.5；21° 去死区后 18°
+        assertEquals(18f / 17.5f, m.progress(21f, 3), 1e-4f)
+        assertEquals(2f, m.progress(38f, 3), 1e-4f)
+        assertEquals(-2f, m.progress(-38f, 3), 1e-4f)
+    }
+
+    @Test
+    fun `端角与弹簧档位随图集帧数分档`() {
+        assertEquals(23f, RasterRotationMotion.endAngleFor(2), 1e-6f)
+        assertEquals(38f, RasterRotationMotion.endAngleFor(3), 1e-6f)
+        assertEquals(51f, RasterRotationMotion.endAngleFor(4), 1e-6f)
+        assertEquals(51f, RasterRotationMotion.endAngleFor(9), 1e-6f)
+        assertEquals(15f, RasterRotationMotion.maxAngleFor(2), 1e-6f)
+        assertEquals(20f, RasterRotationMotion.maxAngleFor(3), 1e-6f)
+        assertEquals(30f, RasterRotationMotion.maxAngleFor(4), 1e-6f)
+        assertEquals(1.5f, RasterRotationMotion.maxAngleDurationFor(2), 1e-6f)
+        assertEquals(2f, RasterRotationMotion.maxAngleDurationFor(3), 1e-6f)
+        assertEquals(3f, RasterRotationMotion.maxAngleDurationFor(4), 1e-6f)
+    }
+
+    @Test
+    fun `三帧 shader 入参取中间帧`() {
+        val f = RasterRotationMotion.shaderProgress(1.25f, 3)
+        assertEquals(0.25f, f.mix, 1e-5f)
+        assertEquals(0.25f, f.alpha, 1e-5f)
+        assertEquals(0f, f.direction, 1e-6f)
+    }
+
+    @Test
     fun `灵敏度倍率放大进度`() {
         val m = RasterRotationMotion.AngleMapper()
         m.progress(0f)
         m.progress(0f)
-        val base = m.progress(25.5f)
+        val base = m.progress(10f)
         m.gain = 2f
-        val doubled = m.progress(25.5f)
+        val doubled = m.progress(10f)
         assertEquals(base * 2f, doubled, 1e-4f)
         assertEquals(1f, m.progress(40f), 1e-4f)
     }

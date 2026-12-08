@@ -524,9 +524,32 @@ object LiquidEffectMath {
             bl.toInt().coerceIn(0, 255)
     }
 
-    /** 位移强度：0 表示原图，1 为原版量级。 */
-    fun paramsFor(strength: Float): Params {
-        val s = strength.coerceIn(0f, 1f)
-        return Params(caustic = 0.05f * s, highlights = 1.2f * s, waves = 0.1f * s)
+    /**
+     * 折射档对应的焦散强度：取原版 `refractionGear` 四档表。
+     *
+     * 越界档位钳到 1..4；档位只改焦散强度，波强与高光由效果档位决定。
+     */
+    fun causticStrengthFor(refractionGear: Int): Float = when (refractionGear.coerceIn(1, 4)) {
+        1 -> 0.05f
+        2 -> 0.133f
+        3 -> 0.166f
+        else -> 0.2f
     }
+
+    /** 位移强度：0 表示原图，1 为原版量级；折射档给焦散强度。 */
+    fun paramsFor(strength: Float, refractionGear: Int = DEFAULT_REFRACTION_GEAR): Params {
+        val s = strength.coerceIn(0f, 1f)
+        return Params(
+            caustic = causticStrengthFor(refractionGear) * s,
+            highlights = 1.2f * s,
+            waves = 0.1f * s,
+        )
+    }
+
+    /** 缺省折射档：原版未配置时 `refraction=1`。 */
+    const val DEFAULT_REFRACTION_GEAR = 1
+
+    /** 折射档上下界（原版滑杆 1..4）。 */
+    const val MIN_REFRACTION_GEAR = 1
+    const val MAX_REFRACTION_GEAR = 4
 }

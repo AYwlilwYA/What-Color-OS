@@ -34,9 +34,14 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
     private var drawnCount = 0
     private var active: HandPaintSilk? = null
 
+    /** 多丝线各自的已画点数；单丝线时只用第 0 项。 */
+    private var drawnCounts: IntArray = IntArray(0)
+
+    private var totalPoints = 0
+
     private var pending = 0
 
-    /** 已画到的有效点数。 */
+    /** 已画到的有效点数（多丝线为合计）。 */
     fun drawn(): Int = drawnCount
 
     /** 本次推进后还差多少点才到目标进度（被单帧预算截断时 > 0）。 */
@@ -51,31 +56,61 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
      * 单帧描的线段按 [HandPaintGeometry.pointsPerFrame] 折算上限，一次大步前进会分多帧补完；
      * 返回本次补画的点数，无新增返回 0，上层据此跳过重绘。
      */
-    fun advance(style: Int, silk: HandPaintSilk, progress: Float): Int {
-        val total = silk.points.size
-        if (total <= 0) {
+    fun advance(style: Int, silk: HandPaintSilk, progress: Float): Int =
+        advance(style, listOf(silk), progress)
+
+    /**
+     * 推进到给定进度（多条丝线）：厂商把各丝线按 `TotalFrames` 顺序接力揭示，
+     * 每条只在自己的帧窗口内推进，画过的全部保留在累积画布上。
+     *
+     * 换款或任一条进度回退则整幅清空重画；返回本帧补画的总点数。
+     */
+    fun advance(style: Int, silks: List<HandPaintSilk>, progress: Float): Int {
+        val usable = silks.filter { it.points.isNotEmpty() }
+        if (usable.isEmpty()) {
             pending = 0
             return 0
         }
-        if (drawnStyle != style || HandPaintGeometry.needsReset(drawnCount, progress, total)) {
+        val windows = HandPaintGeometry.silkWindows(usable)
+        val frames = HandPaintGeometry.totalFrames(usable)
+        val targets = IntArray(usable.size) { i ->
+            val local = HandPaintGeometry.silkProgress(progress, windows[i], frames)
+            HandPaintMotion.drawnCount(local, usable[i].points.size)
+        }
+        val regressed = usable.indices.any { targets[it] < drawnCountAt(it) }
+        if (drawnStyle != style || drawnCounts.size != usable.size || regressed) {
             buffer.eraseColor(Color.TRANSPARENT)
+            drawnCounts = IntArray(usable.size)
             drawnCount = 0
+            totalPoints = usable.sumOf { it.points.size }
             drawnStyle = style
-            active = silk
+            active = usable.firstOrNull()
         }
-        val target = active ?: silk
-        val range = HandPaintGeometry.incrementRange(drawnCount, progress, total)
-        if (range[1] <= range[0]) {
-            pending = 0
-            return 0
+        var added = 0
+        var rest = 0
+        for (i in usable.indices) {
+            val silk = usable[i]
+            val from = drawnCounts[i]
+            val to = targets[i]
+            if (to <= from) continue
+            val budget = HandPaintGeometry.pointsPerFrame(silk.spirals, silk.rotates, silk.mirror)
+            val end = minOf(to, from + budget)
+            drawRange(silk, from, end)
+            drawnCounts[i] = end
+            added += end - from
+            rest += to - end
         }
-        val budget = HandPaintGeometry.pointsPerFrame(silk.spirals, silk.rotates, silk.mirror)
-        val end = minOf(range[1], range[0] + budget)
-        drawRange(target, range[0], end)
-        drawnCount = end
-        pending = range[1] - end
-        return end - range[0]
+        drawnCount = drawnCounts.sum()
+        pending = rest
+        return added
     }
+
+    /** 第 i 条丝线已画到的点数（越界返回 0）。 */
+    private fun drawnCountAt(index: Int): Int =
+        if (index in drawnCounts.indices) drawnCounts[index] else 0
+
+    /** 多条丝线的总点数（多丝线收集完成后即可知）。 */
+    fun totalPoints(): Int = totalPoints
 
     /** 把累积画布贴到给定矩形（两侧共用 `HandPaintGeometry.presentRect` 定矩形）。 */
     fun present(canvas: Canvas, left: Float, top: Float, drawSide: Float, alpha: Float) {
@@ -90,12 +125,14 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
     /**
      * 补画一段：起点取前一点保证线段连续，逐份对称复制。
      *
-     * 螺旋层缩半径并错开半个旋转格，镜像层绕中心水平翻转。
+     * 螺旋层按 `1 - sqrt(i/n)` 缩半径，层间不转角；镜像层绕中心水平翻转。
      */
     private fun drawRange(silk: HandPaintSilk, from: Int, to: Int) {
         val canvasSide = HandPaintGeometry.canvasSide(silk.centerX, silk.centerY)
         val fit = HandPaintGeometry.fit(canvasSide, side.toFloat(), side.toFloat())
-        stroke.strokeWidth = (silk.brushLineWidth * fit[0]).coerceAtLeast(1f)
+        // 笔宽按画布单位等比缩到目标边长：官方 BrushLineWidth=1 在 1008 画布上，
+        // 画到 540 边长只剩 0.54px，靠抗锯齿出细线；下限取 1px 会把笔画画粗近一倍。
+        stroke.strokeWidth = (silk.brushLineWidth * fit[0]).coerceAtLeast(MIN_STROKE_PX)
         val cx = HandPaintGeometry.mapX(silk.centerX, fit)
         val cy = HandPaintGeometry.mapY(silk.centerY, fit)
         val rotates = if (silk.rotates > 0) silk.rotates else 1
@@ -104,10 +141,9 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
         val start = if (from > 0) from - 1 else from
 
         for (s in 0 until spirals) {
-            val scale = HandPaintGeometry.spiralScale(s)
-            val offset = HandPaintGeometry.spiralAngleDeg(s, rotates)
+            val scale = HandPaintGeometry.spiralScale(s, spirals)
             for (r in 0 until rotates) {
-                val angle = HandPaintMotion.copyAngleDeg(silk, r) + offset
+                val angle = HandPaintMotion.copyAngleDeg(silk, r)
                 for (m in 0 until mirrors) {
                     val save = bufferCanvas.save()
                     bufferCanvas.translate(cx, cy)
@@ -163,12 +199,17 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
         runCatching { buffer.recycle() }
         drawnStyle = -1
         drawnCount = 0
+        drawnCounts = IntArray(0)
+        totalPoints = 0
         active = null
     }
 
     companion object {
         /** 离屏画布边长上限：过大在系统进程里吃内存，与照片类同量级。 */
         const val MAX_SIDE = 720
+
+        /** 笔画宽度下限（px）：只防 0 宽不描边，允许亚像素细线走抗锯齿。 */
+        const val MIN_STROKE_PX = 0.1f
 
         /** 按目标短边定画布边长，钳到上限。 */
         fun sideFor(targetW: Int, targetH: Int): Int =

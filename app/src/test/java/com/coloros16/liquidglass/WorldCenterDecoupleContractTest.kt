@@ -119,13 +119,13 @@ class WorldCenterDecoupleContractTest {
     @Test
     fun handPaintCenterIndependentOfClockAnchor() {
         val source = read("engine", "HandPaintSource.kt")
-        assertTrue("手绘画布中心固定为 0.38", source.contains("const val CENTER_Y = 0.38f"))
+        assertTrue("手绘画布中心固定为版式常量", source.contains("const val CENTER_Y = HandPaintLayout.CANVAS_CENTER_Y"))
         val hook = read("hook", "aod", "AodWorldLayer.kt")
         val preview = read("ui", "aod", "AodPreviewView.kt")
         assertTrue("hook 侧贴图用固定画布中心", hook.contains("HandPaintSource.CENTER_Y"))
         assertTrue("预览侧贴图用同一常量", preview.contains("HandPaintSource.CENTER_Y"))
         val catalog = read("ui", "aod", "AodSceneCatalog.kt")
-        assertTrue("手绘时钟在花下方，不与花心同位", catalog.contains("centerY = 0.72f"))
+        assertTrue("手绘时钟在花下方，不与花心同位", catalog.contains("centerY = HandPaintLayout.CLOCK_CENTER_Y"))
     }
 
     /** 策略是纯 JVM：不引 android.*，预览与 hook 才能共用。 */

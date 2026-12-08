@@ -96,6 +96,15 @@ class EffectOverlayPolicyTest {
     }
 
     @Test
+    fun patternZoomIsQuantizedToFiveHundredths() {
+        assertEquals(1f, EffectOverlayPolicy.patternZoom(1f), 0.0001f)
+        assertEquals(1.1f, EffectOverlayPolicy.patternZoom(1.094f), 0.0001f)
+        assertEquals(1.05f, EffectOverlayPolicy.patternZoom(1.06f), 0.0001f)
+        assertEquals(0.5f, EffectOverlayPolicy.patternZoom(0f), 0.0001f)
+        assertEquals(2f, EffectOverlayPolicy.patternZoom(3f), 0.0001f)
+    }
+
+    @Test
     fun drawableSlotCoversWallpaperAndSpecialAlone() {
         assertTrue(EffectOverlayPolicy.hasDrawableSlot(EffectCatalog.LOCK_WP_STRIPES_FINE, null))
         assertTrue(EffectOverlayPolicy.hasDrawableSlot(null, EffectCatalog.LOCK_SP_BOKEH))

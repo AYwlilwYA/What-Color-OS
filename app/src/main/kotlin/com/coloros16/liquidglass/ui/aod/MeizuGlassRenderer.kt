@@ -28,10 +28,19 @@ object MeizuGlassRenderer {
         else -> null
     }
 
-    /** 官方 glassState 锁屏档参数：线宽/线距/遮罩阈值/偏移强度。 */
-    fun params(kind: Int): FloatArray = when (kind) {
-        WAVE -> floatArrayOf(0.05f, 0.05f, 0f, 0.03f, 0.007f)
-        else -> floatArrayOf(0.04f, 0.04f, 0f, 0.03f, 0f)
+    /**
+     * 官方 `glassState` 六槽原序：取景缩放 / 线宽 / 线距 / 遮罩阈值 / 横向偏移 / 纵向偏移。
+     *
+     * AOD 档取景缩放 0.87（原版 `glassState(0)` 槽 0）——息屏壁纸按 0.87 居中缩放采样；
+     * 遮罩阈值取 1（槽 3）⇒ `mask > 1` 恒假，整屏原样输出，折射不可见是原版真值。
+     */
+    fun params(kind: Int, aod: Boolean = false): FloatArray = when {
+        aod -> {
+            val width = if (kind == WAVE) 0.072f else 0.076f
+            floatArrayOf(0.87f, width, width, 1f, 0f, 0f)
+        }
+        kind == WAVE -> floatArrayOf(1f, 0.05f, 0.05f, 0f, 0.03f, 0.007f)
+        else -> floatArrayOf(1f, 0.04f, 0.04f, 0f, 0.03f, 0f)
     }
 
     private const val FOG_GRAY_W = 768
@@ -145,25 +154,26 @@ object MeizuGlassRenderer {
         intensity: Float,
         fogGray: Bitmap? = null,
         fogMask: Bitmap? = null,
+        aod: Boolean = false,
     ): Bitmap? {
         val shader = newProgram() ?: return null
         if (widthPx <= 0 || heightPx <= 0) return null
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         val wallShader = BitmapShader(wallpaper, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         val strength = intensity.coerceIn(0f, 1f)
-        val p = params(kind)
+        val p = params(kind, aod)
         return runCatching {
             shader.setInputBuffer("uWall", wallShader)
             shader.setFloatUniform("uSize", widthPx.toFloat(), heightPx.toFloat())
             shader.setFloatUniform("uWallSize", wallpaper.width.toFloat(), wallpaper.height.toFloat())
             shader.setFloatUniform("uKind", kind.toFloat())
             shader.setFloatUniform("uStrength", strength)
-            shader.setFloatUniform("uTiling", 1f)
-            shader.setFloatUniform("uLineWidth", p[0])
-            shader.setFloatUniform("uLineOffset", p[1])
-            shader.setFloatUniform("uMaskThreshold", p[2])
-            shader.setFloatUniform("uOffsetX", p[3] * strength)
-            shader.setFloatUniform("uOffsetY", p[4] * strength)
+            shader.setFloatUniform("uTiling", p[0])
+            shader.setFloatUniform("uLineWidth", p[1])
+            shader.setFloatUniform("uLineOffset", p[2])
+            shader.setFloatUniform("uMaskThreshold", p[3])
+            shader.setFloatUniform("uOffsetX", p[4] * strength)
+            shader.setFloatUniform("uOffsetY", p[5] * strength)
             shader.setFloatUniform("uLineFrequency", 40f)
             shader.setFloatUniform("uLineAmplitude", 0.045f)
             if (kind == FOG) {
@@ -181,12 +191,31 @@ object MeizuGlassRenderer {
                 shader.setFloatUniform("uDudv", 1f / gray.width, 1f / gray.height)
             }
             paint.shader = shader
+            logUniforms(kind, aod, p, strength)
             drawHardware(widthPx, heightPx, paint)
         }.getOrElse {
             android.util.Log.w("MeizuGlass", "render failed kind=$kind", it)
             paint.shader = null
             null
         }
+    }
+
+    /** 均匀量诊断：只在档位变化或距上次超过 2s 时打一条，供真机核六槽取值。 */
+    private var lastLogAt = 0L
+    private var lastLogKey = ""
+
+    private fun logUniforms(kind: Int, aod: Boolean, p: FloatArray, strength: Float) {
+        val key = "$kind/$aod/${p.joinToString(",")}"
+        val now = android.os.SystemClock.uptimeMillis()
+        if (key == lastLogKey && now - lastLogAt < 2000L) return
+        lastLogKey = key
+        lastLogAt = now
+        android.util.Log.i(
+            "MeizuGlass",
+            "meizu-glass kind=$kind aod=$aod tiling=${"%.3f".format(p[0])} " +
+                "w=${"%.3f".format(p[1])} off=${"%.3f".format(p[2])} thr=${"%.2f".format(p[3])} " +
+                "dx=${"%.3f".format(p[4])} dy=${"%.3f".format(p[5])} strength=${"%.2f".format(strength)}",
+        )
     }
 
     /**

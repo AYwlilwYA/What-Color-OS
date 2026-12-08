@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.os.SystemClock
+import com.coloros16.liquidglass.engine.AodBodyScene
 import com.coloros16.liquidglass.engine.AodClockEntry
 import com.coloros16.liquidglass.engine.AodDrift
 import com.coloros16.liquidglass.engine.BackdropFit
@@ -29,9 +30,16 @@ import com.coloros16.liquidglass.engine.PhotoStyleMotion
 import com.coloros16.liquidglass.engine.PortraitSource
 import com.coloros16.liquidglass.engine.RetryBackoff
 import com.coloros16.liquidglass.engine.SailLensMotion
+import com.coloros16.liquidglass.engine.Scene3DKind
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.WorldCenterPolicy
+import com.coloros16.liquidglass.config.ElementOffsetStore
+import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.engine.edit.EditSurface
+import com.coloros16.liquidglass.engine.edit.ElementLayout
+import com.coloros16.liquidglass.engine.edit.ElementOffset
+import com.coloros16.liquidglass.engine.edit.ElementOffsetTimeline
 import com.coloros16.liquidglass.engine.from
 import com.coloros16.liquidglass.engine.to
 import com.coloros16.liquidglass.hook.DeviceHandPaint
@@ -39,6 +47,7 @@ import com.coloros16.liquidglass.hook.HookAssetSource
 import com.coloros16.liquidglass.hook.RuntimeWorkPolicy
 import com.coloros16.liquidglass.log.Lg
 import com.coloros16.liquidglass.ui.aod.AodLensRenderer
+import com.coloros16.liquidglass.ui.aod.AodBodyAssets
 import com.coloros16.liquidglass.ui.aod.AodMoonRenderer
 import com.coloros16.liquidglass.ui.aod.AodSceneSpec
 import com.coloros16.liquidglass.ui.aod.HandPaintRenderer
@@ -71,6 +80,10 @@ object AodWorldLayer {
 
     /** 退出淡出追赶状态的闲置复位阈值：隔这么久再画说明是新一圈转场。 */
     private const val FADE_SLEW_IDLE_MS = 250L
+
+    /** 按来源请求壁纸解码的重试额度与最小间隔。 */
+    private const val WALL_REQUEST_MAX = 3
+    private const val WALL_REQUEST_RETRY_MS = 2000L
 
     /** 解码失败后把请求键置成该哨兵：既不是空串（不触发清位图），也不等于原 URI（下次还会重试）。 */
     private const val RETRY_PENDING = "\u0000retry"
@@ -122,7 +135,7 @@ object AodWorldLayer {
     @Volatile private var framePhotoRetryAt = 0L
     @Volatile private var coverAspect = 0f
     @Volatile private var renderer: AodLensRenderer? = null
-    @Volatile private var moonRenderer: AodMoonRenderer? = null
+    private val bodyRenderers = HashMap<Scene3DKind, AodMoonRenderer>()
     private val moonRot = FloatArray(9)
     private val moonLight = floatArrayOf(0f, 0f, -1f)
     private val moonHandoff = MoonSceneHandoff.Sample()
@@ -130,6 +143,23 @@ object AodWorldLayer {
     @Volatile private var sourceKey: Bitmap? = null
     @Volatile private var liveWallpaper = false
     @Volatile private var decodeMissLogged = false
+
+    /** 壁纸来源配置的惰性读缓存：TTL 内不重读，变更最多滞后一个 TTL。 */
+    private var wallpaperSourceCache: String? = null
+    private var wallpaperSourceReadAt = 0L
+
+    /** 「跟随壁纸」样式判定的惰性缓存，与来源同 TTL。 */
+    private var styleIdCache: Boolean? = null
+    private var styleIdReadAt = 0L
+
+    /** 3D 场景种类的惰性缓存：息屏球体按它选贴图，与来源同 TTL。 */
+    private var sceneKindCache: Scene3DKind? = null
+    private var sceneKindReadAt = 0L
+
+    /** 按来源请求解码的额度：来源变化重置，结构性无源耗尽后不再发请求。 */
+    private var wallRequestSource: String? = null
+    private var wallRequestTries = 0
+    private var wallRequestAt = 0L
 
     private val pose = SailLensMotion.Pose()
     private val backdropPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -146,6 +176,8 @@ object AodWorldLayer {
 
     @Volatile private var handPaintSilks: List<HandPaintSilk>? = null
     @Volatile private var handPaintRequested = -1
+    /** 实际装载的手绘款号：100=设备当前款，1..9=预置款，-1=未装载。 */
+    @Volatile private var handPaintLoadedStyle = -1
     @Volatile private var handPaintRenderer: HandPaintRenderer? = null
     @Volatile private var handPaintSide = 0
     private val handPaintLoading = AtomicBoolean(false)
@@ -231,6 +263,101 @@ object AodWorldLayer {
         return homeWallpaper?.takeIf { !it.isRecycled }
     }
 
+    /** 壁纸来源配置：home / home_lock / lock；TTL 内复用，变更最多滞后一个 TTL。 */
+    private fun wallpaperSource(): String {
+        val now = SystemClock.uptimeMillis()
+        val cached = wallpaperSourceCache
+        if (cached != null && now - wallpaperSourceReadAt < SOURCE_TTL_MS) return cached
+        val a = api ?: return cached ?: Prefs.DEFAULT_AOD_WALLPAPER_SOURCE
+        val next = try {
+            Prefs.read(a).getString(Prefs.KEY_AOD_WALLPAPER_SOURCE, Prefs.DEFAULT_AOD_WALLPAPER_SOURCE)
+        } catch (t: Throwable) {
+            null
+        } ?: Prefs.DEFAULT_AOD_WALLPAPER_SOURCE
+        wallpaperSourceCache = next
+        wallpaperSourceReadAt = now
+        return next
+    }
+
+    /** 桌面 3D 场景种类：息屏球体贴图按它选，TTL 内复用。 */
+    private fun scene3dKind(): Scene3DKind {
+        val now = SystemClock.uptimeMillis()
+        val cached = sceneKindCache
+        if (cached != null && now - sceneKindReadAt < SOURCE_TTL_MS) return cached
+        val a = api ?: return cached ?: Scene3DKind.CURVE
+        val next = try {
+            Scene3DKind.of(
+                Prefs.read(a).getString(Prefs.KEY_WALLPAPER_3D_SCENE, Prefs.DEFAULT_WALLPAPER_3D_SCENE),
+            )
+        } catch (t: Throwable) {
+            Scene3DKind.CURVE
+        }
+        sceneKindCache = next
+        sceneKindReadAt = now
+        return next
+    }
+
+    /** 当前样式是否「跟随壁纸」：只有它吃壁纸来源选择，TTL 内复用。 */
+    private fun followsWallpaperStyle(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val cached = styleIdCache
+        if (cached != null && now - styleIdReadAt < SOURCE_TTL_MS) return cached
+        val a = api ?: return cached ?: false
+        val next = try {
+            Prefs.read(a).getString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID) ==
+                com.coloros16.liquidglass.ui.aod.AodStyleCatalog.ID_WALLPAPER
+        } catch (t: Throwable) {
+            false
+        }
+        styleIdCache = next
+        styleIdReadAt = now
+        return next
+    }
+
+    /**
+     * 按壁纸来源取静态壁纸：桌面源只认桌面图，锁屏源认锁屏图。
+     *
+     * 桌面动态壁纸没有静态桌面图，桌面源返回 null（调用方回落程序化场景）。
+     * 「桌面和锁屏」在息屏段取锁屏那张：息屏后紧接着露出的就是锁屏。
+     */
+    private fun wallpaperForSourceOrNull(): Bitmap? = when (wallpaperSource()) {
+        Prefs.AOD_WALLPAPER_SOURCE_HOME -> homeWallpaperOrNull()
+        else -> wallpaperOrNull() ?: homeWallpaperOrNull()
+    }
+
+    /**
+     * 跟随壁纸样式的 AOD 底图：与预览 drawMoonScene 同策略。
+     *
+     * 只看壁纸，不吃用户照片/场景底图：桌面源=桌面图（动态壁纸时为 null ⇒ 月球），
+     * 锁屏/两者源=锁屏图（缺独立锁屏图回落桌面）。
+     * 源图取不到必须返回 null 交给调用方落月球——回落四路策略会命中场景天空，
+     * 而场景天空是模块自带的银河素材，与「跟随壁纸」语义相反，且会永久挡住月球。
+     */
+    fun aodBaseOrNull(useSystemWallpaper: Boolean): Bitmap? {
+        if (followsWallpaperStyle()) return wallpaperForSourceOrNull()
+        return backdropOrNull(useSystemWallpaper)
+    }
+
+    /**
+     * 按来源请求静态壁纸解码：绘制侧按需调用，不轮询。
+     *
+     * 来源变化重置额度；同一来源最多 [WALL_REQUEST_MAX] 次、每次至少间隔
+     * [WALL_REQUEST_RETRY_MS]，覆盖进程刚起时壁纸服务未就绪的时序。
+     */
+    fun requestWallpaperForSource(onReady: () -> Unit) {
+        val src = wallpaperSource()
+        if (src != wallRequestSource) {
+            wallRequestSource = src
+            wallRequestTries = 0
+        }
+        if (wallRequestTries >= WALL_REQUEST_MAX) return
+        val now = SystemClock.uptimeMillis()
+        if (now - wallRequestAt < WALL_REQUEST_RETRY_MS) return
+        wallRequestAt = now
+        wallRequestTries++
+        ensureWallpaper(onReady)
+    }
+
     /** 已解码的用户照片；未选或尚未解码时为 null。 */
     fun stylePhotoOrNull(): Bitmap? = stylePhoto?.takeIf { !it.isRecycled }
 
@@ -244,6 +371,7 @@ object AodWorldLayer {
      * 世界层底图：用户照片 → 系统壁纸（接管开关开才用）→ 模块场景底图 → 无底。
      *
      * 与预览侧共用 [BackdropSourcePolicy] 的优先级，四路逐路对齐、两侧不各写一套。
+     * 「跟随壁纸」样式走 [aodBaseOrNull]，不要在这里叠来源分支（两处会漂）。
      */
     fun backdropOrNull(useSystemWallpaper: Boolean): Bitmap? {
         // 边内底图取源态那张：桌面起手用桌面图，其余（息屏/锁屏）用锁屏图。
@@ -269,15 +397,17 @@ object AodWorldLayer {
      *
      * 能力位为真不等于这一路被选中（照片优先于壁纸），故诊断必须回显实际取到的那张。
      */
-    fun backdropSourceTag(useSystemWallpaper: Boolean): String {
-        val bmp = backdropOrNull(useSystemWallpaper) ?: return "none"
-        return when {
-            bmp === stylePhotoOrNull() -> "photo"
-            bmp === sceneSkyOrNull() -> "sky"
-            bmp === wallpaperOrNull() -> "wall"
-            bmp === homeWallpaperOrNull() -> "wall-home"
-            else -> "other"
-        }
+    fun backdropSourceTag(useSystemWallpaper: Boolean): String =
+        sourceTagOf(backdropOrNull(useSystemWallpaper))
+
+    /** 按位图身份回显来源；实际喂给构建的那张必须用它判，不要重取图再判。 */
+    fun sourceTagOf(bmp: Bitmap?): String = when {
+        bmp == null -> "none"
+        bmp === stylePhotoOrNull() -> "photo"
+        bmp === sceneSkyOrNull() -> "sky"
+        bmp === wallpaperOrNull() -> "wall"
+        bmp === homeWallpaperOrNull() -> "wall-home"
+        else -> "other"
     }
 
     /**
@@ -654,14 +784,27 @@ object AodWorldLayer {
             logThrottled("moon-noctx", "进程 context 为空，月球世界层不画")
             return false
         }
-        val r = moonRenderer ?: runCatching { AodMoonRenderer(assetContext(ctx)) }
-            .getOrNull()?.also { moonRenderer = it }
+        val kind = AodBodyScene.bodyOf(scene3dKind())
+        if (kind == null) {
+            moonBasePaint.style = Paint.Style.FILL
+            moonBasePaint.shader = null
+            moonBasePaint.color = Color.argb((a * 255f).toInt(), 0, 0, 0)
+            canvas.drawRect(0f, 0f, width, height, moonBasePaint)
+            logThrottled(
+                "moon-skip-scene",
+                "scene=${scene3dKind().id.ifEmpty { "curve" }} 无球体画法，留黑底 a=${"%.2f".format(a)}",
+            )
+            return true
+        }
+        val r = bodyRenderers[kind] ?: runCatching {
+            AodMoonRenderer(assetContext(ctx), AodBodyAssets.albedoOf(kind) ?: "", AodBodyAssets.normalOf(kind))
+        }.getOrNull()?.also { bodyRenderers[kind] = it }
         if (r == null) {
-            logThrottled("moon-norenderer", "月球渲染器创建失败")
+            logThrottled("moon-norenderer", "球体渲染器创建失败 scene=${kind.id}")
             return false
         }
         if (!r.hasTexture()) {
-            logThrottled("moon-notexture", "月球贴图缺失")
+            logThrottled("moon-notexture", "球体贴图缺失 scene=${kind.id}")
             return false
         }
         MoonScenePhrase.phaseLightDirection(LunarDate.dayOf(LocalDate.now()), moonLight)
@@ -686,15 +829,85 @@ object AodWorldLayer {
         moonBasePaint.shader = null
         moonBasePaint.color = Color.argb((a * 255f).toInt(), 0, 0, 0)
         canvas.drawRect(0f, 0f, width, height, moonBasePaint)
+        // 防烧屏：只平移月面球体，黑底铺满不动；权重随息屏占比渐变，边首尾不跳。
+        val drift = AodDrift.offsetY(SystemClock.uptimeMillis()) *
+            AodClockEntry.weightOf(edge, t, state)
+        val save = canvas.save()
+        canvas.translate(0f, drift * height)
         r.draw(
-            canvas, width, height, center, MoonSceneCamera.MOON_RADIUS,
-            fov, moonRot, light, MOON_AMBIENT, a,
+            canvas, width, height, center, MoonSceneCamera.MOON_RADIUS * AodBodyScene.radiusOf(kind),
+            fov, moonRot, light, AodBodyScene.ambientOf(kind, MOON_AMBIENT), a,
         )
+        canvas.restoreToCount(save)
         val d = dim.coerceIn(0f, 1f)
-        if (d > 0.002f) {
-            moonBasePaint.color = Color.argb((d * 255f).toInt(), 0, 0, 0)
-            canvas.drawRect(0f, 0f, width, height, moonBasePaint)
+        // 球体「画了但看不见」需能从日志分辨：a/dim/机位/drift/场景一并落出来。
+        logThrottled(
+            "moon-draw",
+            "scene=${kind.id.ifEmpty { "curve" }} a=${"%.2f".format(a)} dim=${"%.2f".format(d)} " +
+                "cy=${"%.3f".format(center[1])} z=${"%.2f".format(center[2])} fov=${"%.0f".format(fov)} " +
+                "drift=${"%.1f".format(drift * height)} size=${width.toInt()}x${height.toInt()} " +
+                "state=$state edge=$edge texture=${r.hasTexture()}",
+        )
+        // 球体是内容（与自绘钟同级），不吃整屏壁纸压暗：息屏静止 dim=0.62 时球面
+        // 只剩灰度 13~21，与黑底不可分（真机实测）；黑底本身已是纯黑，压暗无意义。
+        return true
+    }
+
+    /**
+     * 跟随壁纸样式的息屏底图：有静态壁纸就铺壁纸，没有才回落程序化月球。
+     *
+     * 静态壁纸与锁屏壁纸同一张时，唤醒的镜片扩张落点与系统锁屏底图连续，不硬切；
+     * 桌面为动态壁纸且无静态源时，月球是「跟随壁纸」的既定近似。
+     */
+    fun drawWallpaperOrMoon(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        aodAlpha: Float,
+        dim: Float,
+        wallpaperScale: Float,
+        state: SceneState = SceneState.AOD,
+        edge: TransitionEdge? = null,
+        t: Float = 0f,
+        lockIndex: Int = 0,
+        homeIndex: Int = 0,
+        useSystemWallpaper: Boolean = true,
+        onWallpaperReady: () -> Unit = NOOP,
+    ): Boolean {
+        if (width <= 0f || height <= 0f) return false
+        // 与月球分支同门：静止的锁屏/桌面不画息屏底图，只有息屏静止或边内才铺。
+        if (edge == null && state != SceneState.AOD) return false
+        val wall = aodBaseOrNull(useSystemWallpaper)
+        if (wall == null) {
+            requestWallpaperForSource(onWallpaperReady)
+            return drawMoon(
+                canvas, width, height, aodAlpha, dim,
+                state = state, edge = edge, t = t, lockIndex = lockIndex, homeIndex = homeIndex,
+            )
         }
+        val a = aodAlpha.coerceIn(0f, 1f)
+        if (a <= 0.002f) return true
+        val save = if (a < 0.999f) {
+            canvas.saveLayerAlpha(0f, 0f, width, height, (a * 255f).toInt())
+        } else {
+            -1
+        }
+        drawBackdrop(canvas, width, height, wall, wallpaperScale, crossfade = false)
+        dimPaint.style = Paint.Style.FILL
+        dimPaint.shader = null
+        dimPaint.color = Color.argb((dim.coerceIn(0f, 1f) * 255f).toInt(), 2, 4, 10)
+        canvas.drawRect(0f, 0f, width, height, dimPaint)
+        if (save >= 0) canvas.restoreToCount(save)
+        val src = when {
+            wall === stylePhotoOrNull() -> "photo"
+            wall === wallpaperOrNull() -> "wall"
+            else -> "wall-home"
+        }
+        logThrottled(
+            "moon-wall-base",
+            "src=$src cfg=${wallpaperSource()} a=${"%.2f".format(a)} dim=${"%.2f".format(dim)} " +
+                "zoom=${"%.3f".format(wallpaperScale)} bmp=${wall.width}x${wall.height}",
+        )
         return true
     }
 
@@ -703,6 +916,59 @@ object AodWorldLayer {
      *
      * [edge] 为空表示静止态；[spinDeg] 为息屏自转角，由调用方按动态开关给。
      */
+    private const val SOURCE_TTL_MS = 500L
+    private const val OFFSET_TTL_MS = 500L
+    private val elementOffsetCache = HashMap<String, Triple<String, Long, ElementOffset>>()
+
+    /**
+     * 边内镜片偏移：息屏端取编辑器写入值，其余态归零（镜片只存在于息屏世界）。
+     *
+     * 端点必须与静止帧相等：只读息屏键会在边末留一段残余位移，
+     * 展开落点与预览（按 [ElementOffsetTimeline] 过渡到 0）不一致。
+     */
+    private fun lensElementOffsetAt(edge: TransitionEdge?, t: Float): ElementOffset =
+        ElementOffsetTimeline.along(edge, t, SceneState.AOD) { state ->
+            if (state == SceneState.AOD) lensElementOffset() else ElementOffset.ZERO
+        }
+
+    /** 手绘笔迹的边内偏移：与镜片同口径，息屏端取编辑器值，其余态归零。 */
+    private fun paintElementOffsetAt(edge: TransitionEdge?, t: Float): ElementOffset =
+        ElementOffsetTimeline.along(edge, t, SceneState.AOD) { state ->
+            if (state == SceneState.AOD) aodElementOffset(ElementLayout.PAINT) else ElementOffset.ZERO
+        }
+
+    /** 照片内容窗口的边内偏移：同上，息屏端取编辑器值，其余态归零。 */
+    private fun photoElementOffsetAt(edge: TransitionEdge?, t: Float): ElementOffset =
+        ElementOffsetTimeline.along(edge, t, SceneState.AOD) { state ->
+            if (state == SceneState.AOD) aodElementOffset(ElementLayout.PHOTO) else ElementOffset.ZERO
+        }
+
+    /** 启航圆球的元素偏移（局部编辑器写入）：静态配置，重绘时惰性读。 */
+    private fun lensElementOffset(): ElementOffset = aodElementOffset(ElementLayout.LENS)
+
+    /** 息屏面某元素的偏移：按样式 id 分键，带 TTL 惰性缓存，避免逐帧跨进程读。 */
+    private fun aodElementOffset(elementId: String): ElementOffset {
+        val a = api ?: return ElementOffset.ZERO
+        val now = SystemClock.uptimeMillis()
+        val styleId = try {
+            Prefs.read(a).getString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)
+                ?: Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
+        } catch (t: Throwable) {
+            Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
+        }
+        val cached = elementOffsetCache[elementId]
+        if (cached != null && cached.first == styleId && now - cached.second < OFFSET_TTL_MS) {
+            return cached.third
+        }
+        val off = try {
+            ElementOffsetStore.read(Prefs.read(a), EditSurface.AOD, styleId, elementId)
+        } catch (t: Throwable) {
+            ElementOffset.ZERO
+        }
+        elementOffsetCache[elementId] = Triple(styleId, now, off)
+        return off
+    }
+
     fun drawLens(
         canvas: Canvas,
         width: Float,
@@ -767,8 +1033,9 @@ object AodWorldLayer {
 
         val anchor = spec.contentAnchor
         val center = WorldCenterPolicy.lensCenter(anchor)
-        val aodX = center.first
-        val aodY = center.second +
+        val lensOffset = lensElementOffsetAt(edge, t)
+        val aodX = center.first + lensOffset.dx
+        val aodY = center.second + lensOffset.dy +
             AodDrift.offsetY(SystemClock.uptimeMillis()) * AodClockEntry.weightOf(edge, t, state)
         val expanded = SailLensMotion.expandedScale(height / width)
         if (edge != null) {
@@ -844,6 +1111,7 @@ object AodWorldLayer {
             edge, t,
             "state=$state edge=$edge t=${"%.3f".format(t)} scale=${"%.3f".format(pose.scale)} " +
                 "blur=${"%.1f".format(pose.blur)} aod=${"%.2f".format(a)} " +
+                "dim=${"%.3f".format(dim)} ldf=${"%.2f".format(SailLensMotion.lensDimFactor(edge, t))} " +
                 "cx=${"%.3f".format(aodX)} cy=${"%.3f".format(aodY)} " +
                 "spin=${"%.1f".format(spinDeg)} base=${if (wallpaperBase == null) "lens" else "wall"} " +
                 "dyn=$allowDynamic fade=${"%.2f".format(shown)}",
@@ -996,6 +1264,45 @@ object AodWorldLayer {
         dimPaint.shader = null
         dimPaint.color = Color.argb((dim.coerceIn(0f, 1f) * 255f).toInt(), 2, 4, 10)
         canvas.drawRect(0f, 0f, width, height, dimPaint)
+        return bmp != null
+    }
+
+    /**
+     * 全景息屏底图：锁屏壁纸 cover 铺满后整体压暗，不掺用户照片/场景底图。
+     *
+     * 与预览侧 FULL 底图同口径；取不到静态壁纸时只铺压暗并留诊断。
+     * 返回是否取到壁纸，供调用方区分「黑底压暗」与「壁纸压暗」。
+     */
+    fun drawFullWallpaperBase(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        dim: Float,
+        wallpaperScale: Float,
+    ): Boolean {
+        if (width <= 0f || height <= 0f) return false
+        val lock = wallpaperOrNull()
+        val bmp = lock ?: homeWallpaperOrNull()
+        val src = when {
+            bmp == null -> "none"
+            bmp === lock -> "wall"
+            else -> "wall-home"
+        }
+        if (bmp != null) {
+            drawBackdrop(canvas, width, height, bmp, wallpaperScale, crossfade = false)
+        } else {
+            logThrottled("world-base-full-nosource", "无静态壁纸，只铺压暗 " + backdropMissReason(false))
+        }
+        dimPaint.style = Paint.Style.FILL
+        dimPaint.shader = null
+        dimPaint.color = Color.argb((dim.coerceIn(0f, 1f) * 255f).toInt(), 2, 4, 10)
+        canvas.drawRect(0f, 0f, width, height, dimPaint)
+        logThrottled(
+            "world-base-full",
+            "src=$src zoom=${"%.3f".format(wallpaperScale)} dim=${"%.2f".format(dim)} " +
+                "view=${"%.0f".format(width)}x${"%.0f".format(height)} " +
+                "bmp=${if (bmp != null) "${bmp.width}x${bmp.height}" else "-"}",
+        )
         return bmp != null
     }
 
@@ -1177,6 +1484,8 @@ object AodWorldLayer {
             PhotoRevealPolicy.targetOf(edge, state), wallpaperScale,
         )
         val pair = if (paired) framePhotoOrNull() else null
+        // 照片内容窗口的元素偏移：与时钟/镜片同口径，只平移网格中心不换基位。
+        val photoOffset = photoElementOffsetAt(edge, t)
         runCatching {
             r.draw(
                 canvas, width, height, values, frame, accent,
@@ -1184,6 +1493,8 @@ object AodWorldLayer {
                 blurPx, wallpaperScale,
                 pair, cropX, cropY, cropSize, cropAngle,
                 revealPhoto = reveal,
+                centerDx = photoOffset.dx,
+                centerDy = photoOffset.dy,
             )
         }.onFailure {
             logThrottled("world-draw-fail", "照片绘制失败 ${it.javaClass.simpleName}")
@@ -1197,7 +1508,10 @@ object AodWorldLayer {
                 "src=${if (stylePhotoOrNull() != null) "photo" else "wall"} " +
                 "pair=${pair != null} crop=${"%.2f".format(cropX)},${"%.2f".format(cropY)}," +
                 "${"%.2f".format(cropSize)},${"%.1f".format(cropAngle)} " +
-                "cx=${"%.3f".format(center.first)} cy=${"%.3f".format(center.second)}",
+                "cx=${"%.3f".format(center.first + photoOffset.dx)} " +
+                "cy=${"%.3f".format(center.second + photoOffset.dy)} " +
+                "ox=${"%.4f".format(photoOffset.dx)} oy=${"%.4f".format(photoOffset.dy)} " +
+                "api=${api != null}",
         )
         return true
     }
@@ -1307,8 +1621,10 @@ object AodWorldLayer {
         onBackdrop: () -> Unit = NOOP,
         onFrameReady: () -> Unit,
     ): Boolean {
-        val style = spec.handPaintStyle
-        if (style <= 0 || width <= 0f || height <= 0f) return false
+        val requested = spec.handPaintStyle
+        if (requested <= 0 || width <= 0f || height <= 0f) return false
+        // 设备当前款优先：镜像里就是厂商正在放的那一份，装载完成后按它的款号记名。
+        val style = if (handPaintSilks != null && handPaintLoadedStyle > 0) handPaintLoadedStyle else requested
         frameEdge = edge
         frameT = t
         val ctx = Lg.processContext() ?: run {
@@ -1316,39 +1632,48 @@ object AodWorldLayer {
             return false
         }
         val silks = handPaintSilks ?: run {
-            requestHandPaint(style, ctx, onFrameReady)
-            logThrottled("world-handpaint-pending", "手绘轨迹未就绪 style=$style")
+            requestHandPaint(requested, ctx, onFrameReady)
+            logThrottled("world-handpaint-pending", "手绘轨迹未就绪 style=$requested")
             return false
         }
         val silk = silks.firstOrNull() ?: return false
         val density = runCatching { ctx.resources.displayMetrics.density }.getOrDefault(1f)
         val r = ensureHandPaintRenderer(HandPaintSource.canvasPx(density).toInt()) ?: return false
         val now = SystemClock.uptimeMillis()
-        val still = edge == null && state == SceneState.AOD
+        // 重放跟「在息屏面」而不是「边为空」：进息屏边内系统会把边再推一遍，
+        // 按边为空判会把进度直接顶到 1（整幅一次冲出），且此后静止段再不重绘。
+        val aodFace = state == SceneState.AOD || (edge != null && edge.to == SceneState.AOD)
+        val still = edge == null && aodFace
         // 离场即停播：时间轴的「同款不打断」会一直成立，不停就再也起播不了，一次播完后同款永不重放
-        if (!still) HandPaintTimeline.stop(handPaintPlay)
-        if (still && HandPaintTimeline.start(handPaintPlay, style, now, silk.points.size)) {
-            Lg.i(TAG, "world-handpaint-start style=$style points=${silk.points.size} dur=${handPaintPlay.durationMs}ms")
+        if (!aodFace) HandPaintTimeline.stop(handPaintPlay)
+        val totalFrames = silks.sumOf { it.totalFrames }
+        val totalPoints = silks.sumOf { it.points.size }
+        if (aodFace && HandPaintTimeline.start(handPaintPlay, style, now, silk.points.size, totalFrames)) {
+            Lg.i(
+                TAG,
+                "world-handpaint-start style=$style silks=${silks.size} points=$totalPoints " +
+                    "frames=$totalFrames dur=${handPaintPlay.durationMs}ms",
+            )
         }
-        val progress = if (still) HandPaintTimeline.progressAt(handPaintPlay, now) else 1f
-        val added = r.advance(style, silk, progress)
+        val progress = if (aodFace) HandPaintTimeline.progressAt(handPaintPlay, now) else 1f
+        val added = r.advance(style, silks, progress)
         val pend = r.pending()
         if (added > 0) {
             logThrottled(
                 "world-handpaint",
-                "style=$style added=$added drawn=${r.drawn()}/${silk.points.size} pend=$pend " +
+                "style=$style added=$added drawn=${r.drawn()}/$totalPoints pend=$pend " +
                     "p=${"%.3f".format(progress)} still=$still",
             )
         }
         // 补画收口要留正向证据：只看「没有新增」分不清画完了还是再也没画
-        if (pend == 0 && r.drawn() >= silk.points.size &&
+        if (pend == 0 && r.drawn() >= totalPoints &&
             (style != handPaintDoneStyle || handPaintPlay.originMs != handPaintDoneOrigin)
         ) {
             handPaintDoneStyle = style
             handPaintDoneOrigin = handPaintPlay.originMs
             Lg.i(
                 TAG,
-                "world-handpaint-done style=$style drawn=${r.drawn()}/${silk.points.size} " +
+                "world-handpaint-done style=$style drawn=${r.drawn()}/$totalPoints " +
                     "p=${"%.3f".format(progress)} still=$still",
             )
         }
@@ -1360,8 +1685,12 @@ object AodWorldLayer {
             "style=$style base=$base zoom=${"%.3f".format(wallpaperScale)} dim=${"%.2f".format(dim)} " +
                 "src=${backdropSourceTag(useSystemWallpaper)} sys=$useSystemWallpaper",
         )
-        presentHandPaint(canvas, width, height, r, aodAlpha.coerceIn(0f, 1f), density)
-        if (pend > 0 || (still && HandPaintTimeline.needsFrame(handPaintPlay, now))) onFrameReady()
+        presentHandPaint(
+            canvas, width, height, r, aodAlpha.coerceIn(0f, 1f), density,
+            drift = AodDrift.offsetY(now) * AodClockEntry.weightOf(edge, t, state),
+            offset = paintElementOffsetAt(edge, t),
+        )
+        if (pend > 0 || (aodFace && HandPaintTimeline.needsFrame(handPaintPlay, now))) onFrameReady()
         return true
     }
 
@@ -1377,9 +1706,21 @@ object AodWorldLayer {
         r: HandPaintRenderer,
         alpha: Float,
         density: Float,
+        drift: Float = 0f,
+        offset: ElementOffset = ElementOffset.ZERO,
     ) {
         val rect = HandPaintGeometry.presentRect(
-            HandPaintSource.canvasPx(density), HandPaintSource.CENTER_Y, width, height,
+            HandPaintSource.canvasPx(density),
+            HandPaintSource.CENTER_Y + drift + offset.dy,
+            width,
+            height,
+            0.5f + offset.dx,
+        )
+        logThrottled(
+            "world-handpaint-rect",
+            "left=${"%.0f".format(rect[0])} top=${"%.0f".format(rect[1])} " +
+                "side=${"%.0f".format(rect[2])} dx=${"%.4f".format(offset.dx)} " +
+                "dy=${"%.4f".format(offset.dy)} drift=${"%.4f".format(drift)}",
         )
         r.present(canvas, rect[0], rect[1], rect[2], alpha)
     }
@@ -1412,8 +1753,12 @@ object AodWorldLayer {
         runCatching {
             worker.execute {
                 try {
-                    val silks = DeviceHandPaint.obtain(style, dir)
-                    if (silks != null) handPaintSilks = silks
+                    val device = runCatching { DeviceHandPaint.obtainDevice() }.getOrNull()
+                    val silks = device ?: DeviceHandPaint.obtain(style, dir)
+                    if (silks != null) {
+                        handPaintSilks = silks
+                        handPaintLoadedStyle = if (device != null) HandPaintSource.DEVICE_STYLE else style
+                    }
                 } catch (t: Throwable) {
                     Lg.w(TAG, "world-handpaint-load-fail style=$style ${t.javaClass.simpleName}")
                 } finally {
@@ -1494,6 +1839,7 @@ object AodWorldLayer {
         handPaintSide = 0
         handPaintSilks = null
         handPaintRequested = -1
+        handPaintLoadedStyle = -1
         handPaintLoading.set(false)
         handPaintPlay.reset()
         DeviceHandPaint.reset()

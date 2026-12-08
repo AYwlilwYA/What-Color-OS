@@ -135,6 +135,14 @@ object DesktopClockAnchorBridge {
 
     fun desktopClockVisible(): Boolean = lastVisible
 
+    /**
+     * 桌面上是否有真正承接换手的小部件。
+     *
+     * 与 [desktopClockVisible] 的区别：后者把状态栏时钟也算可见，
+     * 但状态栏那颗钟不是换手目标 —— 拿它当终点就是把锁屏钟缩小飞进状态栏。
+     */
+    fun desktopWidgetPresent(): Boolean = widgetAnchor != null
+
     private fun registerConfigWatcher(ctx: Context) {
         try {
             val c = ctx.resources.configuration

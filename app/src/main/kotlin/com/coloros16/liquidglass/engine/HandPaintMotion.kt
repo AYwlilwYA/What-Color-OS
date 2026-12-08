@@ -21,6 +21,8 @@ data class HandPaintSilk(
     val centerX: Float,
     val centerY: Float,
     val points: List<HandPaintPoint>,
+    /** 该丝线自身的帧数；全部丝线之和即厂商总帧数，用于按帧折算播放时长。 */
+    val totalFrames: Int = 0,
 )
 
 /**
@@ -94,10 +96,16 @@ object HandPaintMotion {
         return rot * mir * spir
     }
 
-    /** 第 k 份旋转副本的角度（度）。 */
+    /**
+     * 第 k 份旋转副本的角度（度）。
+     *
+     * 奇数份数带半档：厂商九款预设实测——份数 5 的成品要求整幅多转 `180/5`（36°），
+     * 份数 6 的八款要求基角为 0；只有奇数份才把楔形对齐到偏移半档的相位上。
+     */
     fun copyAngleDeg(silk: HandPaintSilk, rotateIndex: Int): Float {
         val rot = if (silk.rotates > 0) silk.rotates else 1
-        return 360f * rotateIndex / rot
+        val halfStep = if (rot > 1 && rot % 2 == 1) 180f / rot else 0f
+        return 360f * rotateIndex / rot + halfStep
     }
 
     /**

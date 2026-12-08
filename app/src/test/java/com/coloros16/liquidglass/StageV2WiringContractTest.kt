@@ -144,7 +144,7 @@ class StageV2WiringContractTest {
     fun v2ClockReusesStageClockWithoutDrivingSystemViews() {
         val stage = read("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt")
         val entry = body(stage, "applyV2Clock")
-        assertTrue("V2 入口必须复用 applyClockAnchor", entry.contains("applyClockAnchor("))
+        assertTrue("V2 入口必须复用同一套时钟求值", entry.contains("evaluateClockAnchor("))
         assertTrue("V2 不得驱动系统时钟视图", entry.contains("driveSystemClock = false"))
         assertTrue(
             "涉息屏的边按息屏面绘制",
@@ -159,9 +159,12 @@ class StageV2WiringContractTest {
 
         val controller = read("$v2Dir/AodStageV2Controller.kt")
         assertTrue(
-            "幕布每帧绑自绘钟",
-            controller.contains("AodStageHook.applyV2Clock(layer, edge, t, layers.aodClockScale)"),
+            "幕布每帧绑自绘钟（姿态从快照读）",
+            controller.contains("AodStageHook.applyV2Clock(layer, edge, t, layers.aodClockScale, snapshot)"),
         )
+        val snapClock = body(stage, "syncSelfClockFromSnapshot")
+        assertTrue("自绘钟只认快照姿态", snapClock.contains("StageRenderSnapshot.ClockPose"))
+        assertTrue("自绘钟从快照构造", snapClock.contains("selfClockOf(pose, state, edge, t)"))
     }
 
     @Test
@@ -184,21 +187,20 @@ class StageV2WiringContractTest {
         )
     }
 
-    /** 底图来源必须与旧链、App 预览同口径：读「接管壁纸」开关，不许硬编码系统壁纸。 */
+    /** 底图来源必须与旧链、App 预览同口径：V2 直接用旧链同一份 backdropSource()，不得另读一份开关。 */
     @Test
     fun v2WorldBackdropHonorsWallpaperTakeoverSwitch() {
-        val controller = read("$v2Dir/AodStageV2Controller.kt")
-        assertTrue(controller.contains("Prefs.KEY_ALIVE_AOD_WALLPAPER"))
-        assertTrue(controller.contains("Prefs.DEFAULT_ALIVE_AOD_WALLPAPER"))
-        assertFalse("不许硬编码强制系统壁纸", controller.contains("useSystemWallpaper = true,"))
-        val onEdge = body(controller, "onEdge")
-        assertTrue("起边读一次开关", onEdge.contains("worldSystemWallpaper = currentWorldSystemWallpaper()"))
-        val render = body(controller, "render")
-        assertTrue("每帧复用起边时的值", render.contains("useSystemWallpaper = worldSystemWallpaper"))
+        val stage = read("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt")
+        val world = body(stage, "applyV2World")
+        assertTrue("底图源与旧链同源", world.contains("val src = backdropSource()"))
+        assertTrue("接管开关生效", world.contains("useSystemWallpaper = src.useSystemWallpaper"))
         assertTrue(
             "读取入口按 Prefs 键",
-            body(controller, "currentWorldSystemWallpaper").contains("getBoolean(Prefs.KEY_ALIVE_AOD_WALLPAPER"),
+            body(stage, "backdropSource").contains("Prefs.KEY_ALIVE_AOD_WALLPAPER"),
         )
+        val controller = read("$v2Dir/AodStageV2Controller.kt")
+        assertFalse("控制器不得另读一份开关", controller.contains("currentWorldSystemWallpaper"))
+        assertFalse("不许硬编码强制系统壁纸", controller.contains("useSystemWallpaper = true,"))
     }
 
     @Test
@@ -276,7 +278,7 @@ class StageV2WiringContractTest {
         assertTrue("起点接边末系数", start.contains("AodClockEntry.tailProgress(0L, edgeMs)"))
         assertTrue("起点就应用，避免首帧跳变", start.contains("applyClockTailScale"))
         val step = body(hook, "stepV2ClockTails")
-        assertTrue("逐帧按补尾进度求值", step.contains("AodClockEntry.tailProgress(elapsed, tail.edgeMs)"))
+        assertTrue("逐帧按补尾进度求值", step.contains("AodClockEntry.tailProgress(elapsed, tail.elapsedAtEdgeMs)"))
         assertTrue("走完落静止终态", step.contains("applyStatic(layer)"))
         assertTrue("走完撤回调", step.contains("pending") && step.contains("armV2ClockTailFrames()"))
         assertTrue("撤层清补尾", body(hook, "disarmFrameLoop").contains("cancelV2ClockTail(layer)"))
@@ -327,7 +329,7 @@ class StageV2WiringContractTest {
         assertTrue("静止接管先于按边求值", apply < edgePath)
         assertTrue(
             "接管后按落位面记判重",
-            pump.substring(at, apply).contains("SettledKey(null, staticState(layer))"),
+            pump.substring(at, apply).contains("settledKey(null, staticState(layer))"),
         )
     }
 
@@ -342,7 +344,12 @@ class StageV2WiringContractTest {
         assertTrue("效果必须在绘制前绑定", bind > at)
         val hook = read("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt")
         val entry = body(hook, "applyV2Effect")
-        assertTrue("与旧链同口径按边插值", entry.contains("EffectOverlayPolicy.visibilityAt(edge.to, edge, t)"))
+        assertTrue(
+            "与旧链同口径按边插值",
+            entry.contains("EffectOverlayPolicy.visibilityAt(") &&
+                entry.contains("edge.to, edge, t,") &&
+                entry.contains("aodWallpaper = aodGlassWallpaper()"),
+        )
         assertTrue("诊断要带解析后的效果 id", entry.contains("id=\${slot.id}") && entry.contains("build="))
         assertTrue("真正落到效果层绑定", entry.contains("applyEffect(layer, vis, zoom)"))
     }

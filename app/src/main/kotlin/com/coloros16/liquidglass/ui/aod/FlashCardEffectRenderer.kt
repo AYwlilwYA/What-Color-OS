@@ -109,6 +109,9 @@ object FlashCardEffectRenderer {
         time: Float = 0f,
         sensorX: Float = 0f,
         sensorY: Float = 0f,
+        pattern: IntArray? = null,
+        patternWidth: Int = 0,
+        patternHeight: Int = 0,
     ): Bitmap? {
         if (width <= 0 || height <= 0) return null
         val base = if (source.width == width && source.height == height) {
@@ -126,7 +129,10 @@ object FlashCardEffectRenderer {
         base.getPixels(pixels, 0, w, 0, 0, w, h)
         val out = FlashCardEffectMath.composeD5Pixels(
             pixels, w, h, FlashCardEffectMath.paramsFor(strength), time,
-            FlashCardEffectMath.D5Params(sensorX = sensorX, sensorY = sensorY),
+            FlashCardEffectMath.D5Params(
+                sensorX = sensorX, sensorY = sensorY,
+                pattern = pattern, patternWidth = patternWidth, patternHeight = patternHeight,
+            ),
         )
         if (base !== source) base.recycle()
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)

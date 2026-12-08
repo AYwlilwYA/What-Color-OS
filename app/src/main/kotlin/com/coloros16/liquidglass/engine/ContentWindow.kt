@@ -53,14 +53,21 @@ object ContentWindow {
      *
      * `values` 取 PhotoStyle 的 SLOT_X/Y/SCALE/ROTATION。
      */
-    fun photo(values: FloatArray, w: Float, h: Float, out: Window) {
+    fun photo(
+        values: FloatArray,
+        w: Float,
+        h: Float,
+        out: Window,
+        centerDx: Float = 0f,
+        centerDy: Float = 0f,
+    ) {
         out.reset()
         if (w <= 0f || h <= 0f) return
         val side = minOf(w, h) * values[PhotoStyle.SLOT_SCALE]
         if (side <= 1f) return
         out.shape = Shape.SQUARE
-        out.centerX = w * (values[PhotoStyle.SLOT_X] + 0.5f)
-        out.centerY = h * (0.5f - values[PhotoStyle.SLOT_Y])
+        out.centerX = w * (values[PhotoStyle.SLOT_X] + 0.5f + centerDx)
+        out.centerY = h * (0.5f - values[PhotoStyle.SLOT_Y] + centerDy)
         out.side = side
         out.angleDeg = values[PhotoStyle.SLOT_ROTATION]
     }

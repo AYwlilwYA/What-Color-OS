@@ -25,21 +25,34 @@ object EffectTextureRenderer {
     }.getOrNull()
 
     /** 按环绕模式把贴图铺满目标尺寸的采样表（每格存原样 AARRGGBB texel）。 */
-    fun sampleGrid(source: Bitmap, spec: EffectTextureSpec, widthPx: Int, heightPx: Int): IntArray {
+    fun sampleGrid(
+        source: Bitmap,
+        spec: EffectTextureSpec,
+        widthPx: Int,
+        heightPx: Int,
+        patternZoom: Float = 1f,
+    ): IntArray {
         val sw = source.width
         val sh = source.height
         val pixels = IntArray(sw * sh)
         source.getPixels(pixels, 0, sw, 0, 0, sw, sh)
-        return EffectTextureMath.sampleGrid(pixels, sw, sh, spec, widthPx, heightPx)
+        return EffectTextureMath.sampleGrid(pixels, sw, sh, spec, widthPx, heightPx, patternZoom)
     }
 
     /** 逐像素求值：法线 → 折射亮度 + 方向光高光。 */
-    fun render(source: Bitmap, spec: EffectTextureSpec, widthPx: Int, heightPx: Int, blurred: Boolean): Bitmap {
+    fun render(
+        source: Bitmap,
+        spec: EffectTextureSpec,
+        widthPx: Int,
+        heightPx: Int,
+        blurred: Boolean,
+        patternZoom: Float = 1f,
+    ): Bitmap {
         val sw = source.width
         val sh = source.height
         val pixels = IntArray(sw * sh)
         source.getPixels(pixels, 0, sw, 0, 0, sw, sh)
-        val grid = EffectTextureMath.shadeGrid(pixels, sw, sh, spec, widthPx, heightPx, blurred)
+        val grid = EffectTextureMath.shadeGrid(pixels, sw, sh, spec, widthPx, heightPx, blurred, patternZoom)
         return Bitmap.createBitmap(grid, widthPx, heightPx, Bitmap.Config.ARGB_8888)
     }
 
@@ -75,8 +88,9 @@ object EffectTextureRenderer {
         widthPx: Int,
         heightPx: Int,
         blurred: Boolean,
+        patternZoom: Float = 1f,
     ): Bitmap {
-        val grid = sampleGrid(source, spec, widthPx, heightPx)
+        val grid = sampleGrid(source, spec, widthPx, heightPx, patternZoom)
         val ww = wallpaper.width
         val wh = wallpaper.height
         val wp = IntArray(ww * wh)
@@ -100,8 +114,9 @@ object EffectTextureRenderer {
         widthPx: Int,
         heightPx: Int,
         blurred: Boolean,
+        patternZoom: Float = 1f,
     ): Bitmap {
-        val grid = sampleGrid(source, spec, widthPx, heightPx)
+        val grid = sampleGrid(source, spec, widthPx, heightPx, patternZoom)
         val ww = wallpaper.width
         val wh = wallpaper.height
         val wp = IntArray(ww * wh)

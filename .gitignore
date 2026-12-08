@@ -67,12 +67,6 @@ __pycache__/
 /scripts/glass_*.py
 /scripts/*_e2.py
 
-# 误重定向产生的空文件
-/0
-/0\}
-/1f
-/=
-/nul
 # 会话临时产物
 /.impeccable/
 /.tmp/

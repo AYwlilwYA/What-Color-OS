@@ -28,12 +28,16 @@ class RasterRotationPreviewContractTest {
     }
 
     @Test
-    fun gyroFeedsIntegratorMapperAndShaderProgress() {
+    fun gyroFeedsIntegratorMapperAndGalleryFrame() {
         assertTrue(preview.contains("Sensor.TYPE_GYROSCOPE"))
         assertTrue(preview.contains("SensorManager.SENSOR_DELAY_GAME"))
         assertTrue(preview.contains("rasterIntegrator.onGyro(event.values, event.timestamp)"))
-        assertTrue(preview.contains("rasterMapper.progress(rasterIntegrator.pitchDegrees())"))
-        assertTrue(preview.contains("RasterRotationMotion.shaderProgress("))
+        assertTrue(preview.contains("rasterMapper.fixedAngle(rasterIntegrator.pitchDegrees(), rasterGallerySize)"))
+        assertTrue(preview.contains("rasterSpring.setRange("))
+        assertTrue(preview.contains("RasterRotationMotion.maxAngleFor(rasterGallerySize)"))
+        assertTrue(preview.contains("rasterSpring.setTarget(target)"))
+        assertTrue(preview.contains("rasterMapper.progressOfFixed(angle, rasterGallerySize)"))
+        assertTrue(preview.contains("RasterGallery.frame("))
     }
 
     @Test
@@ -51,11 +55,15 @@ class RasterRotationPreviewContractTest {
 
     @Test
     fun rendererReceivesRotationAndCacheKeyCarriesIt() {
-        assertTrue(preview.contains("progress = rasterP.mix"))
-        assertTrue(preview.contains("alpha = rasterP.alpha"))
-        assertTrue(preview.contains("progressA = rasterP.alpha"))
-        assertTrue(preview.contains("direction = rasterP.direction"))
-        assertTrue(preview.contains("|r=\${rasterP.mix}"))
+        assertTrue(preview.contains("RasterGallery.frame(rasterIdx, gallery.size)"))
+        assertTrue(preview.contains("getOrNull(frame.a)"))
+        assertTrue(preview.contains("getOrNull(frame.b)"))
+        assertTrue(preview.contains("progress = frame.progressM"))
+        assertTrue(preview.contains("progressA = frame.progressA"))
+        // 原版 u_Alpha 是图层不透明度、u_ProgressA 是 A/B 混合边界，混用会让静止态整层透明
+        assertFalse(preview.contains("alpha = frame.progressA"))
+        assertTrue(preview.contains("direction = frame.direction"))
+        assertTrue(preview.contains("|r=\$rasterIdx"))
         assertFalse(preview.contains("RasterEffectRenderer.render(base, tw, th, intensity, 0.5f)"))
     }
 
@@ -64,7 +72,7 @@ class RasterRotationPreviewContractTest {
         assertTrue(preview.contains("\"raster-sensor on"))
         assertTrue(preview.contains("\"raster-sensor off\""))
         assertTrue(preview.contains("\"raster-sensor unavailable\""))
-        assertTrue(preview.contains("\"raster-sensor mix="))
+        assertTrue(preview.contains("\"raster-sensor idx="))
     }
 
     @Test

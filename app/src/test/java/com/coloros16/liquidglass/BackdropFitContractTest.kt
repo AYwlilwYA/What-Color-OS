@@ -238,12 +238,14 @@ class BackdropFitContractTest {
         val src = stage()
         assertTrue(
             "播放期传分层 zoom",
-            src.contains("EffectOverlayPolicy.visibilityAt(staticState(layer), edge, params.t),") &&
+            src.contains("EffectOverlayPolicy.visibilityAt(") &&
+                src.contains("staticState(layer), edge, params.t,") &&
                 src.contains("sceneLayers.wallpaperScale,"),
         )
         assertTrue(
             "静止态传分层 zoom",
-            src.contains("applyEffect(layer, EffectOverlayPolicy.visibilityOf(state), sceneLayers.wallpaperScale)"),
+            src.contains("EffectOverlayPolicy.visibilityOf(state, aodWallpaper = aodGlassWallpaper()),") &&
+                src.contains("sceneLayers.wallpaperScale,"),
         )
         assertTrue("applyEffect 签名收 zoom", body(src, "applyEffect").contains("zoom: Float"))
         assertTrue("传给 bindEffect", body(src, "applyEffect").contains("special, spIntensity, wall, zoom"))
@@ -303,6 +305,7 @@ class BackdropFitContractTest {
         assertTrue("含可见度", src.contains("a="))
         assertTrue("含目标框", src.contains("dst="))
         assertTrue("含视口尺寸", src.contains("view="))
+        assertTrue("含层来源", src.contains("src="))
         assertTrue("节流不轮询", src.contains("now - effectFitLoggedAt < FRAME_REVEAL_LOG_MS"))
     }
 

@@ -39,6 +39,7 @@ class TransitionClock(
     private var playDelayMs: Long = 0L
 
     private var pumpSawMovement: Boolean = false
+    private var pumpSawMid: Boolean = false
     private var pumpEdge: TransitionEdge? = null
     private var pumpT: Float = Float.NaN
     private var pumpLastWriteMs: Long = 0L
@@ -46,6 +47,15 @@ class TransitionClock(
     /** 本轮系统泵宣告以来是否见过进度真的推进（无帧的边恒 false）。 */
     @Synchronized
     fun pumpSawMovement(): Boolean = pumpSawMovement
+
+    /**
+     * 本轮宣告以来系统是否给过中间态（0 < t < 1）。
+     *
+     * 与 [pumpSawMovement] 不同：边切换/正向恢复时系统会直接从半程写入，
+     * 那不是「逐帧推进」，但证明确实是系统在带着这条边走（而不是只宣告一个端点）。
+     */
+    @Synchronized
+    fun pumpSawMid(): Boolean = pumpSawMid
 
     /** 系统泵停在中间帧超时未推进（如首帧写出 0.016 后卡住不再喂帧）。 */
     @Synchronized
@@ -70,14 +80,17 @@ class TransitionClock(
             if (pumpEdge != edge) {
                 pumpEdge = edge
                 pumpSawMovement = false
+                pumpSawMid = clamped > 0f && clamped < 1f
                 pumpT = Float.NaN
                 pumpLastWriteMs = nowMs()
             } else if (PumpTakeoverPolicy.interior(pumpT, clamped)) {
                 pumpSawMovement = true
+                pumpSawMid = true
                 pumpLastWriteMs = nowMs()
             } else if (clamped != pumpT) {
                 pumpLastWriteMs = nowMs()
             }
+            if (clamped <= 0f) pumpSawMid = false
             pumpT = clamped
             if (playing && this.source == ClockSource.INTERNAL_TIMELINE &&
                 this.edge == edge && !pumpSawMovement
@@ -167,6 +180,7 @@ class TransitionClock(
         pumpEdge = null
         pumpT = Float.NaN
         pumpSawMovement = false
+        pumpSawMid = false
         pumpLastWriteMs = 0L
         notifyChanged()
     }

@@ -25,6 +25,19 @@ import java.time.LocalDate
  */
 object ClockGlyphPainter {
 
+    /**
+     * 手绘款官方文本排布：日期/信息行字号与行心偏移，时间与日期走黄绿→青绿渐变。
+     *
+     * 偏移以时间字号为单位；官方布局用 dp 排布，时间字号即 54dp，故两者同尺度。
+     */
+    data class HandPaintRows(
+        val dateSizeRatio: Float,
+        val dateCenterOffset: Float,
+        val infoCenterOffset: Float,
+        val colorStart: Int,
+        val colorEnd: Int,
+    )
+
     /** SDF 缺失诊断只报一次，避免每分钟刷屏。 */
     private var sdfMissLogged = false
 
@@ -159,10 +172,12 @@ object ClockGlyphPainter {
         sceneCapsule: AodSceneCapsule? = null,
         tilt: ClockPerspective.Tilt? = null,
         glass: ClockGlass? = null,
+        handPaint: HandPaintRows? = null,
     ): Float {
         if (fontPx <= 0f) return 0f
         val sx = if (stretchX > 0f) stretchX else 1f
         val sy = if (stretchY > 0f) stretchY else 1f
+        val dateSize = if (handPaint != null) fontPx * handPaint.dateSizeRatio else fontPx * DATE_SIZE_RATIO
         val main = Paint(timePaint).apply {
             textSize = fontPx
             typeface = timeTypeface
@@ -176,9 +191,11 @@ object ClockGlyphPainter {
             isFilterBitmap = true
         }
         val sub = Paint(datePaint).apply {
-            textSize = fontPx * DATE_SIZE_RATIO
+            textSize = dateSize
             typeface = dateTypeface
-            this.letterSpacing = DATE_LETTER_SPACING
+            // 官方 DateView/AodTextView 无字距属性（默认 0）；手绘款按官方版式必须为 0，
+            // 沿用 0.10 会把日期行撑宽约 30px。
+            this.letterSpacing = if (handPaint != null) 0f else DATE_LETTER_SPACING
             color = dateColor
             alpha = (DATE_ALPHA * 255f).toInt()
             textAlign = Paint.Align.CENTER
@@ -214,6 +231,11 @@ object ClockGlyphPainter {
             android.util.Log.w("LgClockSdf", "sdf-miss hasSource=${glass.sdf != null}")
         }
         if (glass != null) main.shader = sdfShader ?: glass.shader
+        if (glass == null && handPaint != null) {
+            main.shader = handPaintGradient(
+                time, cx - main.measureText(time) / 2f, timeBaseline, main, handPaint,
+            )
+        }
         if (glass != null && glass.dispersionPx > 0f) {
             // 色散：暖冷两道各偏一个像素级位移，压在字面下缘形成彩色棱边。
             val fringe = Paint(main).apply {
@@ -250,13 +272,28 @@ object ClockGlyphPainter {
             )
             canvas.drawText(time, cx, timeBaseline, rim)
         }
-        val dateBaseline = cy + fontPx * DATE_BASELINE_RATIO
+        val dateBaseline = if (handPaint == null) {
+            cy + fontPx * DATE_BASELINE_RATIO
+        } else {
+            val fm = sub.fontMetrics
+            cy + fontPx * handPaint.dateCenterOffset - (fm.ascent + fm.descent) / 2f
+        }
+        if (glass == null && handPaint != null) {
+            sub.shader = handPaintGradient(
+                date, cx - sub.measureText(date) / 2f, dateBaseline, sub, handPaint,
+            )
+        }
         canvas.drawText(date, cx, dateBaseline, sub)
         val infoLine = infoOverride ?: infoText(info)
         val icon = infoIcon?.takeIf { !it.isRecycled }
         var infoBaseline = Float.NaN
         if (infoLine != null || icon != null) {
-            val baseline = dateBaseline + sub.textSize * INFO_LINE_RATIO
+            val baseline = if (handPaint == null) {
+                dateBaseline + sub.textSize * INFO_LINE_RATIO
+            } else {
+                val fm = sub.fontMetrics
+                cy + fontPx * handPaint.infoCenterOffset - (fm.ascent + fm.descent) / 2f
+            }
             infoBaseline = baseline
             val iconSize = if (icon != null) sub.textSize else 0f
             val gap = if (icon != null && infoLine != null) sub.textSize * INFO_ICON_GAP_RATIO else 0f
@@ -264,12 +301,20 @@ object ClockGlyphPainter {
             var x = cx - (iconSize + gap + textW) / 2f
             if (icon != null) {
                 val top = baseline - iconSize * INFO_ICON_BASELINE_RATIO
-                val iconPaint = Paint(sub).apply { isFilterBitmap = true }
+                val iconPaint = Paint(sub).apply {
+                    isFilterBitmap = true
+                    if (handPaint != null) shader = handPaintGradient(
+                        infoLine ?: "", x, baseline, sub, handPaint,
+                    )
+                }
                 canvas.drawBitmap(icon, null, RectF(x, top, x + iconSize, top + iconSize), iconPaint)
                 x += iconSize + gap
             }
             if (infoLine != null) {
                 val left = Paint(sub).apply { textAlign = Paint.Align.LEFT }
+                if (handPaint != null) {
+                    left.shader = handPaintGradient(infoLine, x, baseline, left, handPaint)
+                }
                 canvas.drawText(infoLine, x, baseline, left)
             }
         }
@@ -283,6 +328,23 @@ object ClockGlyphPainter {
         val halfH = fontPx * BOUNDS_HALF_HEIGHT_RATIO * sy
         bounds.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
         return fontPx
+    }
+
+    /** 手绘款字色：按该行外接框从左上到右下铺黄绿→青绿，官方 `linearGradientStart/End=lt/rb`。 */
+    private fun handPaintGradient(
+        text: String,
+        left: Float,
+        baseline: Float,
+        paint: Paint,
+        rows: HandPaintRows,
+    ): LinearGradient {
+        val fm = paint.fontMetrics
+        val width = paint.measureText(text).coerceAtLeast(1f)
+        return LinearGradient(
+            left, baseline + fm.ascent,
+            left + width, baseline + fm.descent,
+            rows.colorStart, rows.colorEnd, Shader.TileMode.CLAMP,
+        )
     }
 
     /**

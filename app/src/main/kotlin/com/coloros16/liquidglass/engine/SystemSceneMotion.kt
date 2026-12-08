@@ -13,6 +13,9 @@ object SystemSceneMotion {
     const val AOD_TO_HOME_MS = 700L
     const val HOME_TO_AOD_MS = 500L
 
+    /** 息屏→桌面的场景交叠时长：原版 tr=2 的 blendDuration 取 max(a[2]=300, h[2]=250)。 */
+    const val AOD_TO_HOME_BLEND_MS = 300L
+
     /** 系统解锁动画时长：真机锁屏→桌面的进度由该动画驱动，预览无泵按它自播。 */
     const val SYSTEM_UNLOCK_MS = 424L
 
@@ -91,6 +94,18 @@ object SystemSceneMotion {
             homeScale = 1f
             dim = DIM_AOD
         }
+
+        fun copyFrom(other: Layers) {
+            wallpaperScale = other.wallpaperScale
+            wallpaperRotationDeg = other.wallpaperRotationDeg
+            aodAlpha = other.aodAlpha
+            aodClockScale = other.aodClockScale
+            lockAlpha = other.lockAlpha
+            lockScale = other.lockScale
+            homeAlpha = other.homeAlpha
+            homeScale = other.homeScale
+            dim = other.dim
+        }
     }
 
     fun durationOf(edge: TransitionEdge): Long = when (edge) {
@@ -129,12 +144,20 @@ object SystemSceneMotion {
         }
     }
 
+    /**
+     * 逐帧求值。[elapsedMs] 是本边起点起算的墙钟毫秒，[clockElapsedMs] 是整条息屏链起算的墙钟毫秒
+     * （<0 = 未知）。固定毫秒窗按墙钟走，不随整条边的快慢伸缩：退场 200ms 与息屏→桌面交叠 300ms
+     * 吃 [elapsedMs]，息屏时钟进场 1000ms 吃 [clockElapsedMs]（它跨多条边，从首个息屏边起算）。
+     * 其余通道都是整边归一化，仍按 [t] 求值。
+     */
     fun sample(
         edge: TransitionEdge,
         t: Float,
         out: Layers,
         direct: Boolean = false,
         edgeMs: Long = durationOf(edge),
+        elapsedMs: Long = -1L,
+        clockElapsedMs: Long = -1L,
     ) {
         out.reset()
         val p = t.coerceIn(0f, 1f)
@@ -152,20 +175,26 @@ object SystemSceneMotion {
 
             TransitionEdge.LOCK_TO_AOD -> {
                 val mask = curve(MASK, p, direct)
-                val exit = curve(MASK, exitProgress(p, LOCK_EXIT_MS, edgeMs, direct), direct)
+                val exit = curve(
+                    MASK,
+                    windowProgress(p, LOCK_EXIT_MS, edgeMs, elapsedMs, direct),
+                    direct,
+                )
                 val wallpaper = curve(WALLPAPER_MOVE, p, direct)
                 out.lockAlpha = 1f - exit
                 out.lockScale = lerp(LOCK_SCALE_OUT, LOCK_SCALE_IN, exit)
                 out.aodAlpha = mask
-                out.aodClockScale = AodClockEntry.scaleAt(
-                    if (direct) p else AodClockEntry.progress(p, edgeMs),
-                )
+                out.aodClockScale = AodClockEntry.scaleAt(clockEntryProgress(p, edgeMs, clockElapsedMs, direct))
                 out.wallpaperScale = lerp(WALLPAPER_SCALE_LOCK, WALLPAPER_SCALE_AOD, wallpaper)
                 out.dim = lerp(DIM_LOCK, DIM_AOD, mask)
             }
 
             TransitionEdge.LOCK_TO_HOME -> {
-                val exit = curve(MASK, exitProgress(p, LOCK_EXIT_MS, edgeMs, direct), direct)
+                val exit = curve(
+                    MASK,
+                    windowProgress(p, LOCK_EXIT_MS, edgeMs, elapsedMs, direct),
+                    direct,
+                )
                 val spring = curve(CONTENT_IN, p, direct).coerceIn(0f, 1f)
                 out.lockAlpha = 1f - exit
                 out.lockScale = lerp(LOCK_SCALE_PANORAMIC_FROM, LOCK_SCALE_PANORAMIC_TO, exit)
@@ -176,7 +205,11 @@ object SystemSceneMotion {
             }
 
             TransitionEdge.HOME_TO_LOCK -> {
-                val exit = curve(MASK, exitProgress(p, LOCK_EXIT_MS, edgeMs, direct), direct)
+                val exit = curve(
+                    MASK,
+                    windowProgress(p, LOCK_EXIT_MS, edgeMs, elapsedMs, direct),
+                    direct,
+                )
                 val spring = curve(CONTENT_IN, p, direct).coerceIn(0f, 1f)
                 out.homeAlpha = 1f - exit
                 out.homeScale = lerp(1f, HOME_SCALE_IN, exit)
@@ -187,13 +220,12 @@ object SystemSceneMotion {
             }
 
             TransitionEdge.AOD_TO_HOME -> {
-                val mask = curve(MASK, p, direct)
-                val spring = curve(CONTENT_IN, p, direct).coerceIn(0f, 1f)
-                out.aodAlpha = 1f - mask
-                out.homeAlpha = spring
-                out.homeScale = lerp(HOME_SCALE_IN, 1f, spring)
+                val blend = aodToHomeBlend(p, edgeMs, direct, elapsedMs)
+                out.aodAlpha = 1f - blend
+                out.homeAlpha = blend
+                out.homeScale = lerp(HOME_SCALE_IN, 1f, blend)
                 out.wallpaperScale = WALLPAPER_SCALE_AOD
-                out.dim = lerp(DIM_AOD, DIM_HOME, mask)
+                out.dim = lerp(DIM_AOD, DIM_HOME, blend)
             }
 
             TransitionEdge.HOME_TO_AOD -> {
@@ -201,9 +233,7 @@ object SystemSceneMotion {
                 out.homeAlpha = 1f - mask
                 out.homeScale = lerp(1f, HOME_SCALE_IN, mask)
                 out.aodAlpha = mask
-                out.aodClockScale = AodClockEntry.scaleAt(
-                    if (direct) p else AodClockEntry.progress(p, edgeMs),
-                )
+                out.aodClockScale = AodClockEntry.scaleAt(clockEntryProgress(p, edgeMs, clockElapsedMs, direct))
                 out.wallpaperScale = WALLPAPER_SCALE_AOD
                 out.dim = lerp(DIM_HOME, DIM_AOD, mask)
             }
@@ -257,9 +287,52 @@ object SystemSceneMotion {
         out.shift = if (entering) travel * (1f - e) else -travel * e
     }
 
-    /** 短时段在整段里的归一化终点，用于退场类动画先走完。 */
-    private fun exitProgress(p: Float, exitMs: Float, totalMs: Long, direct: Boolean): Float =
-        (p / (exitMs / totalMs.toFloat())).coerceIn(0f, 1f)
+    /**
+     * 息屏时钟进场进度：拖动按手指 1:1，系统泵按实测墙钟，自播按样式时长折算。
+     *
+     * ROM 里时钟进场是独立 1000ms 动画，整条边快慢不该改它的时长。
+     */
+    private fun clockEntryProgress(p: Float, edgeMs: Long, elapsedMs: Long, direct: Boolean): Float = when {
+        direct -> p
+        elapsedMs >= 0L -> AodClockEntry.progressOfElapsed(elapsedMs)
+        else -> AodClockEntry.progress(p, edgeMs)
+    }
+
+    /** 短时段在整段里的归一化终点，用于退场类动画先走完；有墙钟（且不是拖动）时只认墙钟。 */
+    private fun windowProgress(
+        p: Float,
+        windowMs: Float,
+        edgeMs: Long,
+        elapsedMs: Long,
+        direct: Boolean,
+    ): Float = when {
+        !direct && elapsedMs >= 0L -> (elapsedMs.toFloat() / windowMs).coerceIn(0f, 1f)
+        else -> (p / (windowMs / edgeMs.coerceAtLeast(1L).toFloat())).coerceIn(0f, 1f)
+    }
+
+    /**
+     * 息屏→桌面的场景交叠进度：原版 tr=2 用 EASE（0.33,0,0.67,1）在 300ms 内
+     * 把息屏场景权重换给桌面，镜片轨仍走整条边；起手 150ms 停顿由
+     * TransitionStartDelay 负责，本窗只算交叠段。
+     *
+     * 300ms 是固定窗：有边起点墙钟时只认墙钟，否则按 [edgeMs] 折算。
+     */
+    fun aodToHomeBlend(
+        t: Float,
+        edgeMs: Long = AOD_TO_HOME_MS,
+        direct: Boolean = false,
+        elapsedMs: Long = -1L,
+    ): Float {
+        val p = t.coerceIn(0f, 1f)
+        if (direct) return p
+        val progress = if (elapsedMs >= 0L) {
+            (elapsedMs.toFloat() / AOD_TO_HOME_BLEND_MS).coerceIn(0f, 1f)
+        } else {
+            val span = (AOD_TO_HOME_BLEND_MS.toFloat() / edgeMs.coerceAtLeast(1L)).coerceIn(1e-3f, 1f)
+            (p / span).coerceIn(0f, 1f)
+        }
+        return MASK.map(progress)
+    }
 
     /**
      * 内容退场进度：按边起点绝对 elapsed 求值，[LOCK_EXIT_MS] 走完。

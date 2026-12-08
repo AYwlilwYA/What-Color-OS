@@ -129,6 +129,44 @@ class TransitionBridgeEnsurePlayingTest {
         assertEquals(0f, b.clock.state().t, 0.0001f)
     }
 
+    /** 灭屏途中反向唤醒：系统从半程带到端点后，状态回调不得再从 0 重演一遍。 */
+    @Test
+    fun systemPumpMidThenTerminalDoesNotReplay() {
+        fakeNow = 1000L
+        val b = bridge()
+        b.onSystemProgress(TransitionEdge.AOD_TO_LOCK, 0.783f)
+        b.onSystemProgress(TransitionEdge.AOD_TO_LOCK, 1.0f)
+        assertFalse(
+            "系统已把这条息屏边从半程带到端点，不得从头重播",
+            b.ensurePlaying(TransitionEdge.AOD_TO_LOCK, 600L),
+        )
+        assertEquals(1f, b.clock.state().t, 0.0001f)
+    }
+
+    /** 阳性对照：只宣告端点、从没给过中间态时，息屏边仍要自播（否则整段动画丢失）。 */
+    @Test
+    fun systemPumpAodEndpointOnlyStillSelfTimes() {
+        fakeNow = 1000L
+        val b = bridge()
+        b.onSystemProgress(TransitionEdge.AOD_TO_LOCK, 1.0f)
+        assertTrue(b.ensurePlaying(TransitionEdge.AOD_TO_LOCK, 600L))
+        assertEquals(0f, b.clock.state().t, 0.0001f)
+    }
+
+    /** 阳性对照：系统先写 t=0 开新一轮，之前跑完的同一端点不得挡住自播。 */
+    @Test
+    fun newRunAfterCompletionSelfTimesAgain() {
+        fakeNow = 1000L
+        val b = bridge()
+        b.onSystemProgress(TransitionEdge.AOD_TO_LOCK, 0.5f)
+        b.onSystemProgress(TransitionEdge.AOD_TO_LOCK, 1.0f)
+        assertFalse(b.ensurePlaying(TransitionEdge.AOD_TO_LOCK, 600L))
+        b.onSystemProgress(TransitionEdge.AOD_TO_LOCK, 0f)
+        fakeNow = 2000L
+        assertTrue("新一轮先写 t=0，必须照常起播", b.ensurePlaying(TransitionEdge.AOD_TO_LOCK, 600L))
+        assertEquals(0f, b.clock.state().t, 0.0001f)
+    }
+
     @Test
     fun systemPumpAtZeroStillAllowsSelfTimed() {
         fakeNow = 1000L

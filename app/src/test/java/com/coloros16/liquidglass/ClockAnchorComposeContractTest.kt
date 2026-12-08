@@ -2,10 +2,12 @@ package com.coloros16.liquidglass
 
 import com.coloros16.liquidglass.engine.ClockAnchor
 import com.coloros16.liquidglass.engine.ClockAnchorCompose
+import com.coloros16.liquidglass.engine.HandPaintLayout
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.edit.EditAnchorOverlay
 import com.coloros16.liquidglass.engine.edit.EditSurface
 import com.coloros16.liquidglass.engine.edit.LockLayoutSettings
+import com.coloros16.liquidglass.engine.edit.WidgetCatalog
 import com.coloros16.liquidglass.ui.aod.AodSceneCatalog
 import com.coloros16.liquidglass.ui.aod.AodStyleCatalog
 import org.junit.Assert.assertEquals
@@ -115,46 +117,95 @@ class ClockAnchorComposeContractTest {
         assertEquals(12f, r.rotationDeg, 1e-6f)
     }
 
-    /** 无样式契约时必须与旧 hook 行为逐字段等价（零回归）。 */
+    /** 无样式契约时息屏仍与旧 hook 行为逐字段等价（零回归）。 */
     @Test
-    fun noStyleMatchesOldHookFieldByField() {
-        for (surface in arrayOf(EditSurface.AOD, EditSurface.LOCK)) {
-            val s = settings(surface)
-            s.clockX = 0.31f
-            s.clockY = 0.62f
-            s.clockScale = 1.25f
-            s.clockStretchX = 1.3f
-            s.clockStretchY = 0.7f
-            val r = ClockAnchorCompose.compose(null, s)
-            assertEquals(s.clockX, r.centerX, 1e-6f)
-            assertEquals(s.clockY, r.centerY, 1e-6f)
-            assertEquals(s.clockScale, r.scale, 1e-6f)
-            assertEquals(s.clockStretchX, r.stretchX, 1e-6f)
-            assertEquals(s.clockStretchY, r.stretchY, 1e-6f)
-            assertEquals(1f, r.alpha, 1e-6f)
-            assertEquals(0f, r.rotationDeg, 1e-6f)
-        }
+    fun noStyleAodMatchesOldHookFieldByField() {
+        val s = settings(EditSurface.AOD)
+        s.clockX = 0.31f
+        s.clockY = 0.62f
+        s.clockScale = 1.25f
+        s.clockStretchX = 1.3f
+        s.clockStretchY = 0.7f
+        val r = ClockAnchorCompose.compose(null, s)
+        assertEquals(s.clockX, r.centerX, 1e-6f)
+        assertEquals(s.clockY, r.centerY, 1e-6f)
+        assertEquals(s.clockScale, r.scale, 1e-6f)
+        assertEquals(s.clockStretchX, r.stretchX, 1e-6f)
+        assertEquals(s.clockStretchY, r.stretchY, 1e-6f)
+        assertEquals(1f, r.alpha, 1e-6f)
+        assertEquals(0f, r.rotationDeg, 1e-6f)
     }
 
     @Test
-    fun noStyleDefaultsMatchOldHookDefaults() {
-        for (surface in arrayOf(EditSurface.AOD, EditSurface.LOCK)) {
-            val s = settings(surface)
-            val r = ClockAnchorCompose.compose(null, s)
-            assertEquals(0.5f, r.centerX, 1e-6f)
-            assertEquals(s.clockY, r.centerY, 1e-6f)
-            assertEquals(1f, r.scale, 1e-6f)
-        }
+    fun noStyleAodDefaultsMatchOldHookDefaults() {
+        val s = settings(EditSurface.AOD)
+        val r = ClockAnchorCompose.compose(null, s)
+        assertEquals(0.5f, r.centerX, 1e-6f)
+        assertEquals(s.clockY, r.centerY, 1e-6f)
+        assertEquals(1f, r.scale, 1e-6f)
     }
 
-    /** 无样式 + 全默认时基线就是缺省位，不引入额外偏移。 */
+    /** 无样式息屏 + 全默认时基线就是缺省位，不引入额外偏移。 */
     @Test
-    fun baseOfIsPlainDefault() {
+    fun baseOfAodIsPlainDefault() {
         val a = ClockAnchorCompose.baseOf(EditSurface.AOD)
         assertEquals(EditAnchorOverlay.defaultX(), a.centerX, 1e-6f)
         assertEquals(LockLayoutSettings.AOD_DEFAULT_CLOCK_Y, a.centerY, 1e-6f)
+        assertEquals(1f, a.scale, 1e-6f)
+    }
+
+    /** 无样式锁屏静止交回系统原生钟：基线必须落在原生钟上（居中、约 0.198 屏高、字高对齐）。 */
+    @Test
+    fun nonSceneLockUsesNativeLockAnchor() {
         val l = ClockAnchorCompose.baseOf(EditSurface.LOCK)
-        assertEquals(LockLayoutSettings.LOCK_DEFAULT_CLOCK_Y, l.centerY, 1e-6f)
+        assertEquals(0.49f, l.centerX, 1e-6f)
+        assertEquals(0.198f, l.centerY, 1e-6f)
+        assertEquals(0.79f, l.scale, 1e-6f)
+        val r = ClockAnchorCompose.compose(null, settings(EditSurface.LOCK))
+        assertEquals("默认配置必须落在原生锚点", 0.49f, r.centerX, 1e-6f)
+        assertEquals(0.198f, r.centerY, 1e-6f)
+        assertEquals(0.79f, r.scale, 1e-6f)
+    }
+
+    /** 原生钟水平居中且整字在锁屏小组件缺省行（0.28）之上，不叠天气卡。 */
+    @Test
+    fun nonSceneLockSitsAboveWidgetRow() {
+        val l = ClockAnchorCompose.baseOf(EditSurface.LOCK)
+        assertTrue("原生锁屏钟水平居中", l.centerX > 0.45f && l.centerX < 0.55f)
+        val weatherRow = WidgetCatalog.find(WidgetCatalog.WEATHER)!!.defaultY
+        val nativeGlyphHalfHeight = 0.5f * 169f / 2376f
+        assertTrue(
+            "钟底边必须离开小组件缺省行",
+            l.centerY + nativeGlyphHalfHeight < weatherRow,
+        )
+    }
+
+    /** 场景款锁屏锚点仍由样式契约给，不受无样式基线影响。 */
+    @Test
+    fun sceneLockAnchorsRemainStyleControlled() {
+        var seen = 0
+        for (style in AodStyleCatalog.styles) {
+            val spec = AodSceneCatalog.forStyle(style.id) ?: continue
+            val lock = spec.clockAnchors[SceneState.LOCK] ?: continue
+            val r = ClockAnchorCompose.compose(lock, settings(EditSurface.LOCK))
+            assertEquals("${style.id} centerX", 0.36f, r.centerX, 1e-6f)
+            assertEquals("${style.id} centerY", 0.155f, r.centerY, 1e-6f)
+            assertEquals("${style.id} scale", 0.62f, r.scale, 1e-6f)
+            seen++
+        }
+        assertTrue("至少要覆盖两种场景样式", seen >= 2)
+    }
+
+    /** 哨兵口径不变：配置仍是缺省值 ⇒ 落原生锚点；编辑过 ⇒ 直接用用户值。 */
+    @Test
+    fun nonSceneLockSentinelStillMapsToAnchor() {
+        val s = settings(EditSurface.LOCK)
+        assertEquals("未编辑纵轴=哨兵", LockLayoutSettings.LOCK_DEFAULT_CLOCK_Y, s.clockY, 1e-6f)
+        assertEquals(0.198f, ClockAnchorCompose.compose(null, s).centerY, 1e-6f)
+        s.clockY = 0.42f
+        assertEquals("编辑过的纵轴取用户值", 0.42f, ClockAnchorCompose.compose(null, s).centerY, 1e-6f)
+        s.clockX = 0.2f
+        assertEquals("编辑过的横轴取用户值", 0.2f, ClockAnchorCompose.compose(null, s).centerX, 1e-6f)
     }
 
     /** 现状记录：有世界契约的样式，其息屏锚点与编辑缺省位不同 ⇒ 接线产生真实可见差异。 */
@@ -178,7 +229,8 @@ class ClockAnchorComposeContractTest {
         val spec = AodSceneCatalog.forStyle(AodStyleCatalog.ID_HANDPAINT)
         assertNotNull(spec)
         val aod = spec!!.clockAnchors[SceneState.AOD]!!
-        assertTrue("手绘时钟在花下方", aod.centerY > 0.6f)
+        assertTrue("手绘时钟在花下方", aod.centerY > HandPaintLayout.CANVAS_CENTER_Y)
+        assertEquals("手绘时钟取官方版式位", HandPaintLayout.CLOCK_CENTER_Y, aod.centerY, 0f)
         assertTrue("手绘时钟基线小于原样", aod.scale < 1f)
     }
 

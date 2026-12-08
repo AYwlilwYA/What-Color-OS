@@ -100,7 +100,8 @@ class LiquidTouchHookContractTest {
         val render = body(text, "renderLiquid")
         assertTrue("渲染器收到时间", render.contains("timeSeconds = timeSeconds"))
         assertTrue("渲染器收到位移场", render.contains("displacement = displacement"))
-        assertTrue("渲染器收到主体掩码", render.contains("mask = liquidMask(wall, widthPx, heightPx)"))
+        assertTrue("渲染器收到主体掩码", render.contains("mask = mask"))
+        assertTrue("按范围策略取掩码", text.contains("subjectMask(source, widthPx, heightPx)"))
         assertTrue("抠图失败退避", text.contains("MASK_RETRY_MS"))
         assertTrue("对外入口带液态参数", text.contains("liquidDisplacement: LiquidEffectMath.Field?"))
     }

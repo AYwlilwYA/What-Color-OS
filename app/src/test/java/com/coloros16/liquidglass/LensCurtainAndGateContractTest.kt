@@ -195,7 +195,7 @@ class LensCurtainAndGateContractTest {
         assertTrue("照片类 gate 必须置 1", b.contains("contentGate = 1f"))
         assertFalse("照片类不得再读交叠真值", b.contains("sailFade"))
         assertFalse("照片类不得再调 fade", b.contains("SailLensMotion.fade("))
-        assertTrue("必须有裁切承担进出场", b.contains("ContentWindow.photo(photoMotion.v, w, h, contentWindow)"))
+        assertTrue("必须有裁切承担进出场", b.contains("ContentWindow.photo(photoMotion.v, w, h, contentWindow, photoOff.dx, photoOff.dy)"))
     }
 
     /** ★删 gate 的前置条件是裁切：单独删会有大量采样点把内容露在窗外。 */

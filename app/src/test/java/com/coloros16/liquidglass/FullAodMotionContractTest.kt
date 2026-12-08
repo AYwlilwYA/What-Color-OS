@@ -306,5 +306,5 @@ class FullAodMotionContractTest {
     }
 
     private fun source(path: String): String =
-        java.io.File(path).readText()
+        java.io.File(path).readText().lines().joinToString(10.toChar().toString())
 }

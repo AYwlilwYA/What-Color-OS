@@ -74,6 +74,7 @@ import com.coloros16.liquidglass.config.CornerRadii
 import com.coloros16.liquidglass.config.CornerShape
 import com.coloros16.liquidglass.config.CornerShapePreset
 import com.coloros16.liquidglass.config.EffectConfigStore
+import com.coloros16.liquidglass.config.ElementOffsetStore
 import com.coloros16.liquidglass.config.LayoutConfigStore
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.CameraPathSpec
@@ -4323,7 +4324,7 @@ class SettingsActivity : AppCompatActivity() {
             existing.refresh()
             return
         }
-        val page = AodSettingsPages.of(this, pageId)
+        val page = AodSettingsPages.of(this, pageId, styleId = readEffectSettings().aodStyleId)
         if (page == null) {
             logNavThrottled("aodui-missing", "aod settings page missing: $pageId")
             return
@@ -4336,6 +4337,8 @@ class SettingsActivity : AppCompatActivity() {
             writeSettings = { settings -> writeEffectSettings(settings) },
             readBool = { key, default -> prefBoolean(key, default) },
             writeBool = { key, value -> writePrefBoolean(key, value) },
+            readStr = { key, default -> prefString(key, default) },
+            writeStr = { key, value -> writePrefString(key, value) },
             push = { screenId -> pushScreen(screenId) },
             scene3dActive = {
                 try {
@@ -4461,9 +4464,28 @@ class SettingsActivity : AppCompatActivity() {
             pickPhoto = { frame -> launchAodPhotoPicker(frame) },
             pickWallpaper = { state -> launchWallpaperPicker(state) },
             openScreen = { screenId -> pushScreen(screenId) },
+            writeElementOffset = { surface, styleId, elementId, offset ->
+                writeElementOffsetValue(surface, styleId, elementId, offset)
+            },
         )
         view.tag = controller
         controller.bind()
+    }
+
+    /** 元素偏移写入：本地权威 + 框架在线同步，与布局配置同口径。 */
+    private fun writeElementOffsetValue(
+        surface: EditSurface,
+        styleId: String,
+        elementId: String,
+        offset: com.coloros16.liquidglass.engine.edit.ElementOffset,
+    ) {
+        ElementOffsetStore.write(Prefs.read(this), surface, styleId, elementId, offset)
+        val fw = frameworkPrefs() ?: return
+        try {
+            ElementOffsetStore.write(fw, surface, styleId, elementId, offset)
+        } catch (t: Throwable) {
+            Lg.w(TAG, "element offset push failed", t)
+        }
     }
 
     /** 配置页：新建 / 使用 / 重命名 / 删除已保存配置。 */
@@ -4807,7 +4829,10 @@ class SettingsActivity : AppCompatActivity() {
                 else settings.aodPhoto = channelUri ?: uri.toString()
                 writeEffectSettings(settings)
                 Lg.i(TAG, "aod photo picked frame=$frame channel=${channelUri != null} uri=$uri")
-                if (channelUri != null) (currentPage()?.tag as? AodDisplayController)?.refresh()
+                val display = currentPage()?.tag as? AodDisplayController
+                display?.refresh()
+                // 设置面板常开着选图：不刷新清单的话「清除图片」行不会出现，用户就没法撤销。
+                display?.refreshSettingsPanel()
             }
         }.apply { name = "aod-photo-import"; isDaemon = true }.start()
     }

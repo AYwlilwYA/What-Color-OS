@@ -53,13 +53,16 @@ class RasterMediaSettingsContractTest {
     @Test
     fun previewConsumesPairAndSettlesToFullQuality() {
         assertTrue(preview.contains("RasterMediaRepository.read(context)"))
+        assertTrue(preview.contains("RasterGallery.images("))
+        assertTrue(preview.contains("rasterGalleryBitmaps("))
         assertTrue(preview.contains("|m=\$rasterVersion|lq="))
-        assertTrue(preview.contains("sourceB = mediaB"))
-        assertTrue(preview.contains("deriveSecond = mediaA == null"))
+        assertTrue(preview.contains("sourceB = second"))
+        assertTrue(preview.contains("deriveSecond = second == null"))
         assertTrue(preview.contains("lowQuality = rasterLowQuality"))
-        assertTrue(preview.contains("postDelayed(rasterSettle, RASTER_SETTLE_MS)"))
-        assertTrue(preview.contains("const val RASTER_SETTLE_MS = 260L"))
-        assertTrue(preview.contains("removeCallbacks(rasterSettle)"))
+        assertTrue(preview.contains("rasterSpring.setTarget(target)"))
+        assertTrue(preview.contains("rasterMapper.progressOfFixed(angle, rasterGallerySize)"))
+        assertTrue(preview.contains("Choreographer.getInstance().postFrameCallback(rasterTick)"))
+        assertTrue("收敛帧回全画质", preview.contains("rasterMoving = running"))
     }
 
     @Test

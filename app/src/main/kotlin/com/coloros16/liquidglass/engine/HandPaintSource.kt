@@ -26,6 +26,19 @@ object HandPaintSource {
     /** 缺省款号（最近使用列表首位同款）。 */
     const val DEFAULT_STYLE = 1
 
+    /**
+     * 设备当前款专用标号：内容取自宿主进程自持的手绘快照。
+     *
+     * 取 100 避开 0..9 的布局档与 1..9 的预置款，仅供时间轴与渲染器记名。
+     */
+    const val DEVICE_STYLE = 100
+
+    /** 宿主进程自持的手绘快照根目录（`files/aod`）。 */
+    val MIRROR_ROOT_PATHS: List<String> = listOf(
+        "/data/user_de/0/com.android.systemui/files/aod",
+        "/data/data/com.android.systemui/files/aod",
+    )
+
     /** 官方布局的样式序号范围：0..9，比素材目录多一个 0 档。 */
     const val LAYOUT_INDEX_MIN = 0
     const val LAYOUT_INDEX_MAX = 9
@@ -37,8 +50,8 @@ object HandPaintSource {
     const val CLOCK_DELAY_MS = 1500L
     const val CLOCK_DURATION_MS = 600L
 
-    /** 画布中心纵向位置（屏高归一化）：花在时钟上方，预览与 hook 同值。 */
-    const val CENTER_Y = 0.38f
+    /** 画布中心纵向位置（屏高归一化）：取官方版式，预览与 hook 同值。 */
+    const val CENTER_Y = HandPaintLayout.CANVAS_CENTER_Y
 
     /**
      * 布局序号 → 素材款号：0 档无对应素材（自定义档），其余同号。

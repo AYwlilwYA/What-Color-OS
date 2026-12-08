@@ -189,16 +189,16 @@ object TextColorPolicy {
             logBrightnessDecision(b, light, src, tvTag, screenX, screenY)
             return if (light) aPrefix or 0x000000 else aPrefix or 0xFFFFFF
         }
-        // 面板活跃却没有可见矩形数据：不拿壁纸网格顶替，保持系统当前色。
+        // 面板活跃却没有亮度数据：默认白字（浅底实测回来再改深色）。
         // 只在「确实有面板可见证据」时补抓，避免锁屏文字把整屏抓图拖成常驻负载。
         if (panelActive) {
             if (BlurDrawHook.shadeActiveNow() || panelLevel) BlurDrawHook.requestVisibleBrightnessRefresh()
-            return original
+            return aPrefix or 0xFFFFFF
         }
         return when (readQsColorState()) {
             0 -> aPrefix or 0x000000   // 亮背景 → 深色字
             1 -> aPrefix or 0xFFFFFF   // 暗背景 → 白色字
-            else -> original           // 2（null/无数据）或反射失败 → 保持原样
+            else -> aPrefix or 0xFFFFFF // 未知（2/null/反射失败）→ 默认白字
         }
     }
 

@@ -242,9 +242,13 @@ object SailLensMotion {
         else -> sampledBlur
     }
 
-    /** 镜片圆内压暗系数：在交接端与底图压暗一致，息屏静止球保持零压暗。 */
+    /**
+     * 镜片圆内压暗系数：息屏静止球零压暗，入息屏从满压暗收拢回零。
+     * 离开息屏圆内不再压暗：整幅淡出就是交接，圆内压暗会把满屏镜片压到比锁屏
+     * 还暗再淡出，表现为唤醒中途回暗。压暗只靠淡出窗口前那段静止压暗承担。
+     */
     fun lensDimFactor(edge: TransitionEdge?, t: Float): Float = when (edge) {
-        TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME -> FADE.map(win(t, 0.12f, 0.72f))
+        TransitionEdge.AOD_TO_LOCK, TransitionEdge.AOD_TO_HOME -> 0f
         TransitionEdge.LOCK_TO_AOD, TransitionEdge.HOME_TO_AOD -> 1f - FADE.map(win(t, 0f, 0.45f))
         else -> 0f
     }

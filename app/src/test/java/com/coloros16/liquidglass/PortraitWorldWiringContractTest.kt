@@ -79,13 +79,14 @@ class PortraitWorldWiringContractTest {
         val c = body(layer(), "drawSelfClock")
         assertTrue(
             "只在不带边的 AOD 面走左上",
-            c.contains("worldSpec?.portrait == true && worldEdge == null && worldState == SceneState.AOD"),
+            c.contains("portraitStyle && worldEdge == null && worldState == SceneState.AOD"),
         )
-        assertTrue("测量走共用件", c.contains("ClockGlyphPainter.measureTime("))
-        assertTrue("中心换算走引擎", c.contains("PortraitSource.clockCenterPx("))
-        assertTrue("用真实密度", c.contains("context.resources.displayMetrics.density"))
-        assertTrue("测量用专用画笔", c.contains("measurePaint, fontPx"))
-        assertFalse("测量不得用绘制画笔", c.contains("measureTime(\n                clockPaint"))
+        val center = body(layer(), "portraitClockCenter")
+        assertTrue("测量走共用件", center.contains("ClockGlyphPainter.measureTime("))
+        assertTrue("中心换算走引擎", center.contains("PortraitSource.clockCenterPx("))
+        assertTrue("用真实密度", center.contains("context.resources.displayMetrics.density"))
+        assertTrue("测量用专用画笔", center.contains("measurePaint, fontPx"))
+        assertFalse("测量不得用绘制画笔", center.contains("measureTime(\n                clockPaint"))
     }
 
     @Test

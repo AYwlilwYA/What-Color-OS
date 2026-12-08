@@ -289,7 +289,7 @@ class ClockHomeAnchorWiringContractTest {
 
     @Test
     fun hookPassesPoseRotationIntoAnchor() {
-        val src = body(stage(), "applyClockAnchor")
+        val src = body(stage(), "evaluateClockAnchor")
         assertTrue("hook 把姿态旋转装进锚点", src.contains("pose.rotationDeg,"))
         assertTrue(
             "旋转必须紧跟在 alpha 位之后（锚点构造顺序）",
@@ -344,7 +344,7 @@ class ClockHomeAnchorWiringContractTest {
 
     @Test
     fun hookRoutesEntryThroughSharedRule() {
-        val src = body(stage(), "applyClockAnchor")
+        val src = body(stage(), "evaluateClockAnchor")
         assertTrue("走共用施加规则", src.contains("AodClockEntry.entryFor("))
         assertTrue("权重来自引擎", src.contains("AodClockEntry.weightOf(edge, t,"))
         assertFalse("不再按面硬乘", src.contains("if (surface == EditSurface.AOD) systemScale else 1f"))

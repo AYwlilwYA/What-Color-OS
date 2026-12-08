@@ -3,6 +3,7 @@ package com.coloros16.liquidglass
 import com.coloros16.liquidglass.engine.SCREEN_ASPECT
 import com.coloros16.liquidglass.engine.edit.LockLayoutSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -104,37 +105,45 @@ class AodEditEntryContractTest {
         assertTrue("画布必须居中", canvas.contains("""android:layout_gravity="center""""))
     }
 
-    /** 「编辑」行走就地编辑，不再压独立页。 */
+    /** 旧时钟编辑入口必须已从设置清单移除，预览页改只读。 */
     @Test
-    fun editRowEntersInlineEdit() {
-        val fn = body(src("ui/aod/AodSettingsUi.kt"), "editWidgetGroup")
-        assertTrue("编辑行必须是就地编辑动作", fn.contains("AodNavAction.InlineEdit(editPageId)"))
-        assertTrue("编辑行不得再压独立页", !fn.contains("AodNavAction.Push("))
+    fun legacyClockEditEntryRemoved() {
+        val ui = src("ui/aod/AodSettingsUi.kt")
+        assertFalse("不得再发就地时钟编辑动作", ui.contains("AodNavAction.InlineEdit"))
+        val fn = body(ui, "editWidgetGroup")
+        assertFalse("小组件组不得再挂时钟编辑行", fn.contains("settings_aod_edit_row"))
+        val ctrl = src("ui/aod/AodDisplayController.kt")
+        assertTrue("预览页内联编辑必须关闭", ctrl.contains("delegate.interactive = false"))
     }
 
-    /** 就地编辑分派：有内联能力走 handler，没有才退回独立页。 */
+    /** 元素布局编辑态：只读预览 + 选框 + 只写偏移，退出恢复三态条。 */
     @Test
-    fun inlineEditDispatchFallsBackOnlyWithoutHandler() {
-        val fn = body(src("ui/aod/AodSettingsUi.kt"), "onNav")
-        assertTrue("必须分派 InlineEdit", fn.contains("is AodNavAction.InlineEdit ->"))
-        assertTrue("有 handler 必须走就地", fn.contains("""handler("inline_edit:${'$'}{action.editPageId}")"""))
-        assertTrue("无 handler 才退独立页", fn.contains("""push("aodui/${'$'}{action.editPageId}")"""))
-        val handlerAt = fn.indexOf("val handler = editAction")
-        val pushAt = fn.indexOf("push(\"aodui/")
-        assertTrue("退路必须在 handler 判空分支里", handlerAt in 0 until pushAt)
-    }
-
-    /** 预览控制器认这个动作：关面板 + 落态 + 选中时钟。 */
-    @Test
-    fun displayControllerHandlesInlineEdit() {
+    fun elementEditModeWiresRegistryAndOverlay() {
         val text = src("ui/aod/AodDisplayController.kt")
-        assertTrue("必须认 inline_edit 前缀", text.contains("""action.startsWith("inline_edit:")"""))
-        val fn = body(text, "enterInlineEdit")
-        assertTrue("必须关设置面板", fn.contains("settingsSheet?.dismiss()"))
-        assertTrue("必须选中时钟露手柄", fn.contains("preview.edit.selectClock()"))
-        assertTrue("息屏页必须落息屏态", fn.contains("PAGE_AOD_EDIT) SceneState.AOD else SceneState.LOCK"))
-        assertTrue("动画期不得硬切", fn.contains("val busy = playing || scrub || settling"))
-        assertTrue("必须有诊断日志", fn.contains("inline edit enter"))
+        val enter = body(text, "enterElementEdit")
+        assertTrue("元素清单取注册表", enter.contains("ElementLayout.elements(elementSurface, draftId)"))
+        assertTrue("读已保存偏移", enter.contains("ElementOffsetStore.read(localPrefs, elementSurface, draftId, it.id)"))
+        assertTrue("选框可见", enter.contains("elementOverlay.visibility = View.VISIBLE"))
+        assertTrue("实时覆盖喂预览", enter.contains("preview.setElementOffsetsOverride(elementOffsets)"))
+        assertTrue("必须隐藏三态条", enter.contains("bar.visibility = View.GONE"))
+        val exit = body(text, "exitElementEdit")
+        assertTrue("退出清覆盖", exit.contains("preview.setElementOffsetsOverride(null)"))
+        assertTrue("退出恢复三态条", exit.contains("bar.visibility = View.VISIBLE"))
+        assertTrue("取消回滚快照", exit.contains("elementEntryOffsets[spec.id] ?: ElementOffset.ZERO"))
+        assertTrue("取消入口传 revert", text.contains("exitElementEdit(revert = true)"))
+        val move = body(text, "onElementMoveEnded")
+        assertTrue("抬手落盘", move.contains("writeElementOffset(elementSurface, draftId, id, offset)"))
+        assertTrue("落盘必须有日志", move.contains("element move surface="))
+    }
+
+    /** 底栏入口：息屏/锁屏有「布局」，桌面没有。 */
+    @Test
+    fun dockCarriesElementEntryForAodAndLockOnly() {
+        val fn = body(src("ui/aod/AodDisplayController.kt"), "rebuildDock")
+        assertTrue("入口文案", fn.contains("R.string.settings_aod_element_entry"))
+        assertTrue("仅非桌面显示", fn.contains("if (current != SceneState.HOME)"))
+        assertTrue("入口进编辑态", fn.contains("setOnClickListener { enterElementEdit() }"))
+        assertTrue("编辑态换元素 chips", fn.contains("mode=elements chips="))
     }
 
     /** 选中时钟必须有出口，且无配置时不得静默。 */

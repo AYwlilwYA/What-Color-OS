@@ -26,6 +26,7 @@ import com.coloros16.liquidglass.engine.TransitionBridge
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.TransitionEvaluator
 import com.coloros16.liquidglass.engine.TransitionProfile
+import com.coloros16.liquidglass.engine.to
 import com.coloros16.liquidglass.engine.effect.HomeMotion
 import com.coloros16.liquidglass.log.Lg
 import com.coloros16.liquidglass.ui.aod.AodForm
@@ -72,6 +73,7 @@ object AodHandoffHook {
     private const val MODULE_PACKAGE = "com.coloros16.liquidglass"
     private const val STATE_STARTED = "STARTED"
     private const val SELFTIME_WATCH_MS = 120L
+    private const val STALL_RESCUE_COOLDOWN_MS = 200L
     private const val CLASS_TRANSITION_STEP =
         "com.android.systemui.keyguard.shared.model.TransitionStep"
 
@@ -134,6 +136,9 @@ object AodHandoffHook {
     @Volatile private var lastProgress = Float.NaN
     @Volatile private var lastState = "?"
     @Volatile private var lastStartToken = -1L
+
+    /** 当前转场实例已收尾：其后续迟到的 RUNNING/FINISHED 一律不得再写状态或喂桥。 */
+    private val instanceGuard = com.coloros16.liquidglass.engine.TransitionInstanceGuard()
     @Volatile private var lastStartInWindow = false
 
     private var api: XposedInterface? = null
@@ -268,6 +273,7 @@ object AodHandoffHook {
         lastProgress = Float.NaN
         lastState = "?"
         lastStartToken = -1L
+        instanceGuard.onStart()
         selfTimeSerial.incrementAndGet()
         watchHandler?.removeCallbacksAndMessages(null)
         watchHandler = null
@@ -323,17 +329,24 @@ object AodHandoffHook {
     private fun recordEmit(step: Any?) {
         emitHits.incrementAndGet()
         if (step == null) return
+        val stateName = stepStateGetter?.invoke(step)?.toString() ?: "?"
+        // 实例已收尾：迟到帧只计数，不解析、不换边、不喂桥（真机日志：屏幕广播与转场跨边，不能按代次硬丢）
+        if (instanceGuard.shouldDrop(stateName)) {
+            replayDrops.incrementAndGet()
+            logThrottled("aod-replay-drop", "过期 emit 已阻断 state=$stateName edge=$currentEdge")
+            return
+        }
         val from = stepFromGetter?.let { safeEnumName(it, step) }
         val to = stepToGetter?.let { safeEnumName(it, step) }
         if (from != null) lastFrom = from
         if (to != null) lastTo = to
         lastProgress = normalizeProgress(stepValueGetter?.invoke(step) as? Float ?: Float.NaN)
-        lastState = stepStateGetter?.invoke(step)?.toString() ?: "?"
+        lastState = stateName
         val edge = resolveEdge()
         if (currentEdge != edge) {
             currentEdge = edge
             if (edge != null) {
-                logThrottled("aod-edge", "edge=$edge from=$lastFrom to=$lastTo src=emit${fallbackTag()}")
+                logThrottled("aod-edge-${edge.name}", "edge=$edge from=$lastFrom to=$lastTo src=emit${fallbackTag()}")
             } else {
                 if (SceneStateMapper.isSameScene(lastFrom, lastTo)) {
                     logThrottled(
@@ -350,14 +363,18 @@ object AodHandoffHook {
                 }
             }
             notifyStageEdge(edge)
+            // 换边就挂补播哨兵：系统可能只宣告不推进（实测熄屏换到 LOCK_TO_AOD 后 t 冻 200ms）。
+            if (edge != null) armSelfTimedWatch()
         }
         if (!guard.stillCurrent(lastStartToken)) {
+            // 代次跨越只记数：实测转场起止与屏幕广播前后交错，硬丢会截断合法尾帧
             replayDrops.incrementAndGet()
         }
         feedBridge()
-        if (lastState == STATE_STARTED) {
+        if (stateName == STATE_STARTED) {
             armSelfTimedWatch()
         }
+        instanceGuard.onState(stateName)
     }
 
     /**
@@ -378,12 +395,34 @@ object AodHandoffHook {
         }
         handler.postDelayed(
             {
-                if (token != selfTimeSerial.get()) return@postDelayed
-                if (currentEdge != edge) return@postDelayed
-                if (!refreshGate()) return@postDelayed
-                if (!b.clock.pumpStalled() && !PumpTakeoverPolicy.shouldSelfTime(edge, true, b.clock.pumpSawMovement())) {
+                // 每条早退都要留痕：只记「接管/不接管」时，被新代次或换边作废的那次是静默的。
+                if (token != selfTimeSerial.get()) {
+                    logThrottled("aod-selftime-dropped", "代次已过期 edge=$edge 本次不判")
                     return@postDelayed
                 }
+                if (currentEdge != edge) {
+                    logThrottled("aod-selftime-edge-moved", "边已换 edge=$edge now=$currentEdge 本次不判")
+                    return@postDelayed
+                }
+                if (!refreshGate()) {
+                    logThrottled("aod-selftime-gate", "门控关闭，不补播 edge=$edge")
+                    return@postDelayed
+                }
+                val stalled = b.clock.pumpStalled()
+                if (!stalled && !PumpTakeoverPolicy.shouldSelfTime(edge, true, b.clock.pumpSawMovement())) {
+                    // 补播没接管也要留痕：系统泵中途静默时画面会冻在某个 t，事后得能看出为什么没补。
+                    logThrottled(
+                        "aod-selftime-skip",
+                        "不接管 edge=$edge stalled=$stalled saw=${b.clock.pumpSawMovement()} " +
+                            "src=${b.clock.state().source} t=${"%.3f".format(b.clock.state().t)}",
+                    )
+                    return@postDelayed
+                }
+                logThrottled(
+                    "aod-selftime-take",
+                    "接管 edge=$edge stalled=$stalled saw=${b.clock.pumpSawMovement()} " +
+                        "src=${b.clock.state().source} t=${"%.3f".format(b.clock.state().t)}",
+                )
                 try {
                     com.coloros16.liquidglass.hook.aod.AodStageHook.playSystemEdge(edge)
                 } catch (t: Throwable) {
@@ -495,6 +534,8 @@ object AodHandoffHook {
 
     private fun recordStart(info: Any?) {
         startHits.incrementAndGet()
+        // 新实例开账：上一条边收尾后的迟到帧不再代表当前状态
+        instanceGuard.onStart()
         if (info != null) {
             fromGetter?.let { m -> safeEnumName(m, info)?.let { lastFrom = it } }
             toGetter?.let { m -> safeEnumName(m, info)?.let { lastTo = it } }
@@ -509,7 +550,7 @@ object AodHandoffHook {
         if (currentEdge != edge) {
             currentEdge = edge
             if (edge != null) {
-                logThrottled("aod-edge", "edge=$edge from=$lastFrom to=$lastTo${fallbackTag()}")
+                logThrottled("aod-edge-${edge.name}", "edge=$edge from=$lastFrom to=$lastTo${fallbackTag()}")
             } else {
                 if (SceneStateMapper.isSameScene(lastFrom, lastTo)) {
                     logThrottled(
@@ -526,18 +567,66 @@ object AodHandoffHook {
                 }
             }
             notifyStageEdge(edge)
+            // 系统宣告起播即刻把新边写进求值桥。只等后续 emit 才喂会让桥停在上一条边，
+            // 换态那几十毫秒按旧边末帧渲染——实测点亮/熄灭各闪一帧（熄屏时还叠着旧的整屏淡出）。
+            if (edge != null) {
+                handBridgeStart(edge)
+                // 起播就顺带挂一次补播哨兵：系统宣告后中途静默（实测熄屏换边后冻 200ms）也能续上。
+                armSelfTimedWatch()
+            }
         }
+    }
+
+    private var lastStallRescueAt = 0L
+
+    /**
+     * 系统泵中途停写的补播请求：由帧回调在边内触发。
+     *
+     * 只挂单次延迟哨兵，200ms 冷却防每帧重挂；不是定时轮询。
+     */
+    fun requestStallRescue(edge: TransitionEdge?) {
+        if (edge == null) return
+        val now = SystemClock.uptimeMillis()
+        if (lastStallRescueAt != 0L && now - lastStallRescueAt < STALL_RESCUE_COOLDOWN_MS) return
+        lastStallRescueAt = now
+        armSelfTimedWatch()
+    }
+
+    /** 起播交接：桥还停在上一条边时，用新边 t=0 占位，随后的系统进度再覆盖。 */
+    private fun handBridgeStart(edge: TransitionEdge) {
+        if (!refreshGate()) return
+        if (com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.gateOpen()) return
+        val b = bridge ?: return
+        val prev = b.clock.state().edge
+        if (prev == edge) return
+        runCatching { b.onSystemProgress(edge, 0f) }
+            .onSuccess {
+                logThrottled(
+                    "aod-bridge-start",
+                    "起播交接 edge=${edge.name} from=${prev?.name} t=0.000",
+                )
+            }
+            .onFailure { logThrottled("aod-bridge-start-err", it.javaClass.simpleName) }
     }
 
     private fun recordUpdate(id: Any?, raw: Any?, st: Any?) {
         updateHits.incrementAndGet()
+        val stateName = st?.toString() ?: "?"
+        // 实例已收尾：迟到进度不得改写状态或喂桥，否则旧边会把已落位画面重新拉回中途
+        if (instanceGuard.shouldDrop(stateName)) {
+            replayDrops.incrementAndGet()
+            logThrottled("aod-replay-drop", "过期 update 已阻断 state=$stateName edge=$currentEdge")
+            return
+        }
         lastUuid = (id as? UUID)?.toString()?.take(8) ?: "?"
         lastProgress = normalizeProgress(raw as? Float ?: Float.NaN)
-        lastState = st?.toString() ?: "?"
+        lastState = stateName
         if (!guard.stillCurrent(lastStartToken)) {
+            // 代次跨越只记数，理由同 recordEmit
             replayDrops.incrementAndGet()
         }
         feedBridge()
+        instanceGuard.onState(stateName)
     }
 
     private fun resolveEdge(): TransitionEdge? {
@@ -610,13 +699,17 @@ object AodHandoffHook {
     private fun noteSupersede(bridge: TransitionBridge, edge: TransitionEdge) {
         val st = bridge.clock.state()
         val old = st.edge ?: return
-        if (!st.playing || old == edge) return
+        if (old == edge) return
+        // 重叠边：旧边未播完时系统直接改发另一条到同一终态（实测桌面熄屏中途由 HOME_TO_AOD 改发
+        // LOCK_TO_AOD，首帧 t 已在中段），画面从 home 面瞬切锁屏面。留痕区分后继边与误判边。
+        val sameTarget = old.to == edge.to
+        if (!st.playing && !sameTarget) return
         Lg.i(
             TAG,
             String.format(
                 Locale.US,
-                "aod-edge-supersede old=%s tOld=%.3f src=%s new=%s",
-                old, st.t, st.source, edge,
+                "aod-edge-supersede old=%s tOld=%.3f src=%s new=%s tNew=%.3f sameTarget=%b playing=%b",
+                old, st.t, st.source, edge, lastProgress, sameTarget, st.playing,
             ),
         )
     }

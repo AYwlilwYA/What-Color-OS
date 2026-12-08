@@ -34,6 +34,48 @@ class EffectVisibilityContractTest {
     }
 
     @Test
+    fun fullAodWallpaperKeepsEffectAtOfficialOpacity() {
+        assertEquals(
+            EffectOverlayPolicy.AOD_WALLPAPER_VISIBILITY,
+            EffectOverlayPolicy.visibilityOf(SceneState.AOD, aodWallpaper = true),
+            0.0001f,
+        )
+        assertEquals(0.87f, EffectOverlayPolicy.AOD_WALLPAPER_VISIBILITY, 0.0001f)
+        assertEquals(1f, EffectOverlayPolicy.visibilityOf(SceneState.LOCK, aodWallpaper = true), 0.0001f)
+        assertEquals(
+            EffectOverlayPolicy.AOD_WALLPAPER_VISIBILITY,
+            EffectOverlayPolicy.visibilityAt(SceneState.AOD, null, 0.5f, aodWallpaper = true),
+            0.0001f,
+        )
+        assertEquals(
+            EffectOverlayPolicy.AOD_WALLPAPER_VISIBILITY,
+            EffectOverlayPolicy.visibilityAt(SceneState.AOD, TransitionEdge.AOD_TO_LOCK, 0f, aodWallpaper = true),
+            0.0001f,
+        )
+        assertEquals(
+            0f,
+            EffectOverlayPolicy.visibilityAt(SceneState.AOD, TransitionEdge.AOD_TO_LOCK, 0f),
+            0.0001f,
+        )
+    }
+
+    /** 全景息屏只认魅族玻璃族；预览必须用压暗底图，否则玻璃帧会盖掉暗底。 */
+    @Test
+    fun fullAodGlassPreviewUsesDimmedBase() {
+        val pv = java.io.File(
+            "src/main/kotlin/com/coloros16/liquidglass/ui/aod/AodPreviewView.kt",
+        ).readText()
+        assertTrue(pv.contains("private fun aodGlassWallpaper(state: SceneState)"))
+        assertTrue(pv.contains("style.form == AodForm.FULL"))
+        assertTrue(pv.contains("MeizuGlassRenderer.kindOf(lockWallpaperEffect) != null"))
+        assertTrue(pv.contains("requestEffectLayer(backdrop, w, h, aod)"))
+        assertTrue(pv.contains("aodWallpaper = aod"))
+        assertTrue(pv.contains("if (aod) dimCopy(base, SystemSceneMotion.DIM_AOD)"))
+        assertTrue(pv.contains("aod = aod"))
+        assertTrue(pv.contains("|aod=\${if (aod) 1 else 0}"))
+    }
+
+    @Test
     fun nullEdgeFallsBackToStaticValue() {
         for (state in SceneState.entries) {
             for (t in samples) {

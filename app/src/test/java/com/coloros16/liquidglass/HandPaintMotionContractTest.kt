@@ -121,6 +121,17 @@ class HandPaintMotionContractTest {
         }
     }
 
+    /** 奇数份数基角带半档（厂商实测 N=5 ⇒ 36°）；偶数份数八款要求基角 0；单份不偏移。 */
+    @Test
+    fun copyAngleCarriesHalfStepOnlyForOddRepeats() {
+        val five = silk(rot = 5)
+        assertEquals(36f, HandPaintMotion.copyAngleDeg(five, 0), 0.0001f)
+        assertEquals(108f, HandPaintMotion.copyAngleDeg(five, 1), 0.0001f)
+        assertEquals(0f, HandPaintMotion.copyAngleDeg(silk(rot = 6), 0), 0.0001f)
+        assertEquals(0f, HandPaintMotion.copyAngleDeg(silk(rot = 4), 0), 0.0001f)
+        assertEquals(0f, HandPaintMotion.copyAngleDeg(silk(rot = 1), 0), 0.0001f)
+    }
+
     @Test
     fun copyAngleHandlesNonPositiveRotate() {
         assertEquals(0f, HandPaintMotion.copyAngleDeg(silk(rot = 0), 0), 0.0001f)

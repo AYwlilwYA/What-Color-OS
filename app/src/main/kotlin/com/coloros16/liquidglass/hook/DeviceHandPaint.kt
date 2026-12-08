@@ -1,6 +1,7 @@
 package com.coloros16.liquidglass.hook
 
 import com.coloros16.liquidglass.engine.HandPaintFormat
+import com.coloros16.liquidglass.engine.HandPaintMirror
 import com.coloros16.liquidglass.engine.HandPaintSilk
 import com.coloros16.liquidglass.engine.HandPaintSource
 import com.coloros16.liquidglass.log.Lg
@@ -27,6 +28,11 @@ object DeviceHandPaint {
 
     @Volatile private var packPath: String? = null
 
+    /** 设备当前款的快照标识（路径 + 长度 + 修改时刻），换画或换款即失效。 */
+    @Volatile private var deviceKey: String? = null
+
+    @Volatile private var deviceSilks: List<HandPaintSilk>? = null
+
     /**
      * 取某款的全量丝线；[cacheDir] 用于存放解出的外层包。
      *
@@ -50,6 +56,41 @@ object DeviceHandPaint {
                 TAG,
                 "handpaint-ready style=$id silks=${silks.size} points=${silks.sumOf { it.points.size }} " +
                     "center=${silks[0].centerX} copies=${silks.sumOf { com.coloros16.liquidglass.engine.HandPaintMotion.copiesOf(it) }}",
+            )
+            return silks
+        }
+    }
+
+    /**
+     * 取设备当前正在用的手绘：宿主进程自持的镜像里就是厂商刚应用的那一份。
+     *
+     * 镜像判不出当前是手绘时返回 null，由调用方回退预置款，避免拿旧画冒充。
+     */
+    fun obtainDevice(): List<HandPaintSilk>? {
+        val pick = HandPaintSource.MIRROR_ROOT_PATHS.asSequence()
+            .map(::File)
+            .mapNotNull { runCatching { HandPaintMirror.pick(it) }.getOrNull() }
+            .firstOrNull()
+        if (pick == null) {
+            Lg.i(TAG, "handpaint-device-miss 镜像里没有当前手绘")
+            return null
+        }
+        val json = pick.json
+        val key = "${json.absolutePath}:${json.length()}:${json.lastModified()}"
+        if (key == deviceKey) return deviceSilks
+        synchronized(this) {
+            if (key == deviceKey) return deviceSilks
+            val silks = runCatching {
+                HandPaintFormat.parse(json.readText()).silks.takeIf { it.isNotEmpty() }
+            }.onFailure {
+                Lg.i(TAG, "handpaint-device-fail index=${pick.index} ${it.javaClass.simpleName}")
+            }.getOrNull() ?: return null
+            deviceKey = key
+            deviceSilks = silks
+            Lg.i(
+                TAG,
+                "handpaint-device-ready index=${pick.index} silks=${silks.size} " +
+                    "points=${silks.sumOf { it.points.size }} src=${json.absolutePath}",
             )
             return silks
         }
@@ -128,6 +169,8 @@ object DeviceHandPaint {
             cachedStyle = -1
             cached = null
             packPath = null
+            deviceKey = null
+            deviceSilks = null
         }
     }
 }

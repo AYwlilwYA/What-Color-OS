@@ -32,6 +32,9 @@ object DeviceClockFont {
 
     private val variants = HashMap<Int, Typeface>()
 
+    /** 指定 asset 的字重实例，键为 `asset#wght`。 */
+    private val named = HashMap<String, Typeface>()
+
     /**
      * 取设备时钟字型；[cacheDir] 用于存放从 APK 解出的字体文件。
      *
@@ -70,6 +73,40 @@ object DeviceClockFont {
         }
     }
 
+    /**
+     * 按 asset 名取指定字重的设备字型。
+     *
+     * 官方息屏各视图各自指定字体（时间走 ClockPGX/GX，正文走 SysSans），
+     * 故不能只认首个候选；[asset] 是 APK 内 asset 名（可带目录前缀）。
+     */
+    fun obtain(cacheDir: File?, asset: String, weight: Int): Typeface? {
+        if (asset.isBlank()) return obtain(cacheDir)
+        val key = "$asset#$weight"
+        synchronized(this) { named[key]?.let { return it } }
+        for (candidate in ClockFontCandidates.all()) {
+            if (!candidate.path.endsWith(asset)) continue
+            val file = runCatching { locate(candidate, cacheDir) }.getOrNull() ?: continue
+            val face = buildVariant(file, weight) ?: continue
+            synchronized(this) {
+                if (named.size >= MAX_VARIANTS) named.clear()
+                named[key] = face
+            }
+            Lg.i(TAG, "device-font-named asset=${asset.substringAfterLast('/')} wght=$weight")
+            return face
+        }
+        Lg.i(TAG, "device-font-named-miss asset=$asset")
+        return obtain(cacheDir)
+    }
+
+    /** 可变字型按 wght 轴出实例；建实例失败返回 null。 */
+    private fun buildVariant(file: File, weight: Int): Typeface? = runCatching {
+        if (weight > 0) {
+            Typeface.Builder(file).setFontVariationSettings("'wght' $weight").build()
+        } else {
+            Typeface.createFromFile(file)
+        }
+    }.getOrNull()
+
     /** 已解析的字体文件；首次调用会触发候选解析。 */
     private fun resolveSource(cacheDir: File?): File? {
         obtain(cacheDir)
@@ -80,9 +117,11 @@ object DeviceClockFont {
         for (candidate in ClockFontCandidates.all()) {
             if (!ClockFontCandidates.usable(candidate)) continue
             val file = runCatching { locate(candidate, cacheDir) }.getOrNull() ?: continue
-            val face = runCatching { Typeface.createFromFile(file) }.getOrNull() ?: continue
+            // 原版布局默认 textWidget=330；可变字型的默认实例是 550，必须按 330 出实例。
+            val face = buildVariant(file, ClockFontCandidates.DEFAULT_WEIGHT)
+                ?: runCatching { Typeface.createFromFile(file) }.getOrNull() ?: continue
             source = file
-            Lg.i(TAG, "device-font-ready src=${candidate.path}")
+            Lg.i(TAG, "device-font-ready src=${candidate.path} wght=${ClockFontCandidates.DEFAULT_WEIGHT}")
             return face
         }
         Lg.i(TAG, "device-font-miss: 设备无可用时钟字型，退系统族")
@@ -130,6 +169,7 @@ object DeviceClockFont {
             source = null
             resolved = false
             variants.clear()
+            named.clear()
         }
     }
 }

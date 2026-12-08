@@ -29,11 +29,23 @@ object ClockFontCandidates {
         "/system/priv-app/Aod/Aod.apk",
     )
 
-    /** 时钟专用字型在息屏应用内的 asset 名：等宽档在前，比例档在后。 */
+    /**
+     * 时钟专用字型在息屏应用内的 asset 名：比例档在前，等宽档在后。
+     *
+     * 原版 `TimeView` 按排向选字型——横排取 ClockPGX、竖排取 ClockGX；
+     * 本模块时钟一律横排，故比例档优先。
+     */
     val CLOCK_ASSETS: List<String> = listOf(
-        "assets/OPlusSans2.0_ClockGX.ttf",
         "assets/OPlusSans2.0_ClockPGX.ttf",
+        "assets/OPlusSans2.0_ClockGX.ttf",
     )
+
+    /**
+     * 默认时钟字重：原版布局 `TimeView textWidget="330"` 是绝大多数款的值。
+     *
+     * 该字型是可变字型（wght 100..1000，默认 550），直接取默认实例会偏粗偏宽。
+     */
+    const val DEFAULT_WEIGHT = 330
 
     /** 设备细体字库候选（绝对路径）。 */
     val DEVICE_THIN_FILES: List<String> = listOf(

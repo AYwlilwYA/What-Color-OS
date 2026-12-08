@@ -92,7 +92,7 @@ class AodIdleRedrawContractTest {
     @Test
     fun settledStaticFrameIsNotReapplied() {
         val fn = hookFn("if (edge == null || !params.active) {", "val running = clockTails[layer]")
-        val hit = "if (settledLayers[layer] == SettledKey(null, staticState(layer))) return false"
+        val hit = "if (settledLayers[layer] == settledKey(null, staticState(layer))) return false"
         assertTrue(
             "无边静止态必须按「边 + 面」记账，命中即跳过整帧",
             fn.contains(hit),
@@ -131,7 +131,7 @@ class AodIdleRedrawContractTest {
         )
         assertTrue(
             "收尾后同一条边不许再重铺",
-            fn.contains("if (settledLayers[layer] == SettledKey(edge, staticState(layer))) return false"),
+            fn.contains("if (settledLayers[layer] == settledKey(edge, staticState(layer))) return false"),
         )
         assertTrue(
             "回到播放路径必须清掉收尾记账",
@@ -162,11 +162,13 @@ class AodIdleRedrawContractTest {
     @Test
     fun settleLedgerKeyCarriesSurface() {
         assertTrue(
-            "落位账本键必须是「边 + 面」二元组",
-            hook.contains("private data class SettledKey(val edge: TransitionEdge?, val surface: SceneState)"),
+            "落位账本键必须含边、面与效果槽",
+            hook.contains("private data class SettledKey(") &&
+                hook.contains("val surface: SceneState,") &&
+                hook.contains("val effect: String,"),
         )
         val fn = hookFn("private fun pump(", "private fun applyStatic(")
-        val keyed = Regex("SettledKey\\((?:null|edge), staticState\\(layer\\)\\)").findAll(fn).count()
+        val keyed = Regex("settledKey\\((?:null|edge), staticState\\(layer\\)\\)").findAll(fn).count()
         assertTrue("三处落位各要有比较 + 记账，至少 3 处带面，实际 $keyed", keyed >= 3)
         assertFalse("不许退回只比边的旧写法", Regex("settledLayers\\[layer\\] == edge\\b").containsMatchIn(fn))
         assertFalse(
@@ -232,7 +234,7 @@ class AodIdleRedrawContractTest {
         assertTrue("自播仍用样式时长", fn.contains("playEdgeMs"))
 
         val pump = hookFn("private fun pump(", "private fun applyStatic(")
-        val sampleAt = pump.indexOf("SystemSceneMotion.sample(edge, params.t, sceneLayers, edgeMs = edgeMs)")
+        val sampleAt = pump.indexOf("SystemSceneMotion.sample(edge, params.t, sceneLayers, edgeMs = edgeMs")
         val patchAt = pump.indexOf("applyLockExitElapsed(edge, elapsedNow)")
         assertTrue("退场覆盖必须在求值之后（否则被 sample 复位）", sampleAt >= 0 && patchAt > sampleAt)
 

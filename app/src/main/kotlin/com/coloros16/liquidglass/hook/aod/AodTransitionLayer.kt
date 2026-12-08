@@ -22,6 +22,10 @@ import android.text.format.DateFormat
 import android.view.View
 import com.coloros16.liquidglass.engine.edit.ClockLayout
 import com.coloros16.liquidglass.engine.edit.ClockText
+import com.coloros16.liquidglass.config.ElementOffsetStore
+import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.engine.AodClockEntry
+import com.coloros16.liquidglass.engine.AodDrift
 import com.coloros16.liquidglass.engine.AodInfoRow
 import com.coloros16.liquidglass.ui.aod.ClockGlass
 import com.coloros16.liquidglass.ui.aod.ClockGlassShader
@@ -34,6 +38,7 @@ import com.coloros16.liquidglass.engine.effect.DepthParallaxMotion
 import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.ExitFadeState
 import com.coloros16.liquidglass.engine.FeatherPainter
+import com.coloros16.liquidglass.engine.ClockLayoutBridge
 import com.coloros16.liquidglass.engine.ClockPerspective
 import com.coloros16.liquidglass.engine.MaskGeometry
 import com.coloros16.liquidglass.engine.MaskShape
@@ -48,6 +53,7 @@ import com.coloros16.liquidglass.engine.WorldDrawPolicy
 import com.coloros16.liquidglass.engine.WorldMaskPolicy
 import com.coloros16.liquidglass.engine.from
 import com.coloros16.liquidglass.engine.to
+import com.coloros16.liquidglass.hook.WallpaperEffectHook
 import com.coloros16.liquidglass.log.Lg
 import com.coloros16.liquidglass.ui.aod.AodSceneSpec
 import io.github.libxposed.api.XposedInterface
@@ -71,6 +77,11 @@ class AodTransitionLayer(context: Context) : View(context) {
     private var active = false
     private var effectId: String? = null
     private var effectSpecialId: String? = null
+    private var effectSpecialArea: String = com.coloros16.liquidglass.engine.effect.EffectSettings.AREA_AUTO
+
+    /** 液态折射档：进效果层键，换档才重建。 */
+    private var effectRefraction: Int =
+        com.coloros16.liquidglass.engine.effect.LiquidEffectMath.DEFAULT_REFRACTION_GEAR
     private var effectIntensity = 1f
     private var effectWallIntensity = 1f
     private var effectWallBlur = 0f
@@ -78,7 +89,22 @@ class AodTransitionLayer(context: Context) : View(context) {
     private var effectRasterB: android.graphics.Bitmap? = null
     private var effectZoom = 1f
     private var effectAlpha = 0f
+    /** 全景息屏：效果按息屏档渲染（玻璃线宽/偏移取 AOD 真值）。 */
+    private var effectAod = false
+    /**
+     * 本层上次精确命中时画出去的效果层、身份键与纹理密度。
+     *
+     * 全局槽位被别的面按另一档缩放重建时，本层仍按自己这档兜住；
+     * 只有密度相同才复用，避免把错档纹理长期钉在屏上。
+     */
+    private var effectLastDrawn: android.graphics.Bitmap? = null
+    private var effectLastDrawnTag = ""
+    private var effectLastDrawnPz = 0
     private val effectPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    /** 锁屏跟随桌面：引擎保留原图，锁屏面由本层叠加引擎已构建的效果帧。 */
+    private var sharedWallpaper = false
+    private var sharedFrameLoggedAt = 0L
     private var frameRevealLoggedAt = 0L
     private var worldMaskLoggedAt = 0L
     private var effectFitLoggedAt = 0L
@@ -100,6 +126,9 @@ class AodTransitionLayer(context: Context) : View(context) {
     private var maskSplitLoggedAt = 0L
     private var maskSplitKey = ""
 
+    /** 静止态手绘重放续帧请求：挂载方注入，播完由静止帧回调自行撤。 */
+    var stillReplayWake: ((AodTransitionLayer) -> Unit)? = null
+
     private var worldSpec: AodSceneSpec? = null
     private var worldState = SceneState.AOD
     private var worldEdge: TransitionEdge? = null
@@ -117,6 +146,8 @@ class AodTransitionLayer(context: Context) : View(context) {
     private var worldMoonLockIndex = 0
     private var worldMoonHomeIndex = 0
     private var worldUseSystemWallpaper = true
+    /** 全景息屏：无场景契约时仍画「锁屏壁纸 × 压暗」底图。 */
+    private var worldFullWallpaper = false
     private var worldFramePair = false
     private var worldCropX = 0.5f
     private var worldCropY = 0.5f
@@ -139,6 +170,8 @@ class AodTransitionLayer(context: Context) : View(context) {
     /** 个性文字款的息屏问候语：预览与真机同一句，只在息屏面出。 */
     private var greeting = false
     private var greetingLoggedAt = 0L
+    private var greetingOffsetCache: Triple<String, Long, com.coloros16.liquidglass.engine.edit.ElementOffset>? = null
+    private var greetingOffsetAt = 0L
     private val greetingPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var infoBattery = true
     private var infoNotificationIcon = true
@@ -195,6 +228,14 @@ class AodTransitionLayer(context: Context) : View(context) {
     var surface: SceneState = SceneState.AOD
 
     /**
+     * 覆盖窗承载息屏→桌面：本层自铺黑底并随整层淡出。
+     *
+     * 桌面在息屏窗撤掉那刻就亮起来，不自铺黑底会先露桌面、再被整屏压暗盖一遍，
+     * 实测成一记压暗脉动。
+     */
+    var veilOverHome = false
+
+    /**
      * 换宿主期间的绘制面：息屏根被系统摘掉、层改挂到锁屏根后，
      * 新边还没起播，这段时间仍要按息屏面出像素，否则屏幕会空一段。
      */
@@ -229,26 +270,49 @@ class AodTransitionLayer(context: Context) : View(context) {
         rasterB: android.graphics.Bitmap? = null,
         wallIntensity: Float = intensity,
         wallBlur: Float = 0f,
+        specialArea: String = com.coloros16.liquidglass.engine.effect.EffectSettings.AREA_AUTO,
+        aod: Boolean = false,
+        refractionGear: Int = com.coloros16.liquidglass.engine.effect.LiquidEffectMath.DEFAULT_REFRACTION_GEAR,
     ) {
         val next = EffectOverlayPolicy.strengthFor(alpha)
-        if (effectId == id && effectSpecialId == specialId &&
+        if (effectId == id && effectSpecialId == specialId && effectSpecialArea == specialArea &&
+            effectRefraction == refractionGear &&
             effectIntensity == intensity && effectWallIntensity == wallIntensity &&
             effectWallBlur == wallBlur &&
             effectWall === wall && effectRasterB === rasterB &&
-            effectZoom == zoom && EffectOverlayPolicy.sameAlpha(effectAlpha, next)
+            effectZoom == zoom && effectAod == aod &&
+            EffectOverlayPolicy.sameAlpha(effectAlpha, next)
         ) return
+        if (id != effectId || specialId != effectSpecialId) {
+            effectLastDrawn = null
+            effectLastDrawnTag = ""
+            effectLastDrawnPz = 0
+        }
         effectId = id
         effectSpecialId = specialId
+        effectSpecialArea = specialArea
+        effectRefraction = refractionGear
         effectIntensity = intensity
         effectWallIntensity = wallIntensity
         effectWallBlur = wallBlur
         effectWall = wall
         effectRasterB = rasterB
         effectZoom = zoom
+        effectAod = aod
         effectAlpha = next
         if (specialId != EffectCatalog.LOCK_SP_DEPTH_3D) stopDepthSensor()
         invalidate()
     }
+
+    /** 共享壁纸叠加开关：开时锁屏静止面画引擎效果帧，边内与其它面照旧走世界/效果层。 */
+    fun bindSharedWallpaper(on: Boolean) {
+        if (sharedWallpaper == on) return
+        sharedWallpaper = on
+        invalidate()
+    }
+
+    /** 新效果帧到达时只重绘真正在消费它的层。 */
+    fun sharedWallpaperBound(): Boolean = sharedWallpaper
 
     /**
      * 世界层输入：样式契约 + 当前态/边/进度 + 息屏层透明度与自转角。
@@ -275,6 +339,7 @@ class AodTransitionLayer(context: Context) : View(context) {
         cropSize: Float = 1f,
         cropAngle: Float = 0f,
         greeting: Boolean = false,
+        fullWallpaper: Boolean = false,
     ) {
         // 同参重推不续帧：静止期宿主每次绘制都会重推一遍，值没变就不该再要一帧
         val changed = worldSpec !== spec || worldState != state || worldEdge != edge ||
@@ -285,7 +350,7 @@ class AodTransitionLayer(context: Context) : View(context) {
             worldUseSystemWallpaper != useSystemWallpaper || worldFramePair != framePair ||
             worldCropX != cropX || worldCropY != cropY ||
             worldCropSize != cropSize || worldCropAngle != cropAngle ||
-            this.greeting != greeting
+            this.greeting != greeting || worldFullWallpaper != fullWallpaper
         worldSpec = spec
         worldState = state
         worldEdge = edge
@@ -305,6 +370,7 @@ class AodTransitionLayer(context: Context) : View(context) {
         worldCropSize = cropSize
         worldCropAngle = cropAngle
         this.greeting = greeting
+        worldFullWallpaper = fullWallpaper
         if (changed) invalidate()
     }
 
@@ -324,12 +390,13 @@ class AodTransitionLayer(context: Context) : View(context) {
         // 只有真撤掉了东西才要一帧：清空态的重复撤离不该续帧
         val had = params != null || active || dim != 0f || effectId != null ||
             effectAlpha != 0f || worldSpec != null || worldDrawn || effectDrawnInWorld ||
-            selfClock != null || greeting
+            selfClock != null || greeting || sharedWallpaper
         params = null
         active = false
         dim = 0f
         effectId = null
         effectAlpha = 0f
+        sharedWallpaper = false
         heldSurface = null
         heldEdge = null
         worldSpec = null
@@ -339,8 +406,15 @@ class AodTransitionLayer(context: Context) : View(context) {
         worldApi = null
         worldFramePair = false
         contentAlpha = 1f
+        veilOverHome = false
         selfClock = null
         greeting = false
+        lockLayoutCenterY = Float.NaN
+        lockLayoutScale = Float.NaN
+        aodStartX = Float.NaN
+        aodStartY = Float.NaN
+        aodStartScale = Float.NaN
+        ClockLayoutBridge.clear()
         if (had) invalidate()
     }
 
@@ -352,11 +426,31 @@ class AodTransitionLayer(context: Context) : View(context) {
     fun bindSelfClock(clock: SelfDrawnClock?) {
         val changed = clock == null && selfClock != null || clock != null && clock.differs(selfClock)
         selfClock = clock
+        if (clock == null) {
+            lockLayoutCenterY = Float.NaN
+            lockLayoutScale = Float.NaN
+            aodStartX = Float.NaN
+            aodStartY = Float.NaN
+            aodStartScale = Float.NaN
+            ClockLayoutBridge.clear()
+        }
         if (changed) invalidate()
     }
 
     /** 自绘钟是否在场：系统锁屏钟的压制守卫按它判断，撤钟当帧就要放行。 */
     val selfClockBound: Boolean get() = selfClock != null
+
+    /** 当前绑定的自绘钟：上下文瞬时不可用时原样沿用，避免钟整颗消失。 */
+    val boundSelfClock: SelfDrawnClock? get() = selfClock
+
+    /**
+     * 本层当前是否会画出像素：世界层、自绘钟、问候语、共享壁纸、效果任一在。
+     *
+     * 息屏根复位守卫据此决定要不要重压——只认自绘钟会漏掉「世界层在画但没有钟」的时刻。
+     */
+    val paintsPixels: Boolean
+        get() = worldSpec != null || worldDrawn || selfClock != null || greeting ||
+            sharedWallpaper || effectId != null
 
     /** 锁屏通知区顶部（本层画布坐标）：自绘时钟底边不得越过，否则压住通知。 */
     private var notifSafeTopPx = 0f
@@ -368,6 +462,38 @@ class AodTransitionLayer(context: Context) : View(context) {
         notifSafeTopPx = next
         invalidate()
     }
+
+    /** 锁屏终态锚点（屏幕归一化 y 与字号比例）：边内按它发布底边，静止帧仍用真实姿态。 */
+    private var lockLayoutCenterY = Float.NaN
+    private var lockLayoutScale = Float.NaN
+
+    /** 边起点锚点（人像款息屏官方位）：边内从静止位起跑，首帧不得横跳。 */
+    private var aodStartX = Float.NaN
+    private var aodStartY = Float.NaN
+    private var aodStartScale = Float.NaN
+
+    /** 绑定锁屏终态几何；NaN 表示不启用（交回逐帧姿态）。 */
+    fun bindLockLayoutAnchor(centerY: Float, scale: Float) {
+        if (sameFloat(centerY, lockLayoutCenterY) && sameFloat(scale, lockLayoutScale)) return
+        lockLayoutCenterY = centerY
+        lockLayoutScale = scale
+        invalidate()
+    }
+
+    /** 绑定边起点几何；NaN 表示不启用（按姿态绘制）。 */
+    fun bindAodStartAnchor(centerX: Float, centerY: Float, scale: Float) {
+        if (sameFloat(centerX, aodStartX) && sameFloat(centerY, aodStartY) &&
+            sameFloat(scale, aodStartScale)
+        ) {
+            return
+        }
+        aodStartX = centerX
+        aodStartY = centerY
+        aodStartScale = scale
+        invalidate()
+    }
+
+    private fun sameFloat(a: Float, b: Float): Boolean = a == b || a.isNaN() && b.isNaN()
 
     /** 分钟文案按需重算：同一分钟内多帧共用；分钟换了才重排。 */
     private fun tickClockText() {
@@ -387,28 +513,51 @@ class AodTransitionLayer(context: Context) : View(context) {
         tickClockText()
         val fontPx = ClockLayout.fontPx(w, h, clock.scale)
         if (fontPx <= 0f) return
-        val portraitTopLeft =
-            worldSpec?.portrait == true && worldEdge == null && worldState == SceneState.AOD
-        val cx: Float
+        val portraitStyle = worldSpec?.portrait == true
+        val portraitTopLeft = portraitStyle && worldEdge == null && worldState == SceneState.AOD
+        var cx: Float
         var cy: Float
         if (portraitTopLeft) {
-            val measured = ClockGlyphPainter.measureTime(
-                measurePaint, fontPx, selfClockTime, clock.timeTypeface,
-                clock.letterSpacing, clock.stretchX,
-            )
-            val center = PortraitSource.clockCenterPx(
-                context.resources.displayMetrics.density, measured[0], measured[1],
-            )
+            val center = portraitClockCenter(fontPx, clock)
             cx = center[0]
             cy = center[1]
         } else {
             cx = clock.centerX * w
             cy = clock.centerY * h
         }
+        // 人像款边内起点接息屏官方位：静止帧按实际字形量取居中，首帧不得横跳
+        val edge = worldEdge
+        if (!portraitTopLeft && portraitStyle && edge != null && edge.from == SceneState.AOD &&
+            !aodStartX.isNaN()
+        ) {
+            val aodFont = ClockLayout.fontPx(w, h, aodStartScale)
+            if (aodFont > 0f) {
+                val start = portraitClockCenter(aodFont, clock)
+                val keep = 1f - SystemSceneMotion.clockCurve(edge).map(worldT.coerceIn(0f, 1f))
+                cx += (start[0] - aodStartX * w) * keep
+                cy += (start[1] - aodStartY * h) * keep
+            }
+        }
         // 锁屏静止帧：时钟块底边压到通知区顶部以上，避免自绘钟盖住通知。
         if (surface == SceneState.LOCK && worldEdge == null && notifSafeTopPx > 0f) {
             val blockBottom = cy + fontPx * CLOCK_BLOCK_HALF_RATIO
             if (blockBottom > notifSafeTopPx) cy -= blockBottom - notifSafeTopPx
+        }
+        // 发布本帧真实几何：锁屏布局 hook 用它替换系统时钟底边，通知/小组件/岛按原生规则跟随。
+        val halfBlock = fontPx * CLOCK_BLOCK_HALF_RATIO
+        val lockAnchorY = lockLayoutCenterY
+        val lockAnchorFont = if (surface == SceneState.LOCK && worldEdge != null && !lockAnchorY.isNaN()) {
+            ClockLayout.fontPx(w, h, lockLayoutScale)
+        } else {
+            0f
+        }
+        if (lockAnchorFont > 0f) {
+            // 边内按锁屏终态几何发布：唤醒首个布局不再拿到息屏底边，通知排布不随逐帧姿态漂移
+            val lockHalf = lockAnchorFont * CLOCK_BLOCK_HALF_RATIO
+            val lockCy = lockAnchorY * h
+            ClockLayoutBridge.publish(lockCy - lockHalf, lockCy + lockHalf, true)
+        } else {
+            ClockLayoutBridge.publish(cy - halfBlock, cy + halfBlock, surface == SceneState.LOCK)
         }
         val layer = if (a < 0.999f) canvas.saveLayerAlpha(0f, 0f, w, h, (a * 255f).toInt()) else -1
         val rotated = if (clock.rotationDeg != 0f) {
@@ -427,10 +576,22 @@ class AodTransitionLayer(context: Context) : View(context) {
             clock.stretchX, clock.stretchY, infoLine, infoIcon, sceneCapsule,
             ClockPerspective.Tilt(clock.tiltX, clock.tiltY, clock.perspective),
             glass = glassOf(clock, fontPx, w, h),
+            handPaint = clock.handPaint,
         )
         if (rotated >= 0) canvas.restoreToCount(rotated)
         if (layer >= 0) canvas.restoreToCount(layer)
         logSelfClock(fontPx, cx, cy, a)
+    }
+
+    /** 人像款时钟中心：官方左上布局按实际字形量取居中。 */
+    private fun portraitClockCenter(fontPx: Float, clock: SelfDrawnClock): FloatArray {
+        val measured = ClockGlyphPainter.measureTime(
+            measurePaint, fontPx, selfClockTime, clock.timeTypeface,
+            clock.letterSpacing, clock.stretchX,
+        )
+        return PortraitSource.clockCenterPx(
+            context.resources.displayMetrics.density, measured[0], measured[1],
+        )
     }
 
     /**
@@ -451,15 +612,52 @@ class AodTransitionLayer(context: Context) : View(context) {
             (0.78f * 255f).toInt(),
             Color.red(accent), Color.green(accent), Color.blue(accent),
         )
-        canvas.drawText(GREETING_TEXT, w / 2f, h * 0.34f, greetingPaint)
-        val now = android.os.SystemClock.uptimeMillis()
+        // 防烧屏：问候语随息屏面一起纵向漂移，权重与挂机钟同源，边首尾不跳。
+        val now = SystemClock.uptimeMillis()
+        val drift = AodDrift.offsetY(now) * AodClockEntry.weightOf(worldEdge, worldT, worldState)
+        // 局部编辑器写入的「文字」偏移：只叠在基位上，编辑态/非息屏面归零。
+        val offset = greetingElementOffset(now)
+        val cx = w / 2f + offset.dx * w
+        val cy = h * 0.34f + drift * h + offset.dy * h
+        canvas.drawText(GREETING_TEXT, cx, cy, greetingPaint)
         if (now - greetingLoggedAt < FRAME_REVEAL_LOG_MS) return
         greetingLoggedAt = now
         Lg.i(
             TAG,
-            "greeting-draw text=$GREETING_TEXT cx=${"%.0f".format(w / 2f)} cy=${"%.0f".format(h * 0.34f)} " +
+            "greeting-draw text=$GREETING_TEXT cx=${"%.0f".format(cx)} cy=${"%.0f".format(cy)} " +
+                "dy=${"%.4f".format(drift)} ox=${"%.4f".format(offset.dx)} " +
+                "oy=${"%.4f".format(offset.dy)} api=${worldApi != null} " +
                 "size=${"%.1f".format(greetingPaint.textSize)} face=$face",
         )
+    }
+
+    /** 问候语的元素偏移：按当前样式分键读，TTL 惰性缓存，跟时钟一样不吃跨进程逐帧读。 */
+    private fun greetingElementOffset(now: Long): com.coloros16.liquidglass.engine.edit.ElementOffset {
+        val zero = com.coloros16.liquidglass.engine.edit.ElementOffset.ZERO
+        val a = worldApi ?: return zero
+        val styleId = try {
+            Prefs.read(a).getString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)
+                ?: Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
+        } catch (t: Throwable) {
+            Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
+        }
+        val cached = greetingOffsetCache
+        if (cached != null && cached.first == styleId && now - greetingOffsetAt < 500L) {
+            return cached.third
+        }
+        val off = try {
+            ElementOffsetStore.read(
+                Prefs.read(a),
+                com.coloros16.liquidglass.engine.edit.EditSurface.AOD,
+                styleId,
+                com.coloros16.liquidglass.engine.edit.ElementLayout.TEXT,
+            )
+        } catch (t: Throwable) {
+            zero
+        }
+        greetingOffsetCache = Triple(styleId, now, off)
+        greetingOffsetAt = now
+        return off
     }
 
     /**
@@ -545,10 +743,24 @@ class AodTransitionLayer(context: Context) : View(context) {
         if (now - selfClockLoggedAt < 2000L) return
         selfClockLoggedAt = now
         val glass = selfClock?.glassBackdrop != null
+        // sy=本层在屏幕上的 y：与层内 cy 一起，才能分辨「层被宿主移动」与「画了别的钟」。
+        val loc = IntArray(2)
+        runCatching { getLocationOnScreen(loc) }
+        // 字型/拉伸实测：tw=该字型按本帧字号量出的文本宽，和实际占屏宽对不上就是变换在缩放。
+        val c = selfClock
+        val tf = c?.timeTypeface
+        val tw = if (c == null) 0f else Paint().apply {
+            textSize = fontPx
+            typeface = tf
+            letterSpacing = c.letterSpacing
+            textScaleX = if (c.stretchX > 0f) c.stretchX else 1f
+        }.measureText(selfClockTime)
         Lg.i(
             TAG,
             "self-clock font=${"%.1f".format(fontPx)} cx=${"%.1f".format(cx)} cy=${"%.1f".format(cy)} " +
-                "a=${"%.2f".format(alpha)} glass=$glass tint=${selfClock?.glassTint} " +
+                "sy=${loc[1]} a=${"%.2f".format(alpha)} glass=$glass tint=${c?.glassTint} " +
+                "tw=${"%.1f".format(tw)} sx=${"%.3f".format(c?.stretchX ?: 0f)} " +
+                "syt=${"%.3f".format(c?.stretchY ?: 0f)} ty=${"%.1f".format(c?.tiltY ?: 0f)} " +
                 "minute=$selfClockMinute text=$selfClockTime",
         )
     }
@@ -602,6 +814,9 @@ class AodTransitionLayer(context: Context) : View(context) {
                 Lg.i(TAG, "world gated off active=$active surface=$surface")
             }
             effectDrawnInWorld = false
+            if (sharedWallpaper && surface == SceneState.LOCK) {
+                drawSharedWallpaper(canvas, w, h)
+            }
             drawGreeting(canvas, w, h)
             drawSelfClock(canvas, w, h)
             drawSubject(canvas, w, h)
@@ -611,6 +826,12 @@ class AodTransitionLayer(context: Context) : View(context) {
             canvas.saveLayerAlpha(0f, 0f, w, h, (contentAlpha * 255f).toInt())
         } else {
             -1
+        }
+        // 黑底必须跟内容一起淡：铺在层外时整条边都是不透明黑，桌面被压黑再突然露出
+        if (veilOverHome) {
+            fill.style = Paint.Style.FILL
+            fill.color = android.graphics.Color.BLACK
+            canvas.drawRect(0f, 0f, w, h, fill)
         }
         drawContent(canvas, w, h)
         if (content >= 0) canvas.restoreToCount(content)
@@ -720,12 +941,25 @@ class AodTransitionLayer(context: Context) : View(context) {
      * 分支优先级 镜片 → 照片类 → 程序化天空；三者都不适用则返回 false 走遮罩+压暗路径。
      */
     private fun drawWorld(canvas: Canvas, w: Float, h: Float): Boolean {
+        if (worldFullWallpaper) {
+            // 先壁纸后压暗、玻璃叠在压暗之后：与 alive「壁纸先变暗、玻璃再叠」同序。
+            val base = AodWorldLayer.drawFullWallpaperBase(
+                canvas, w, h, dim, worldWallpaperScale,
+            )
+            paintEffectInsideWorld(canvas, w, h)
+            if (!worldDrawn) {
+                worldDrawn = true
+                Lg.i(TAG, "world branch drawn=true fullWallpaper base=$base state=$worldState")
+            }
+            return true
+        }
         val spec = worldSpec ?: return false
         val drawn = if (spec.moon) {
-            AodWorldLayer.drawMoon(
-                canvas, w, h, worldAodAlpha, dim,
+            AodWorldLayer.drawWallpaperOrMoon(
+                canvas, w, h, worldAodAlpha, dim, worldWallpaperScale,
                 state = worldState, edge = worldEdge, t = worldT,
                 lockIndex = worldMoonLockIndex, homeIndex = worldMoonHomeIndex,
+                onWallpaperReady = { postInvalidate() },
             )
         } else if (spec.portrait) {
             AodWorldLayer.drawPortrait(
@@ -759,7 +993,11 @@ class AodTransitionLayer(context: Context) : View(context) {
                 wallpaperScale = worldWallpaperScale,
                 useSystemWallpaper = worldUseSystemWallpaper,
                 onBackdrop = { paintEffectInsideWorld(canvas, w, h) },
-            ) { postInvalidate() }
+            ) {
+                postInvalidate()
+                // 静止态里重放刚起步时，系统侧没有任何帧在跑，必须请挂载方武装静止帧回调
+                if (worldState == SceneState.AOD && worldEdge == null) stillReplayWake?.invoke(this)
+            }
             SkyBranchPolicy.Branch.SKY -> drawSky(canvas, w, h, spec)
             SkyBranchPolicy.Branch.NONE -> false
         }
@@ -828,10 +1066,23 @@ class AodTransitionLayer(context: Context) : View(context) {
             logEffectSkip(where, "alpha=${"%.3f".format(effectAlpha)}")
             return
         }
-        val bitmap = AodEffectOverlay.peek(
+        val pz = EffectOverlayPolicy.patternZoom(effectZoom)
+        val pzKey = (pz * 1000f).toInt()
+        val tag = "$id|$effectSpecialId|${width}x$height"
+        val exact = AodEffectOverlay.peek(
             id, effectSpecialId, effectWallIntensity, effectWall, width, height, effectRasterB,
             specialIntensity = effectIntensity, wallBlur = effectWallBlur,
-        ) ?: run {
+            specialArea = effectSpecialArea, aod = effectAod,
+            patternZoom = pz, refractionGear = effectRefraction,
+        )
+        val local = exact ?: effectLastDrawn?.takeIf {
+            effectLastDrawnTag == tag && effectLastDrawnPz == pzKey && !it.isRecycled
+        }
+        val bitmap = local ?: AodEffectOverlay.peekSameEffect(
+            id, effectSpecialId, width, height,
+            patternZoom = pz,
+        )
+        if (bitmap == null) {
             logEffectSkip(where, "bitmap-not-ready id=$id")
             return
         }
@@ -843,18 +1094,62 @@ class AodTransitionLayer(context: Context) : View(context) {
         effectPaint.alpha = EffectOverlayPolicy.alphaByte(effectAlpha)
         rect.set(box[0], box[1], box[2], box[3])
         AodEffectOverlay.draw(canvas, bitmap, rect, effectPaint)
-        logEffectFit(w, h, box, where)
+        if (exact != null) {
+            effectLastDrawn = exact
+            effectLastDrawnTag = tag
+            effectLastDrawnPz = pzKey
+        }
+        val source = when {
+            exact != null -> "exact"
+            local != null -> "local"
+            else -> "fallback"
+        }
+        logEffectFit(w, h, box, where, source)
+    }
+
+    /**
+     * 共享壁纸的锁屏效果帧：帧由壁纸引擎按当前槽位构建，桌面侧仍画原图。
+     *
+     * 已发布帧不再回收，这里只读不持有生命周期；新帧由引擎回调触发重绘。
+     */
+    private fun drawSharedWallpaper(canvas: Canvas, w: Float, h: Float) {
+        if (!EffectOverlayPolicy.drawable(effectAlpha)) {
+            logSharedFrame("skip alpha=${"%.3f".format(effectAlpha)}")
+            return
+        }
+        val bitmap = WallpaperEffectHook.latestFrame() ?: run {
+            logSharedFrame("frame-not-ready")
+            return
+        }
+        val box = BackdropFit.coverRect(w, h, bitmap.width, bitmap.height, 1f) ?: run {
+            logSharedFrame("nofit ${bitmap.width}x${bitmap.height}")
+            return
+        }
+        effectPaint.alpha = EffectOverlayPolicy.alphaByte(effectAlpha)
+        rect.set(box[0], box[1], box[2], box[3])
+        AodEffectOverlay.draw(canvas, bitmap, rect, effectPaint)
+        logSharedFrame(
+            "draw ${bitmap.width}x${bitmap.height} a=${"%.3f".format(effectAlpha)} " +
+                "dst=${"%.1f".format(box[0])},${"%.1f".format(box[1])}",
+        )
+    }
+
+    private fun logSharedFrame(msg: String) {
+        val now = SystemClock.uptimeMillis()
+        if (now - sharedFrameLoggedAt < FRAME_REVEAL_LOG_MS) return
+        sharedFrameLoggedAt = now
+        Lg.i(TAG, "shared-wallpaper $msg")
     }
 
     /** 取景与可见度诊断：能看出效果层与壁纸底是否同框、这一帧叠了多少、插在哪一序位。 */
-    private fun logEffectFit(w: Float, h: Float, box: FloatArray, where: String) {
+    private fun logEffectFit(w: Float, h: Float, box: FloatArray, where: String, source: String) {
         val now = android.os.SystemClock.uptimeMillis()
         if (now - effectFitLoggedAt < FRAME_REVEAL_LOG_MS) return
         effectFitLoggedAt = now
         Lg.i(
             TAG,
             "effect-fit where=$where id=$effectId sp=$effectSpecialId zoom=${"%.3f".format(effectZoom)} a=${"%.3f".format(effectAlpha)} " +
-                "dst=${"%.1f".format(box[0])},${"%.1f".format(box[1])}," +
+                "src=$source dst=${"%.1f".format(box[0])},${"%.1f".format(box[1])}," +
                 "${"%.1f".format(box[2])},${"%.1f".format(box[3])} view=${"%.0f".format(w)}x${"%.0f".format(h)}",
         )
     }

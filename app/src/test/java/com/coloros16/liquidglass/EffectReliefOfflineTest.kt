@@ -64,7 +64,7 @@ class EffectReliefOfflineTest {
             val px = texel[i]
             val nx = (((px shr 16) and 0xFF) - 128) / 127f
             val ny = (((px shr 8) and 0xFF) - 128) / 127f
-            val hh = (px and 0xFF) / 255f
+            val hh = ((px ushr 24) and 0xFF) / 127.5f - 1f
             val facing = nx * lx + ny * ly
             val lum = (128f + facing * gain * 127f).toInt().coerceIn(0, 255)
             val alpha = (150f + hh * 90f).toInt().coerceIn(0, 255)
@@ -128,7 +128,7 @@ class EffectReliefOfflineTest {
             assertEquals(r, g)
             assertEquals(g, b)
             val a = px ushr 24
-            assertTrue("alpha 在 150..240", a in 150..240)
+            assertTrue("alpha 在 60..240", a in 60..240)
         }
     }
 
@@ -142,7 +142,7 @@ class EffectReliefOfflineTest {
         val got = EffectTextureMath.reliefGrid(px, 2, 2, sp, 3, 3, 1)
         for (p in got) {
             assertEquals(128, p and 0xFF)
-            assertEquals(150, p ushr 24)
+            assertEquals(240, p ushr 24)
         }
     }
 
@@ -153,29 +153,30 @@ class EffectReliefOfflineTest {
             wrapX = TextureWrap.CROP_OR_STRETCH, wrapY = TextureWrap.CROP_OR_STRETCH,
             thickness = 0f,
         )
-        val px = intArrayOf(
-            (0xFF shl 24) or (255 shl 16) or (128 shl 8) or 0,
-            (0xFF shl 24) or (128 shl 16) or (255 shl 8) or 0,
-        )
-        val atZero = EffectTextureMath.reliefGrid(px, 2, 1, base.copy(lightAngleDeg = 0f), 2, 1, 1)
-        val atNinety = EffectTextureMath.reliefGrid(px, 2, 1, base.copy(lightAngleDeg = 90f), 2, 1, 1)
-        assertTrue("0° 时 +X 法线更亮", (atZero[0] and 0xFF) > (atZero[1] and 0xFF))
-        assertTrue("90° 时 +Y 法线更亮", (atNinety[1] and 0xFF) > (atNinety[0] and 0xFF))
+        val plusX = intArrayOf((0xFF shl 24) or (255 shl 16) or (128 shl 8) or 0)
+        val plusY = intArrayOf((0xFF shl 24) or (128 shl 16) or (255 shl 8) or 0)
+        val atZeroX = EffectTextureMath.reliefGrid(plusX, 1, 1, base.copy(lightAngleDeg = 0f), 1, 1, 1)
+        val atZeroY = EffectTextureMath.reliefGrid(plusY, 1, 1, base.copy(lightAngleDeg = 0f), 1, 1, 1)
+        val atNinetyX = EffectTextureMath.reliefGrid(plusX, 1, 1, base.copy(lightAngleDeg = 90f), 1, 1, 1)
+        val atNinetyY = EffectTextureMath.reliefGrid(plusY, 1, 1, base.copy(lightAngleDeg = 90f), 1, 1, 1)
+        assertTrue("0° 时 +X 法线更亮", (atZeroX[0] and 0xFF) > (atZeroY[0] and 0xFF))
+        assertTrue("90° 时 +Y 法线更亮", (atNinetyY[0] and 0xFF) > (atNinetyX[0] and 0xFF))
     }
 
     @Test
-    fun stretchWrapNeverReachesLastTexelColumn() {
+    fun stretchSpansWholeTextureAcrossSurface() {
         val base = spec(EffectCatalog.LOCK_WP_GRID).copy(
             region = intArrayOf(0, 0, 0, 0), layoutScale = 1f,
             wrapX = TextureWrap.STRETCH, wrapY = TextureWrap.STRETCH,
-            thickness = 0f, lightAngleDeg = 0f,
+            thickness = 0f, lightAngleDeg = 0f, glassScale = 1f,
         )
         val px = intArrayOf(
             (0xFF shl 24) or (255 shl 16) or (128 shl 8) or 0,
             (0xFF shl 24) or (0 shl 16) or (128 shl 8) or 0,
         )
-        val got = EffectTextureMath.reliefGrid(px, 2, 1, base, 2, 1, 1)
-        assertEquals("STRETCH 下 x=w-1 仍落在第 0 列", got[0], got[1])
+        val got = EffectTextureMath.reliefGrid(px, 2, 1, base, 16, 1, 1)
+        val lums = got.map { it and 0xFF }
+        assertTrue("STRETCH 应跨越整张贴图：行内同时出现亮端与暗端", lums.any { it > 200 } && lums.any { it < 60 })
     }
 
     @Test
@@ -211,14 +212,15 @@ class EffectReliefOfflineTest {
             wrapX = TextureWrap.CROP_OR_STRETCH, wrapY = TextureWrap.CROP_OR_STRETCH,
             lightAngleDeg = 0f, thickness = 20f,
         )
-        val px = intArrayOf(
-            (0xFF shl 24) or (255 shl 16) or (128 shl 8) or 0,
-            (0xFF shl 24) or (0 shl 16) or (128 shl 8) or 255,
+        val bright = EffectTextureMath.reliefGrid(
+            intArrayOf((0xFF shl 24) or (255 shl 16) or (128 shl 8) or 0), 1, 1, base, 1, 1, 1,
         )
-        val got = EffectTextureMath.reliefGrid(px, 2, 1, base, 2, 1, 1)
-        assertEquals(255, got[0] and 0xFF)
-        assertEquals(0, got[1] and 0xFF)
-        assertEquals(240, got[1] ushr 24)
+        val dark = EffectTextureMath.reliefGrid(
+            intArrayOf((0xFF shl 24) or (0 shl 16) or (128 shl 8) or 0), 1, 1, base, 1, 1, 1,
+        )
+        assertEquals(255, bright[0] and 0xFF)
+        assertEquals(0, dark[0] and 0xFF)
+        assertEquals(240, dark[0] ushr 24)
     }
 
     @Test
@@ -239,7 +241,7 @@ class EffectReliefOfflineTest {
         assertEquals(4, got.size)
         for (p in got) {
             assertEquals("零 texel 法线 -1.008 被当有效值着色 ⇒ 亮度钳到 0", 0, p and 0xFF)
-            assertEquals(150, p ushr 24)
+            assertEquals(60, p ushr 24)
         }
     }
 

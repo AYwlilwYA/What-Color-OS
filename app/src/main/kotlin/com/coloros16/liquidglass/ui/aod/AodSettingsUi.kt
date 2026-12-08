@@ -24,6 +24,7 @@ import androidx.core.content.ContextCompat
 import com.coloros16.liquidglass.R
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.SceneState
+import com.coloros16.liquidglass.engine.effect.EffectAreaPolicy
 import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.effect.EffectDef
 import com.coloros16.liquidglass.engine.effect.EffectFamily
@@ -33,6 +34,7 @@ import com.coloros16.liquidglass.engine.effect.EffectResolver
 import com.coloros16.liquidglass.engine.effect.EffectSettings
 import com.coloros16.liquidglass.engine.effect.LockWallpaperPolicy
 import com.coloros16.liquidglass.log.Lg
+import com.coloros16.liquidglass.provider.AodPhotoChannel
 import kotlin.math.roundToInt
 
 /** 页面内一个可选项。 */
@@ -47,6 +49,8 @@ sealed class AodItem {
         @StringRes val descRes: Int?,
         val get: (EffectSettings) -> Boolean,
         val set: (EffectSettings, Boolean) -> Unit,
+        val enabled: Boolean = true,
+        @StringRes val noteRes: Int? = null,
     ) : AodItem()
 
     class PrefSwitch(
@@ -65,6 +69,16 @@ sealed class AodItem {
         val set: (EffectSettings, String) -> Unit,
         val gate: EffectKind? = null,
         val showHeader: Boolean = true,
+    ) : AodItem()
+
+    /** 普通字符串键单选：直接读写 prefs（不进效果配置文本）。 */
+    class PrefChoice(
+        @StringRes val titleRes: Int,
+        @StringRes val descRes: Int?,
+        val key: String,
+        val options: List<AodOption>,
+        val default: String,
+        @StringRes val noteRes: Int? = null,
     ) : AodItem()
 
     class Param(val id: String) : AodItem()
@@ -109,15 +123,36 @@ sealed class AodItem {
     /** 锁屏壁纸独立化：副标题按系统当前状态显示，点按走用户确认后执行。 */
     object SeparateLockWallpaper : AodItem()
 
+    /** 清除已选样式背景图（aod_photo）：只在确实选过图时显示，清空后回到跟随壁纸/样式默认。 */
+    object ClearStylePhoto : AodItem()
+
+    /** 特殊效果作用范围（仅液态/闪卡/光栅显示，判定在控制器）。 */
+    class SpecialArea(
+        val get: (EffectSettings) -> String,
+        val set: (EffectSettings, String) -> Unit,
+    ) : AodItem()
+
+    /** 液态折射档（原版 1..4，只在液态特殊效果时显示）。 */
+    class SpecialRefraction(
+        val get: (EffectSettings) -> Int,
+        val set: (EffectSettings, Int) -> Unit,
+    ) : AodItem()
+
+    /** 自定义蒙版编辑入口（只在 area=custom 时显示）。 */
+    object SpecialMask : AodItem()
+
+    /** 闪卡 D5 图案选择（只在 D5 时显示）。 */
+    class FlashPattern(
+        val get: (EffectSettings) -> String,
+        val set: (EffectSettings, String) -> Unit,
+    ) : AodItem()
+
     object ResetParams : AodItem()
 }
 
 /** 行跳转动作。 */
 sealed class AodNavAction {
     class Push(val screenId: String) : AodNavAction()
-
-    /** 关面板就地编辑；[editPageId] 只在宿主没有内联编辑能力时用作退路。 */
-    class InlineEdit(val editPageId: String) : AodNavAction()
 
     /** 从相册挑图做该态壁纸（不经过系统壁纸选择页）。 */
     class PickWallpaper(val state: SceneState) : AodNavAction()
@@ -213,7 +248,7 @@ object AodSettingsPages {
                     ),
                 ),
             )
-            PAGE_AOD_WALLPAPER -> aodWallpaperGroups()
+            PAGE_AOD_WALLPAPER -> aodWallpaperGroups(styleId)
             PAGE_AOD_OTHER -> aodOtherGroups() + editWidgetGroup(PAGE_AOD_EDIT)
             PAGE_LOCK_EFFECT -> lockEffectGroups(context)
             PAGE_LOCK_WALLPAPER -> lockWallpaperGroups()
@@ -337,25 +372,45 @@ object AodSettingsPages {
         else -> emptyList()
     }
 
-    private fun aodWallpaperGroups(): List<AodGroup> = listOf(
-        AodGroup(
-            R.string.settings_aod_wallpaper,
-            listOf(
-                AodItem.PrefSwitch(
-                    R.string.settings_aod_takeover_wallpaper,
-                    R.string.settings_aod_takeover_wallpaper_desc,
-                    Prefs.KEY_ALIVE_AOD_WALLPAPER,
-                    Prefs.DEFAULT_ALIVE_AOD_WALLPAPER,
-                ),
-                AodItem.Nav(
-                    R.string.settings_aod_wallpaper_pick,
-                    R.string.settings_aod_wallpaper_pick_desc,
-                    R.drawable.ic_row_image,
-                    AodNavAction.PickWallpaper(SceneState.AOD),
-                ),
+    /** 壁纸页：接管开关与选图常驻；「跟随壁纸」样式额外给出壁纸来源三选一。 */
+    private fun aodWallpaperGroups(styleId: String?): List<AodGroup> {
+        val items = mutableListOf<AodItem>(
+            AodItem.PrefSwitch(
+                R.string.settings_aod_takeover_wallpaper,
+                R.string.settings_aod_takeover_wallpaper_desc,
+                Prefs.KEY_ALIVE_AOD_WALLPAPER,
+                Prefs.DEFAULT_ALIVE_AOD_WALLPAPER,
             ),
-        ),
-    )
+            AodItem.Nav(
+                R.string.settings_aod_wallpaper_pick,
+                R.string.settings_aod_wallpaper_pick_desc,
+                R.drawable.ic_row_image,
+                AodNavAction.PickWallpaper(SceneState.AOD),
+            ),
+            // 选了图必须有撤销口：否则残留照片会一直压过系统壁纸（紫图事故即此链）。
+            AodItem.ClearStylePhoto,
+        )
+        if (styleId == AodStyleCatalog.ID_WALLPAPER) {
+            items.add(
+                AodItem.PrefChoice(
+                    R.string.settings_aod_wallpaper_source,
+                    R.string.settings_aod_wallpaper_source_desc,
+                    Prefs.KEY_AOD_WALLPAPER_SOURCE,
+                    listOf(
+                        AodOption(Prefs.AOD_WALLPAPER_SOURCE_HOME, R.string.settings_aod_wallpaper_source_home),
+                        AodOption(
+                            Prefs.AOD_WALLPAPER_SOURCE_HOME_LOCK,
+                            R.string.settings_aod_wallpaper_source_home_lock,
+                        ),
+                        AodOption(Prefs.AOD_WALLPAPER_SOURCE_LOCK, R.string.settings_aod_wallpaper_source_lock),
+                    ),
+                    Prefs.DEFAULT_AOD_WALLPAPER_SOURCE,
+                    R.string.settings_aod_wallpaper_source_note,
+                ),
+            )
+        }
+        return listOf(AodGroup(R.string.settings_aod_wallpaper, items))
+    }
 
     private fun aodOtherGroups(): List<AodGroup> = listOf(
         AodGroup(
@@ -472,26 +527,30 @@ object AodSettingsPages {
                     R.drawable.ic_row_image,
                     AodNavAction.Push("aodui/$PAGE_LOCK_SP_MEDIA"),
                 ),
+                AodItem.SpecialArea(
+                    { it.specialArea },
+                    { s, v -> s.specialArea = v },
+                ),
+                AodItem.SpecialRefraction(
+                    { it.liquidRefraction },
+                    { s, v -> s.liquidRefraction = v },
+                ),
+                AodItem.SpecialMask,
+                AodItem.FlashPattern(
+                    { it.flashPattern },
+                    { s, v -> s.flashPattern = v },
+                ),
                 AodItem.Note(R.string.settings_aod_effect_lock_note),
             ),
         ),
     )
 
+    /** 小组件组：时钟编辑已迁到预览页「布局」，这里只留小组件增删。 */
     private fun editWidgetGroup(editPageId: String): List<AodGroup> = listOf(
         AodGroup(
             R.string.settings_aod_edit_widgets,
             listOf(
                 AodItem.EditAction("widget_picker", "aodui/$editPageId"),
-                AodItem.Nav(
-                    R.string.settings_aod_edit_row,
-                    if (editPageId == PAGE_AOD_EDIT) {
-                        R.string.settings_aod_edit_row_desc_aod
-                    } else {
-                        R.string.settings_aod_edit_row_desc_lock
-                    },
-                    R.drawable.ic_row_config,
-                    AodNavAction.InlineEdit(editPageId),
-                ),
             ),
         ),
     )
@@ -593,6 +652,8 @@ object AodSettingsPages {
                     R.string.settings_aod_home_aod_independent_desc,
                     { it.homeAodIndependent },
                     { s, v -> s.homeAodIndependent = v },
+                    enabled = false,
+                    noteRes = R.string.settings_aod_home_aod_independent_unimplemented,
                 ),
                 AodItem.Stub(R.string.settings_aod_home_aod_style),
             ),
@@ -826,6 +887,12 @@ class AodSettingsController(
     private val writeSettings: (EffectSettings) -> Unit,
     private val readBool: (String, Boolean) -> Boolean,
     private val writeBool: (String, Boolean) -> Unit,
+    private val readStr: (String, String) -> String = { key, def ->
+        Prefs.read(context).getString(key, def) ?: def
+    },
+    private val writeStr: (String, String) -> Unit = { key, value ->
+        Prefs.write(context).putString(key, value).apply()
+    },
     private val push: (String) -> Unit,
     private val scene3dActive: () -> Boolean = { false },
     private val onChanged: (() -> Unit)? = null,
@@ -896,16 +963,114 @@ class AodSettingsController(
         when (item) {
             is AodItem.Note -> plate.addView(noteRow(item.textRes))
             is AodItem.SeparateLockWallpaper -> plate.addView(separateWallpaperRow())
-            is AodItem.Switch -> plate.addView(switchRow(item.titleRes, item.descRes, item.get(settings)) { on ->
-                item.set(settings, on)
-                persist(allowChanged = item.titleRes == R.string.settings_aod_dynamic)
-            })
+            is AodItem.ClearStylePhoto -> {
+                if (settings.aodPhoto.isNotEmpty()) {
+                    plate.addView(actionRow(R.string.settings_aod_wallpaper_clear_photo) {
+                        settings.aodPhoto = ""
+                        runCatching {
+                            AodPhotoChannel.fileFor(context, AodPhotoChannel.SLOT_STYLE).delete()
+                        }
+                        persist()
+                        Toast.makeText(
+                            context,
+                            R.string.settings_aod_wallpaper_cleared,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        Lg.i(TAG, "aod style photo cleared")
+                    })
+                }
+            }
+            is AodItem.SpecialArea -> {
+                val family = EffectAreaPolicy.familyOf(settings.lockSpecialEffect)
+                if (family != EffectAreaPolicy.Family.OTHER) {
+                    plate.addView(
+                        headerRow(R.string.settings_aod_area_head, R.string.settings_aod_area_desc, null),
+                    )
+                    val current = item.get(settings)
+                    for (option in specialAreaOptions()) {
+                        plate.addView(choiceRow(option, option.value == current, null, false) {
+                            item.set(settings, option.value)
+                            persist()
+                            Lg.i(TAG, "special area -> ${option.value}")
+                        })
+                    }
+                }
+            }
+            is AodItem.SpecialRefraction -> {
+                if (EffectAreaPolicy.familyOf(settings.lockSpecialEffect) == EffectAreaPolicy.Family.LIQUID) {
+                    plate.addView(
+                        headerRow(
+                            R.string.settings_aod_refraction_head,
+                            R.string.settings_aod_refraction_desc,
+                            null,
+                        ),
+                    )
+                    val current = item.get(settings)
+                    for (option in refractionOptions()) {
+                        plate.addView(choiceRow(option, option.value == current.toString(), null, false) {
+                            item.set(settings, option.value.toInt())
+                            persist()
+                            Lg.i(TAG, "liquid refraction -> ${option.value}")
+                        })
+                    }
+                }
+            }
+            is AodItem.SpecialMask -> {
+                if (settings.specialArea == EffectSettings.AREA_CUSTOM) {
+                    val name = SpecialAssetRepository.readMask(context)?.name.orEmpty()
+                    plate.addView(
+                        noteTextRow(
+                            if (name.isEmpty()) {
+                                context.getString(R.string.settings_aod_mask_missing)
+                            } else {
+                                context.getString(R.string.settings_aod_mask_current, name)
+                            },
+                        ),
+                    )
+                    plate.addView(actionRow(R.string.settings_aod_mask_edit) {
+                        EffectMaskEditor.show(context) { saved ->
+                            settings.specialMask = saved
+                            settings.specialArea = EffectSettings.AREA_CUSTOM
+                            persist()
+                            Lg.i(TAG, "special mask -> $saved")
+                        }
+                    })
+                    if (name.isNotEmpty()) {
+                        plate.addView(actionRow(R.string.settings_aod_mask_clear_saved) {
+                            SpecialAssetRepository.clearMask(context)
+                            settings.specialMask = ""
+                            persist()
+                            Lg.i(TAG, "special mask cleared")
+                        })
+                    }
+                }
+            }
+            is AodItem.FlashPattern -> {
+                if (settings.lockSpecialEffect == EffectCatalog.LOCK_SP_FLASH_CARD_D5) {
+                    plate.addView(
+                        headerRow(R.string.settings_aod_pattern_head, R.string.settings_aod_pattern_desc, null),
+                    )
+                    val current = item.get(settings)
+                    for (token in SpecialPatternFactory.all) {
+                        val option = AodOption(token, patternLabelRes(token))
+                        plate.addView(choiceRow(option, token == current, null, false) {
+                            applyPattern(item, token)
+                        })
+                    }
+                }
+            }
+            is AodItem.Switch -> plate.addView(
+                switchRow(item.titleRes, item.descRes, item.get(settings), { on ->
+                    item.set(settings, on)
+                    persist(allowChanged = item.titleRes == R.string.settings_aod_dynamic)
+                }, item.enabled, item.noteRes),
+            )
             is AodItem.PrefSwitch -> plate.addView(
-                switchRow(item.titleRes, item.descRes, readBool(item.key, item.default)) { on ->
+                switchRow(item.titleRes, item.descRes, readBool(item.key, item.default), { on ->
                     writeBool(item.key, on)
                     Lg.i(TAG, "aod pref ${item.key}=$on")
                     if (item.notify) onChanged?.invoke()
-                },
+                }),
             )
             is AodItem.Choice -> {
                 if (item.showHeader && item.titleRes != groupTitle) {
@@ -929,6 +1094,21 @@ class AodSettingsController(
                         persist()
                     })
                 }
+            }
+            is AodItem.PrefChoice -> {
+                if (item.titleRes != groupTitle) {
+                    plate.addView(headerRow(item.titleRes, item.descRes, null))
+                }
+                val current = readStr(item.key, item.default)
+                for (option in item.options) {
+                    plate.addView(choiceRow(option, option.value == current, null, false) {
+                        writeStr(item.key, option.value)
+                        Lg.i(TAG, "aod pref ${item.key}=${option.value}")
+                        container.post { rebuild() }
+                        onChanged?.invoke()
+                    })
+                }
+                item.noteRes?.let { plate.addView(noteRow(it)) }
             }
             is AodItem.Param -> plate.addView(paramRow(item.id))
             is AodItem.TimeOfDay -> plate.addView(timeRow(item))
@@ -1077,6 +1257,8 @@ class AodSettingsController(
         @StringRes descRes: Int?,
         checked: Boolean,
         onChange: (Boolean) -> Unit,
+        enabled: Boolean = true,
+        @StringRes noteRes: Int? = null,
     ): View {
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1090,10 +1272,13 @@ class AodSettingsController(
             setThumbDrawable(ContextCompat.getDrawable(context, R.drawable.lg_sw_thumb))
             setTrackDrawable(ContextCompat.getDrawable(context, R.drawable.lg_sw_track))
             isChecked = checked
-            setOnCheckedChangeListener { _, on -> onChange(on) }
+            isEnabled = enabled
+            alpha = if (enabled) 1f else 0.45f
+            if (enabled) setOnCheckedChangeListener { _, on -> onChange(on) }
         }
         box.addView(toggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         if (descRes != null) box.addView(descView(descRes))
+        if (noteRes != null) box.addView(noteTextRow(context.getString(noteRes)))
         return box
     }
 
@@ -1576,6 +1761,63 @@ class AodSettingsController(
         return row
     }
 
+    private fun noteTextRow(text: String): View =
+        TextView(context).apply {
+            this.text = text
+            textSize = 12f
+            setTextColor(ink400)
+            setPadding(dpi(16f), dpi(10f), dpi(16f), dpi(4f))
+        }
+
+    private fun specialAreaOptions(): List<AodOption> = listOf(
+        AodOption(EffectSettings.AREA_AUTO, R.string.settings_aod_area_auto),
+        AodOption(EffectSettings.AREA_CUSTOM, R.string.settings_aod_area_custom),
+        AodOption(EffectSettings.AREA_SUBJECT, R.string.settings_aod_area_subject),
+        AodOption(EffectSettings.AREA_BACKGROUND, R.string.settings_aod_area_background),
+        AodOption(EffectSettings.AREA_FULL, R.string.settings_aod_area_full),
+    )
+
+    private fun refractionOptions(): List<AodOption> = listOf(
+        AodOption("1", R.string.settings_aod_refraction_level1),
+        AodOption("2", R.string.settings_aod_refraction_level2),
+        AodOption("3", R.string.settings_aod_refraction_level3),
+        AodOption("4", R.string.settings_aod_refraction_level4),
+    )
+
+    private fun patternLabelRes(token: String): Int = when (token) {
+        SpecialPatternFactory.DOT -> R.string.settings_aod_pattern_dot
+        SpecialPatternFactory.STAR -> R.string.settings_aod_pattern_star
+        SpecialPatternFactory.HEART -> R.string.settings_aod_pattern_heart
+        SpecialPatternFactory.RING -> R.string.settings_aod_pattern_ring
+        else -> R.string.settings_aod_pattern_none
+    }
+
+    /** 图案只写自绘 PNG 到 prefs；配置里存 token 供回显。 */
+    private fun applyPattern(item: AodItem.FlashPattern, token: String) {
+        if (token.isEmpty()) {
+            SpecialAssetRepository.clearPattern(context)
+            item.set(settings, "")
+            persist()
+            Lg.i(TAG, "flash pattern cleared")
+            return
+        }
+        val bitmap = SpecialPatternFactory.create(token)
+        if (bitmap == null) {
+            Toast.makeText(context, R.string.settings_aod_pattern_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val asset = SpecialAssetRepository.writePattern(context, token, bitmap)
+        bitmap.recycle()
+        if (asset == null) {
+            Toast.makeText(context, R.string.settings_aod_pattern_unavailable, Toast.LENGTH_SHORT).show()
+            Lg.w(TAG, "flash pattern write failed token=$token")
+            return
+        }
+        item.set(settings, token)
+        persist()
+        Lg.i(TAG, "flash pattern -> $token rev=${asset.rev}")
+    }
+
     private fun descView(@StringRes descRes: Int): TextView =
         TextView(context).apply {
             text = context.getString(descRes)
@@ -1683,15 +1925,6 @@ class AodSettingsController(
     private fun onNav(action: AodNavAction) {
         when (action) {
             is AodNavAction.Push -> push(action.screenId)
-            is AodNavAction.InlineEdit -> {
-                val handler = editAction
-                if (handler != null) {
-                    handler("inline_edit:${action.editPageId}")
-                } else {
-                    Lg.i(TAG, "inline edit unavailable page=${action.editPageId} fallback page")
-                    push("aodui/${action.editPageId}")
-                }
-            }
             is AodNavAction.PickWallpaper -> {
                 val picker = pickWallpaper
                 when {

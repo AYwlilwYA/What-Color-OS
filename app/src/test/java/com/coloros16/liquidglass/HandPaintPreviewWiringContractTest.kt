@@ -87,7 +87,7 @@ class HandPaintPreviewWiringContractTest {
     fun previewUsesSharedRendererAndEngine() {
         val text = src("ui/aod/AodPreviewView.kt")
         val fn = body(text, "drawHandPaintScene")
-        assertTrue("必须用共用渲染器", fn.contains("r.advance(style, silk, progress)"))
+        assertTrue("必须用共用渲染器（多丝线整组推进）", fn.contains("r.advance(style, usable, progress)"))
         assertTrue("必须用共用贴图", fn.contains("r.present(canvas, rect[0], rect[1], rect[2]"))
         assertTrue("贴图矩形必须走共用换算", body(text, "handPaintRect").contains("HandPaintGeometry.presentRect"))
         assertTrue("必须用共用时间轴", fn.contains("HandPaintTimeline.progressAt(handPaintPlay, now)"))
@@ -166,14 +166,14 @@ class HandPaintPreviewWiringContractTest {
         assertTrue("离窗必须释放", detach.contains("handPaintRenderer?.close()"))
     }
 
-    /** 时长口径两侧同源：500ms/千点钳 [2000,20000]。 */
+    /** 时长口径两侧同源：142ms/千点钳 [800,20000]。 */
     @Test
     fun replayDurationIsSharedAndClamped() {
-        assertEquals(500L, HandPaintGeometry.REPLAY_MS_PER_KILO_POINT)
-        assertEquals(2000L, HandPaintGeometry.REPLAY_MIN_MS)
+        assertEquals(142L, HandPaintGeometry.REPLAY_MS_PER_KILO_POINT)
+        assertEquals(800L, HandPaintGeometry.REPLAY_MIN_MS)
         assertEquals(20000L, HandPaintGeometry.REPLAY_MAX_MS)
-        assertEquals(6500L, HandPaintGeometry.replayDurationMs(13001))
-        assertEquals(2000L, HandPaintGeometry.replayDurationMs(1))
+        assertEquals(1846L, HandPaintGeometry.replayDurationMs(13001))
+        assertEquals(800L, HandPaintGeometry.replayDurationMs(1))
         assertEquals(20000L, HandPaintGeometry.replayDurationMs(999999))
     }
 

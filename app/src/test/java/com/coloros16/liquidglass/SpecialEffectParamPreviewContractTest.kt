@@ -26,11 +26,13 @@ class SpecialEffectParamPreviewContractTest {
         assertTrue(preview.contains("val spIntensity = effectiveSpecialIntensity()"))
         assertTrue(preview.contains("liquid -> LiquidEffectRenderer.render("))
         assertTrue(preview.contains("wallBase, tw, th, spIntensity,"))
-        assertTrue(preview.contains("mask = liquidMaskFor(wallBase, tw, th)"))
+        assertTrue(preview.contains("mask = effectiveMask"))
+        assertTrue(preview.contains("EffectAreaPolicy.Kind.SUBJECT -> liquidMaskFor(wallBase, tw, th)"))
         assertTrue(preview.contains("source, tw, th, spIntensity,"))
         assertTrue(preview.contains("FlashCardEffectRenderer.renderD2(wallBase, tw, th, spIntensity)"))
-        assertTrue(preview.contains("FlashCardEffectRenderer.renderD5(wallBase, tw, th, spIntensity)"))
-        assertTrue(preview.contains("MeizuGlassRenderer.render(base, meizu, tw, th, wpIntensity"))
+        assertTrue(preview.contains("FlashCardEffectRenderer.renderD5("))
+        assertTrue(preview.contains("MeizuGlassRenderer.render("))
+        assertTrue(preview.contains("meizuBase, meizu, tw, th, wpIntensity"))
         assertTrue(preview.contains("|\$spIntensity|"))
     }
 

@@ -269,6 +269,6 @@ class EffectLayerOrderContractTest {
         assertTrue("取景仍走共用件", d.contains("BackdropFit.coverRect("))
         assertTrue("诊断仍在", d.contains("logEffectFit("))
         assertTrue("守卫诊断仍在（带序位实参即可）", d.contains("logEffectNoFit("))
-        assertTrue("诊断能分辨插入序位", d.contains("logEffectFit(w, h, box, where)"))
+        assertTrue("诊断能分辨插入序位与缓存命中", d.contains("logEffectFit(w, h, box, where, source)"))
     }
 }

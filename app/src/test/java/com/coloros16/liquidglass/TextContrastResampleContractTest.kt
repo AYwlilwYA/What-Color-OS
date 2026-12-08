@@ -108,7 +108,10 @@ class TextContrastResampleContractTest {
             "系统级「文字要不要浅色」不得由「玻璃区域强制白」局部开关决定",
             !b.contains("textForceWhiteEnabled"),
         )
-        assertTrue("无亮度数据时应交还系统判定", b.contains("chain.proceed()"))
+        assertTrue(
+            "无亮度数据时默认白字（用户口径：默认白，不对再变）",
+            Regex("if \\(brightness < 0\\) \\{[^}]*return true").containsMatchIn(b),
+        )
         assertTrue("无可见亮度时必须交还系统", b.contains("visibleBrightnessAvailable()"))
         assertTrue("可见图未就绪时先按渲染快照作答", b.contains("colorDataTrusted() && qsPanelBrightness >= 0 -> qsPanelBrightness"))
     }
@@ -118,15 +121,28 @@ class TextContrastResampleContractTest {
         val h = hook()
         val ready = body(h, "colorDecisionReady")
         assertTrue("colorDecisionReady 未找到", ready.isNotEmpty())
-        assertTrue("面板运动期不得判色", ready.contains("isMotionActive"))
+        assertTrue("面板运动期判色门控必须保留", ready.contains("motionBlocksColor()"))
+        assertTrue(
+            "运动门控只在有本场景可见抓图时生效（否则首帧只能留系统黑字）",
+            h.contains("fun motionBlocksColor(): Boolean = isMotionActive && visibleFresh"),
+        )
         assertTrue(
             "textDecisionSettled 缺失或未取反运动态",
             h.contains("fun textDecisionSettled(): Boolean = !isMotionActive"),
         )
         val setColor = body(h, "applyLocalTextContrast")
-        assertTrue("setTextColor 路径运动期必须直接放行", setColor.contains("if (!textDecisionSettled()) return chain.proceed()"))
+        assertTrue("setTextColor 路径运动期必须直接放行", setColor.contains("if (motionBlocksColor()) return chain.proceed()"))
         val onDraw = body(h, "maybeResampleTextContrast")
-        assertTrue("onDraw 路径运动期必须跳过", onDraw.contains("if (!textDecisionSettled()) return"))
+        assertTrue("onDraw 路径运动期必须跳过", onDraw.contains("if (motionBlocksColor()) return"))
+    }
+
+    @Test
+    fun unknownBrightnessDefaultsToWhiteText() {
+        val inj = body(policy(), "systemQsColorInjected")
+        assertTrue("systemQsColorInjected 未找到", inj.isNotEmpty())
+        assertTrue("面板无数据默认白字", Regex("if \\(panelActive\\) \\{[^}]*return aPrefix or 0xFFFFFF").containsMatchIn(inj))
+        assertTrue("系统通道未知时默认白字", inj.contains("else -> aPrefix or 0xFFFFFF"))
+        assertTrue("不得再回落到系统原色", !inj.contains("else -> original"))
     }
 
     @Test
@@ -142,7 +158,7 @@ class TextContrastResampleContractTest {
             bg.indexOf("if (v >= 0) return v") in 0 until bg.indexOf("screenBrightnessInRect("),
         )
         val inj = body(p, "systemQsColorInjected")
-        assertTrue("面板活跃且无可见数据时保持系统色", Regex("if \\(panelActive\\) \\{[^}]*return original").containsMatchIn(inj))
+        assertTrue("面板活跃且无数据时默认白字", Regex("if \\(panelActive\\) \\{[^}]*return aPrefix or 0xFFFFFF").containsMatchIn(inj))
         assertTrue("面板活跃时不得再算壁纸快照亮度", inj.contains("panelActive -> -1"))
         assertTrue("面板活跃且无可见数据时必须按需补抓", inj.contains("requestVisibleBrightnessRefresh()"))
     }

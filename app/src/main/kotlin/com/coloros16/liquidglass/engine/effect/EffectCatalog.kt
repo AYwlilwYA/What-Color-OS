@@ -192,6 +192,8 @@ object StyleFamilyMap {
 
     private val known: Map<String, EffectFamily> = mapOf(
         "aod.fullscreen" to EffectFamily.PANORAMA,
+        "aod.wallpaper" to EffectFamily.PANORAMA,
+        "aod.portrait" to EffectFamily.PANORAMA,
         "aod.sail" to EffectFamily.MEIZU,
         "aod.starmoon" to EffectFamily.MEIZU,
         "aod.leave_light" to EffectFamily.MEIZU,
@@ -200,7 +202,6 @@ object StyleFamilyMap {
         "aod.galaxy" to EffectFamily.MEIZU,
         "aod.handpaint" to EffectFamily.OPLUS,
         "aod.text" to EffectFamily.OPLUS,
-        "aod.portrait" to EffectFamily.OPLUS,
     )
 
     fun familyOf(styleId: String?): EffectFamily {

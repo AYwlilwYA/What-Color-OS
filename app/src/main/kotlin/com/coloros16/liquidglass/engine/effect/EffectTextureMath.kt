@@ -3,6 +3,7 @@ package com.coloros16.liquidglass.engine.effect
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -30,7 +31,8 @@ object EffectTextureMath {
 
     fun normalY(argb: Int): Float = ((argb shr 8 and 0xFF) - 128) / 127f
 
-    fun height(argb: Int): Float = (argb and 0xFF) / 255f
+    /** 高度取 A 通道，按原版 `texel * 2 - 1` 解包（A=127 为 0，A=255 为 1）。 */
+    fun height(argb: Int): Float = (argb ushr 24 and 0xFF) / 127.5f - 1f
 
     fun normalZ(nx: Float, ny: Float): Float = sqrt(max(0f, 1f - nx * nx - ny * ny))
 
@@ -82,10 +84,44 @@ object EffectTextureMath {
         EffectTextureCatalog.thickness(spec, blurred) *
             (EffectTextureCatalog.refractivity(spec, blurred) - 1f) * shortSidePx * 0.02f
 
+    /** 原版竖屏布局宽（非平板档，`PatternGlassUtil.a` 传 360×800）。 */
+    const val LAYOUT_WIDTH = 360f
+
     /**
-     * 按环绕模式把贴图铺满目标尺寸的采样表。
+     * 原版 `calcNormalScale` 的归一化铺贴次数（未乘 uGlassScale）。
      *
-     * [pixels] 为源图 AARRGGBB 行优先数组；输出每格存原样 texel，未着色。
+     * x 按环绕模式取布局宽/贴图宽×密度；y 由目标宽高比推，随横竖屏变化。
+     */
+    fun normalScale(
+        spec: EffectTextureSpec,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        widthPx: Int,
+        heightPx: Int,
+    ): FloatArray {
+        if (sourceWidth <= 0 || sourceHeight <= 0) return floatArrayOf(1f, 1f)
+        val nx = when (spec.wrapX) {
+            TextureWrap.REPEAT -> LAYOUT_WIDTH / sourceWidth * spec.layoutScale
+            TextureWrap.CROP_OR_STRETCH -> min(LAYOUT_WIDTH / sourceWidth * spec.layoutScale, 1f)
+            TextureWrap.STRETCH -> 1f
+        }
+        val aspect = if (widthPx > 0) heightPx.toFloat() / widthPx else 1f
+        val rawY = aspect * nx * sourceWidth / sourceHeight
+        val ny = when (spec.wrapY) {
+            TextureWrap.REPEAT -> rawY
+            TextureWrap.CROP_OR_STRETCH -> min(rawY, 1f)
+            TextureWrap.STRETCH -> 1f
+        }
+        return floatArrayOf(nx, ny)
+    }
+
+    /**
+     * 按原版 `PatternShader` 的 UV 铺贴采样：`vUv * uNormalScale * uGlassScale`
+     * 加居中偏移 `(0.5 - 0.5 * uGlassScale) * uNormalScale`，法线贴图恒按 REPEAT 取。
+     *
+     * [pixels] 为源图 AARRGGBB 行优先数组；输出每格存双线性过滤后的 texel，未着色。
+     * [patternZoom] 为绘制端缩放：整张位图被放大显示时，纹理按同倍数加密，
+     * 保证屏幕空间的铺贴数与静态终态一致（壁纸内容由底图自身承担，不受影响）。
      */
     fun sampleGrid(
         pixels: IntArray,
@@ -94,26 +130,73 @@ object EffectTextureMath {
         spec: EffectTextureSpec,
         widthPx: Int,
         heightPx: Int,
+        patternZoom: Float = 1f,
     ): IntArray {
         val out = IntArray(max(0, widthPx) * max(0, heightPx))
         if (out.isEmpty() || sourceWidth <= 0 || sourceHeight <= 0) return out
         val region = region(spec, sourceWidth, sourceHeight)
         val rw = region[2]
         val rh = region[3]
-        val scale = max(0.01f, spec.layoutScale)
+        val scale = normalScale(spec, rw, rh, widthPx, heightPx)
+        val gs = spec.glassScale * max(0.01f, patternZoom)
         var i = 0
         for (y in 0 until heightPx) {
-            val v = y.toFloat() / heightPx
-            val sy = sampleCoord(v * rh * scale, rh, spec.wrapY)
-            val rowBase = (region[1] + sy) * sourceWidth + region[0]
+            val v = (y + 0.5f) / heightPx
+            val cy = scale[1] * (0.5f + gs * (v - 0.5f))
+            val fy = cy * rh
             for (x in 0 until widthPx) {
-                val u = x.toFloat() / widthPx
-                val sx = sampleCoord(u * rw * scale, rw, spec.wrapX)
-                val idx = rowBase + sx
-                out[i++] = if (idx in pixels.indices) pixels[idx] else 0
+                val u = (x + 0.5f) / widthPx
+                val cx = scale[0] * (0.5f + gs * (u - 0.5f))
+                out[i++] = sampleBilinear(pixels, sourceWidth, sourceHeight, region, cx * rw, fy)
             }
         }
         return out
+    }
+
+    /** 区域内双线性取 texel：四周按区域尺寸环绕，四通道独立插值（原版 `texture()` 线性过滤）。 */
+    private fun sampleBilinear(
+        pixels: IntArray,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        region: IntArray,
+        fx: Float,
+        fy: Float,
+    ): Int {
+        val rw = region[2]
+        val rh = region[3]
+        var x0 = fx.toInt()
+        var y0 = fy.toInt()
+        val tx = fx - x0
+        val ty = fy - y0
+        x0 = ((x0 % rw) + rw) % rw
+        y0 = ((y0 % rh) + rh) % rh
+        val x1 = (x0 + 1) % rw
+        val y1 = (y0 + 1) % rh
+        val left = region[0]
+        val top = region[1]
+        val p00 = texelAt(pixels, sourceWidth, sourceHeight, left + x0, top + y0)
+        val p10 = texelAt(pixels, sourceWidth, sourceHeight, left + x1, top + y0)
+        val p01 = texelAt(pixels, sourceWidth, sourceHeight, left + x0, top + y1)
+        val p11 = texelAt(pixels, sourceWidth, sourceHeight, left + x1, top + y1)
+        val w00 = (1f - tx) * (1f - ty)
+        val w10 = tx * (1f - ty)
+        val w01 = (1f - tx) * ty
+        val w11 = tx * ty
+        var result = 0
+        for (shift in intArrayOf(0, 8, 16, 24)) {
+            val c = ((p00 ushr shift and 0xFF) * w00 + (p10 ushr shift and 0xFF) * w10 +
+                (p01 ushr shift and 0xFF) * w01 + (p11 ushr shift and 0xFF) * w11 + 0.5f)
+                .toInt().coerceIn(0, 255)
+            result = result or (c shl shift)
+        }
+        return result
+    }
+
+    private fun texelAt(pixels: IntArray, width: Int, height: Int, x: Int, y: Int): Int {
+        val cx = x.coerceIn(0, width - 1)
+        val cy = y.coerceIn(0, height - 1)
+        val idx = cy * width + cx
+        return if (idx in pixels.indices) pixels[idx] else 0
     }
 
     /** 采样 + 逐像素着色，输出可直接建位图的 AARRGGBB 数组。 */
@@ -125,8 +208,9 @@ object EffectTextureMath {
         widthPx: Int,
         heightPx: Int,
         blurred: Boolean,
+        patternZoom: Float = 1f,
     ): IntArray {
-        val grid = sampleGrid(pixels, sourceWidth, sourceHeight, spec, widthPx, heightPx)
+        val grid = sampleGrid(pixels, sourceWidth, sourceHeight, spec, widthPx, heightPx, patternZoom)
         for (i in grid.indices) grid[i] = shadePixel(grid[i], spec, blurred)
         return grid
     }
@@ -243,7 +327,7 @@ object EffectTextureMath {
                         rx /= rlen
                         ry /= rlen
                         rz /= rlen
-                        val height = (texel and 0xFF) / 255f
+                        val height = (texel ushr 24 and 0xFF) / 127.5f - 1f
                         val total = height + thickness
                         val du = -rx * total
                         val dv = -ry * total

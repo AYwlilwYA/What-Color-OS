@@ -6,14 +6,15 @@ enum class TextureWrap { CROP_OR_STRETCH, REPEAT, STRETCH }
 /**
  * 一种壁纸效果的原版贴图与玻璃/光照/模糊参数。
  *
- * 数值取自系统壁纸应用的效果配置，400×840 竖屏档；贴图是法线/高度图，
+ * 数值取自系统壁纸应用的效果配置：手机竖屏布局按 360×800 命中首个 400×840 档，
+ * 该档未写 wrap 模式的四款按原版默认 Repeat。贴图是法线/高度图，
  * R/G 编码法线 XY、A 编码高度，不是彩色纹理。
  */
 data class EffectTextureSpec(
     val effectId: String,
     /** 法线贴图在 assets 下的相对路径。 */
     val texturePath: String,
-    /** 贴图在布局上的缩放倍数。 */
+    /** 原版 config 的 `layoutScale`（normalDensity）；实际铺贴次数由 `normalScale()` 换算。 */
     val layoutScale: Float,
     /** 采样区域 left/top/right/bottom；全 0 表示整图。 */
     val region: IntArray,
@@ -37,6 +38,8 @@ data class EffectTextureSpec(
     val blurRadius: Int,
     val blurredStep: Int,
     val blurredRadius: Int,
+    /** 静态终态玻璃中心缩放（原版进厂动画结束值 1）；贴图铺贴次数 = normalScale × 本值。 */
+    val glassScale: Float = 1f,
 ) {
     val hasRegion: Boolean get() = region.any { it != 0 }
 
@@ -52,7 +55,7 @@ data class EffectTextureSpec(
             lightAngleDeg == other.lightAngleDeg && lightStrength == other.lightStrength &&
             lightColor == other.lightColor && blurStep == other.blurStep &&
             blurRadius == other.blurRadius && blurredStep == other.blurredStep &&
-            blurredRadius == other.blurredRadius
+            blurredRadius == other.blurredRadius && glassScale == other.glassScale
     }
 
     override fun hashCode(): Int {
@@ -66,6 +69,7 @@ data class EffectTextureSpec(
         result = 31 * result + thickness.hashCode()
         result = 31 * result + refractivity.hashCode()
         result = 31 * result + specular.hashCode()
+        result = 31 * result + glassScale.hashCode()
         result = 31 * result + blurThickness.hashCode()
         result = 31 * result + blurRefractivity.hashCode()
         result = 31 * result + blurSpecular.hashCode()
@@ -88,39 +92,39 @@ object EffectTextureCatalog {
     private val specs: List<EffectTextureSpec> = listOf(
         EffectTextureSpec(
             EffectCatalog.LOCK_WP_STRIPES_FINE, DIR + "tight_stripes.webp",
-            1f, intArrayOf(0, 0, 0, 0), TextureWrap.CROP_OR_STRETCH, TextureWrap.CROP_OR_STRETCH,
+            1f, intArrayOf(0, 0, 0, 0), TextureWrap.REPEAT, TextureWrap.REPEAT,
             "#05131F4E", 3.6f, 1.18f, 8.2f, 5f, 1.36f, 8.2f,
-            -22.293f, 0.1f, "#FFDEDEDE", 1, 6, 4, 40,
+            -22.293f, 0.1f, "#FFDEDEDE", 1, 6, 4, 40, 1f,
         ),
         EffectTextureSpec(
             EffectCatalog.LOCK_WP_STRIPES_COARSE, DIR + "alt_stripes.webp",
-            2.93f, intArrayOf(0, 0, 0, 0), TextureWrap.CROP_OR_STRETCH, TextureWrap.CROP_OR_STRETCH,
+            2.93f, intArrayOf(0, 0, 0, 0), TextureWrap.REPEAT, TextureWrap.REPEAT,
             "#0A101323", 1.06f, 1.04f, 1.6f, 1.6f, 1.06f, 1.2f,
-            -1f, 0.04f, "#FFC9C9C9", -1, -1, 5, 40,
+            -1f, 0.04f, "#FFC9C9C9", -1, -1, 5, 40, 1f,
         ),
         EffectTextureSpec(
             EffectCatalog.LOCK_WP_LIGHT_STRIPES, DIR + "sparse_stripes.png",
-            0.99f, intArrayOf(0, 0, 0, 0), TextureWrap.CROP_OR_STRETCH, TextureWrap.CROP_OR_STRETCH,
+            0.99f, intArrayOf(0, 0, 0, 0), TextureWrap.REPEAT, TextureWrap.REPEAT,
             "#0A101323", 1.6f, 1.12f, 43f, 1.8f, 1.2f, 43f,
-            -13.16f, 0.07f, "#FFC7C7C7", -1, -1, 3, 60,
+            -13.16f, 0.07f, "#FFC7C7C7", -1, -1, 3, 60, 1f,
         ),
         EffectTextureSpec(
             EffectCatalog.LOCK_WP_GRID, DIR + "rhombus_grid.webp",
-            8.04f, intArrayOf(0, 0, 482, 482), TextureWrap.CROP_OR_STRETCH, TextureWrap.CROP_OR_STRETCH,
+            8.04f, intArrayOf(0, 0, 482, 482), TextureWrap.REPEAT, TextureWrap.REPEAT,
             "#05131F4E", 0.42f, 1.06f, 8f, 0.42f, 1.06f, 8f,
-            0f, 0f, "#FFFFFFFF", -1, -1, 1, 40,
+            0f, 0f, "#FFFFFFFF", -1, -1, 1, 40, 1f,
         ),
         EffectTextureSpec(
             EffectCatalog.LOCK_WP_WATER, DIR + "water_ripples.webp",
             2.88f, intArrayOf(0, 0, 0, 0), TextureWrap.REPEAT, TextureWrap.CROP_OR_STRETCH,
             "#05131F4E", 2.98f, 1.04f, 1.4f, 3.68f, 1.04f, 1.4f,
-            32.619f, 0.04f, "#FFEDEDED", 1, 5, 3, 60,
+            32.619f, 0.04f, "#FFEDEDED", 1, 5, 3, 60, 1f,
         ),
         EffectTextureSpec(
             EffectCatalog.LOCK_WP_RIPPLE, DIR + "spiral_grain.webp",
             0.75f, intArrayOf(285, 0, 555, 600), TextureWrap.STRETCH, TextureWrap.STRETCH,
             "#05131F4E", 0.86f, 1.04f, 0.8f, 0.4f, 1.04f, 0.8f,
-            -30.929f, 0.03f, "#FFEDEDED", 1, 10, 3, 80,
+            -30.929f, 0.03f, "#FFEDEDED", 1, 10, 3, 80, 1f,
         ),
     )
 

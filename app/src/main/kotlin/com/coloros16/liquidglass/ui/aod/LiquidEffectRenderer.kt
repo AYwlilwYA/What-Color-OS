@@ -22,6 +22,7 @@ object LiquidEffectRenderer {
         alpha: Float = 1f,
         displacement: LiquidEffectMath.Field? = null,
         displacementGain: Float = 1f,
+        refractionGear: Int = LiquidEffectMath.DEFAULT_REFRACTION_GEAR,
     ): Bitmap? {
         if (width <= 0 || height <= 0) return null
         val base = if (source.width == width && source.height == height) {
@@ -37,7 +38,7 @@ object LiquidEffectRenderer {
         }
         val pixels = IntArray(w * h)
         base.getPixels(pixels, 0, w, 0, 0, w, h)
-        val params = LiquidEffectMath.paramsFor(strength)
+        val params = LiquidEffectMath.paramsFor(strength, refractionGear)
         val out = LiquidEffectMath.composePixels(
             pixels, w, h, params, timeSeconds,
             maskR = mask?.alpha, maskG = mask?.alpha,

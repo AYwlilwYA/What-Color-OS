@@ -18,12 +18,14 @@ import android.view.View
 import android.view.ViewConfiguration
 import com.coloros16.liquidglass.engine.SeedlingActivity
 import com.coloros16.liquidglass.engine.SeedlingCardModePolicy
+import com.coloros16.liquidglass.engine.SeedlingCardReveal
 import com.coloros16.liquidglass.engine.SeedlingDemoCards
 import com.coloros16.liquidglass.engine.SeedlingElement
 import com.coloros16.liquidglass.engine.SeedlingKind
 import com.coloros16.liquidglass.engine.SeedlingLayoutParams
 import com.coloros16.liquidglass.engine.SeedlingRectSpring
 import com.coloros16.liquidglass.engine.SeedlingSpring
+import com.coloros16.liquidglass.engine.SeedlingTakeoverMotion
 import com.coloros16.liquidglass.engine.SeedlingTemplate
 import com.coloros16.liquidglass.engine.SeedlingTimerText
 import com.coloros16.liquidglass.engine.SeedlingWaveform
@@ -249,7 +251,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val morph = morphSpring.value.coerceIn(0f, 1f)
         val smoothMorph = morph * morph * (3f - 2f * morph)
         val op = morph > 0.5f && cardMode == SeedlingCardModePolicy.Mode.OP
-        val cardRadius = if (op) 20f * density else 26f * density
+        val cardRadius = layoutParams.cardRadiusPx(density)
         val radius = h / 2f + (cardRadius - h / 2f) * smoothMorph
 
         val pool = orderedPool()
@@ -311,27 +313,32 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
             }
         }
 
-        // 绘制胶囊或展开卡片内容
+        // 绘制胶囊或展开卡片内容，透明度与真机同一交叠曲线
         mediaBtnRects.clear()
-        if (morph < 0.5f) {
-            val contentAlpha = (1f - morph * 2f).coerceIn(0f, 1f)
+        val contentA = SeedlingTakeoverMotion.contentAlpha(morph)
+        if (contentA.capsule > 0f) {
             if (primary != null) {
-                drawCompactContent(canvas, primary, regionRect, now, contentAlpha)
+                drawCompactContent(canvas, primary, regionRect, now, contentA.capsule)
             }
-        } else {
-            val contentAlpha = ((morph - 0.5f) * 2f).coerceIn(0f, 1f)
+        }
+        val cardAct = shownActivity() ?: primary
+        if (contentA.card > 0f) {
             if (op) {
-                if (primary != null) drawOpCardContent(canvas, primary, regionRect, contentAlpha, isPrimary = true)
+                if (cardAct != null) drawOpCardContent(canvas, cardAct, regionRect, contentA.card, isPrimary = true)
                 opExtras.forEachIndexed { idx, candidate ->
-                    val ct = SeedlingCardModePolicy.stackTop(t, idx + 1, h, opGap())
-                    cardRect.set(l, ct, l + w, ct + h)
-                    drawOpCardContent(canvas, candidate, cardRect, contentAlpha, isPrimary = false)
+                    val reveal = SeedlingCardReveal.progress(morph, idx + 1)
+                    val cardA = contentA.card * reveal
+                    if (cardA > 0.01f) {
+                        val ct = SeedlingCardModePolicy.stackTop(t, idx + 1, h, opGap())
+                        cardRect.set(l, ct, l + w, ct + h)
+                        drawOpCardContent(canvas, candidate, cardRect, cardA, isPrimary = false)
+                    }
                 }
-            } else if (primary != null) {
-                if (primary.expanded.template == SeedlingTemplate.MEDIA || primary.kind == SeedlingKind.MEDIA) {
-                    drawExpandedMediaCard(canvas, primary, regionRect, contentAlpha)
+            } else if (cardAct != null) {
+                if (cardAct.expanded.template == SeedlingTemplate.MEDIA || cardAct.kind == SeedlingKind.MEDIA) {
+                    drawExpandedMediaCard(canvas, cardAct, regionRect, contentA.card)
                 } else {
-                    drawExpandedGenericCard(canvas, primary, regionRect, contentAlpha)
+                    drawExpandedGenericCard(canvas, cardAct, regionRect, contentA.card)
                 }
             }
         }

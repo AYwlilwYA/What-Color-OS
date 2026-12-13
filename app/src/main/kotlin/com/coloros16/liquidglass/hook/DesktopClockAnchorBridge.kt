@@ -136,12 +136,12 @@ object DesktopClockAnchorBridge {
     fun desktopClockVisible(): Boolean = lastVisible
 
     /**
-     * 桌面上是否有真正承接换手的小部件。
+     * HOME 锚点是否有真实来源：大时钟小部件或状态栏时钟任一取到即为真。
      *
-     * 与 [desktopClockVisible] 的区别：后者把状态栏时钟也算可见，
-     * 但状态栏那颗钟不是换手目标 —— 拿它当终点就是把锁屏钟缩小飞进状态栏。
+     * 两路都是合法的换手终点（优先级见 [ClockAnchorMapper.pickHomeAnchor]）；
+     * 只有两路全空才允许原地淡出，不能拿「小部件缺席」当无终点。
      */
-    fun desktopWidgetPresent(): Boolean = widgetAnchor != null
+    fun homeAnchorPresent(): Boolean = widgetAnchor != null || statusBarAnchor != null
 
     private fun registerConfigWatcher(ctx: Context) {
         try {

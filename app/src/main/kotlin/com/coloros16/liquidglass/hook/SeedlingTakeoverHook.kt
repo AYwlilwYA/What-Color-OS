@@ -370,7 +370,20 @@ object SeedlingTakeoverHook {
         mountOriginalIslandSuppression(api, classLoader)
         mountTestCommandReceiver()
         mountMediaSource()
-        SeedlingHeadsUpHook.install(api, classLoader)
+        installSafely("headsup") { SeedlingHeadsUpHook.install(api, classLoader) }
+        installSafely("sbavoid") {
+            SeedlingStatusBarAvoid.occupyRectProvider = { SeedlingIslandWindow.currentStatusBarOccupyRect() }
+            SeedlingStatusBarAvoid.install(api, classLoader)
+        }
+    }
+
+    /** 子挂载互不拖累：任一抛异常只记日志，不中断后续安装。 */
+    private inline fun installSafely(name: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            Lg.e(TAG, "seedling-takeover: $name install failed", t)
+        }
     }
 
     private fun mountNativeData(api: XposedInterface, loader: ClassLoader, context: Context) {
@@ -749,6 +762,7 @@ object SeedlingTakeoverHook {
     fun shutdownForHotReload() {
         unregisterChangeListener()
         SeedlingHeadsUpHook.shutdown()
+        SeedlingStatusBarAvoid.shutdown()
         SeedlingMediaSource.shutdown()
         SeedlingRecordingSource.shutdown()
         SeedlingStatusSource.shutdown()

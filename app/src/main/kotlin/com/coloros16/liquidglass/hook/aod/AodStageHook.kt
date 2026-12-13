@@ -1352,12 +1352,8 @@ object AodStageHook {
         val overlay = overlayHost
         if (overlay != null && mounted[overlay] === layer) {
             if (overlayEdge == edge) {
-                // 息屏→桌面整条边就是息屏画面退场：按息屏层自身不透明度淡出，不套尾淡
-                val fade = if (edge == TransitionEdge.AOD_TO_HOME) {
-                    StageOverlayFadePolicy.aodExitAlpha(sceneLayers.aodAlpha)
-                } else {
-                    StageOverlayFadePolicy.alpha(edge, params.t, sceneLayers.homeAlpha)
-                }
+                // 一律走尾淡：息屏→桌面也不能按息屏进度提前淡，桌面窗口合成前淡完会露黑底
+                val fade = StageOverlayFadePolicy.alpha(edge, params.t, sceneLayers.homeAlpha)
                 layer.veilOverHome = edge == TransitionEdge.AOD_TO_HOME
                 if (overlay.alpha != 1f) overlay.alpha = 1f
                 layer.bindContentAlpha(fade)
@@ -3234,11 +3230,11 @@ object AodStageHook {
         syncClockAnchors(machine)
         DesktopClockAnchorBridge.publishHandoff(edge, t, staticState(layer))
         machine.onTransition(edge, t, SystemSceneMotion.clockCurve(edge))
-        // 桌面没有承接的小部件时不做平移：HOME 锚点只是状态栏小时钟，
-        // 照它飞过去就是一颗大钟横穿桌面缩进状态栏；此时按本端锚点原地淡出。
+        // 桌面端两路承接钟（大时钟小部件 / 状态栏时钟）都没有时才原地淡出；
+        // 只要有一路取到就按锚点飞过去（优先级见 ClockAnchorMapper.pickHomeAnchor）。
         val fadeInPlace = ClockHandoffPolicy.fadeInPlace(
             nativeTranslates = DesktopClockAnchorBridge.moduleTranslates(),
-            desktopWidget = DesktopClockAnchorBridge.desktopWidgetPresent(),
+            homeAnchorPresent = DesktopClockAnchorBridge.homeAnchorPresent(),
             edge = edge,
         )
         val pose = if (fadeInPlace) {
@@ -3613,10 +3609,10 @@ object AodStageHook {
     }
 
     /**
-     * 交接期系统那颗钟的可见度：推到桌面坐标的同时淡出，桌面小部件同相淡入。
+     * 交接期系统那颗钟的可见度：一边飞向 HOME 锚点一边淡出，桌面小部件同相淡入。
      *
-     * 没有桌面小部件时同样淡出——钟不再平移（见 [evaluateClockAnchor] 的原地淡出），
-     * 原地消失才是「没有换手目标」的正确收敛。
+     * 只有 HOME 锚点两路全空时才原地淡出（见 [evaluateClockAnchor]），
+     * 有状态栏时钟也照飞——那是用户点名的第二优先终点。
      */
     private fun handoffAlphaOf(edge: TransitionEdge, t: Float): Float {
         if (!DesktopClockAnchorBridge.moduleTranslates()) return 1f

@@ -34,14 +34,13 @@ object ClockHandoffPolicy {
         edge.from == SceneState.HOME || edge.to == SceneState.HOME
 
     /**
-     * 没有桌面时钟小部件时，本模块的钟在交接边上原地淡入淡出，不做平移。
+     * 桌面端没有任何承接钟（既无大时钟小部件，也无状态栏时钟）时，本模块的钟原地淡出。
      *
-     * 桌面上没有承接的那颗钟，HOME 锚点只可能来自状态栏小时钟（或兜底坐标）；
-     * 把锁屏那颗大钟缩小飞到状态栏位置，屏幕上就是一颗钟横穿桌面，与系统行为不符。
-     * 原地淡出等价于「没有换手目标」的收敛：钟在它本来该在的位置消失。
+     * HOME 锚点优先级 = 桌面大时钟小部件 > 状态栏时钟 > 淡出（见需求总账「锁屏时钟终点」条）。
+     * 只要两路里有一路取到，就必须真的把钟移过去；只有两路全空才收敛为原地淡出。
      */
-    fun fadeInPlace(nativeTranslates: Boolean, desktopWidget: Boolean, edge: TransitionEdge): Boolean =
-        nativeTranslates && !desktopWidget && handsOff(edge)
+    fun fadeInPlace(nativeTranslates: Boolean, homeAnchorPresent: Boolean, edge: TransitionEdge): Boolean =
+        nativeTranslates && !homeAnchorPresent && handsOff(edge)
 
     /** 原地淡入淡出用的锚点：取边里那颗真实在场的钟（桌面端没有钟）。 */
     fun inPlaceAnchor(edge: TransitionEdge): SceneState =

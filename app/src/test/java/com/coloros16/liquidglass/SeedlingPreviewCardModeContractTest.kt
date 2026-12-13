@@ -5,6 +5,7 @@ import com.coloros16.liquidglass.engine.SeedlingCardModePolicy
 import com.coloros16.liquidglass.engine.SeedlingCardModePolicy.Mode
 import com.coloros16.liquidglass.engine.SeedlingKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -76,6 +77,21 @@ class SeedlingPreviewCardModeContractTest {
         assertTrue("预览须用 cardStack 求当前卡", src.contains("SeedlingCardModePolicy.cardStack(cardMode"))
         assertTrue("预览 OP 竖排须用 stackTop 同源几何", src.contains("SeedlingCardModePolicy.stackTop(t, idx + 1"))
         assertTrue("预览横滑须用 cycleExpanded 环形轮换", src.contains("SeedlingCardModePolicy.cycleExpanded(cardMode"))
+    }
+
+    @Test
+    fun previewContentAlphaUsesSharedMotion() {
+        val src = preview()
+        assertTrue("预览内容透明度须与真机同源", src.contains("SeedlingTakeoverMotion.contentAlpha(morph)"))
+        assertFalse("不许再用线性半程淡入淡出", src.contains("(1f - morph * 2f)"))
+        assertFalse("不许再用展开侧线性淡入", src.contains("(morph - 0.5f) * 2f"))
+    }
+
+    @Test
+    fun previewCardRadiusUsesLayoutParams() {
+        val src = preview()
+        assertTrue("预览卡圆角须取统一摆放参数", src.contains("layoutParams.cardRadiusPx(density)"))
+        assertFalse("不许再按模式切 20f/26f 双档字面量", src.contains("else 26f * density"))
     }
 
     @Test

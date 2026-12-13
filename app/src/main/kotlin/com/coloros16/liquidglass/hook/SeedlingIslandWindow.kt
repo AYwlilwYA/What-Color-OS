@@ -34,7 +34,9 @@ import com.coloros16.liquidglass.engine.SeedlingActivity
 import com.coloros16.liquidglass.engine.SeedlingAlertPolicy
 import com.coloros16.liquidglass.engine.SeedlingAnimType
 import com.coloros16.liquidglass.engine.SeedlingAutoCollapse
+import com.coloros16.liquidglass.engine.SeedlingCapsuleWidth
 import com.coloros16.liquidglass.engine.SeedlingCardModePolicy
+import com.coloros16.liquidglass.engine.SeedlingCardReveal
 import com.coloros16.liquidglass.engine.SeedlingCardTransform
 import com.coloros16.liquidglass.engine.SeedlingCrossfade
 import com.coloros16.liquidglass.engine.SeedlingCutoutGeometry
@@ -76,6 +78,7 @@ object SeedlingIslandWindow {
     private const val WINDOW_TITLE = "LgIsland"
     private const val TICK_INTERVAL_MS = 250L
     private const val MILESTONE_SWEEP_MS = 1200L
+    private const val CARD_SWITCH_MS = 220L
     private const val POP_IN_DAMPING = 0.62f
 
     private val throttleAt = ConcurrentHashMap<String, Long>()
@@ -117,6 +120,9 @@ object SeedlingIslandWindow {
 
     @Volatile
     private var stackCandidates: List<SeedlingActivity> = emptyList()
+
+    /** 真正排队的活动数（不含主卡与左右副岛）；堆叠提示只该由它驱动。 */
+    private var stackQueuedCount: Int = 0
 
     @Volatile
     private var milestoneShownAtMs = 0L
@@ -306,7 +312,7 @@ object SeedlingIslandWindow {
             } else if (rectWasActive) {
                 rectWasActive = false
                 updateRecallRect(v)
-                v.requestLayout()
+                forceTouchRegionRefresh(v)
             }
 
             val morphActive = morphSpring.advance(dtSec)
@@ -333,7 +339,7 @@ object SeedlingIslandWindow {
                 }
                 scheduleTickIfNeeded()
                 updateRecallRect(v)
-                v.requestLayout()
+                forceTouchRegionRefresh(v)
             }
 
             val dragActiveX = dragSpringX.advance(dtSec)
@@ -383,6 +389,15 @@ object SeedlingIslandWindow {
                 }
             }
 
+            val switchFrom = v.cardSwitchFrom
+            if (switchFrom != null) {
+                if (nowMs - v.cardSwitchStartMs >= CARD_SWITCH_MS) {
+                    v.cardSwitchFrom = null
+                } else {
+                    anyActive = true
+                }
+            }
+
             if (milestoneShownAtMs > 0L) {
                 val elapsed = nowMs - milestoneShownAtMs
                 if (elapsed in 0..MILESTONE_SWEEP_MS) {
@@ -400,6 +415,8 @@ object SeedlingIslandWindow {
                 anyActive = true
             }
 
+            // 几何动画期让下一帧重算可触区域（轻量，仅请求布局）
+            if (rectActive || morphActive) v.requestLayout()
             v.invalidate()
             if (anyActive) {
                 Choreographer.getInstance().postFrameCallback(this)
@@ -516,7 +533,9 @@ object SeedlingIslandWindow {
                 startContentCrossfade(prevLabel ?: "")
             }
         }
+        // 面板展开时抑制自动展开，避免下拉通知栏被岛弹开打断；锁屏态 NotificationShade 常驻不算拉下面板
         if (a != null && newMain != null && newMain.id == a.id && morphU < 0.3f &&
+            (!BlurDrawHook.isPanelExpanded() || BlurDrawHook.isKeyguardLockedForIsland()) &&
             SeedlingAlertPolicy.shouldAutoExpand(a, a.id != prevId, prevId)
         ) {
             Lg.i(TAG, "seedling-island: auto expand alert id=${a.id} kind=${a.kind}")
@@ -686,77 +705,40 @@ object SeedlingIslandWindow {
         return hasCover || hasWave || act.compact.leading != null
     }
 
-    /** 按活动类型计算紧凑胶囊目标宽度。 */
+    /** 按活动类型计算紧凑胶囊目标宽度；测量规则在 engine，与预览复用。 */
     private fun capsuleWidthForContent(): Float {
         val act = activity
         val d = density
-        val reserve = compactAccessoryWidth() + 2f * compactBracketEdge()
-        val maxScreenW = minOf(params.capsuleScreenMaxPx(screenW), (screenW - reserve).coerceAtLeast(1f))
         val hole = capsuleCameraHole()
         val follow = SeedlingTakeoverHook.takeoverAnchorFollow()
-        val kind = hole?.let(SeedlingCutoutGeometry::classify)
-        val centered = kind == SeedlingCutoutGeometry.CutoutKind.CENTER ||
-            kind == SeedlingCutoutGeometry.CutoutKind.WATERDROP
+        val holeKind = hole?.let(SeedlingCutoutGeometry::classify)
+        val centered = holeKind == SeedlingCutoutGeometry.CutoutKind.CENTER ||
+            holeKind == SeedlingCutoutGeometry.CutoutKind.WATERDROP
         val wrap = hole != null && (follow || centered)
-
-        if (isCompactMediaActivity(act)) {
-            val capH = params.capsuleHeightPx(d)
-            val coverSize = (capH - 6f * d).coerceIn(18f * d, 24f * d)
-            val waveW = 20f * d
-            val rawW = SeedlingCutoutGeometry.compactMediaWidth(
-                if (wrap) hole else null,
-                params.holeGapPx(density),
-                params.padEndPx(density),
-                coverSize / 2f,
-                waveW,
-            )
-            val upper = minOf(maxScreenW, 220f * d)
-            val floor = (coverSize + waveW + 2f * params.padEndPx(density) + 8f * d).coerceAtMost(upper)
-            return rawW.coerceIn(floor, upper)
-        }
-
-        val minW = params.capsuleFloorPx(d).coerceAtLeast(140f)
-        val iconSize = 16f * d
-        val pad = params.padEndPx(density)
-        val trailingW = if (act?.compact?.trailing == null) 0f else 18f * d
-
-        val measuredTextW = when {
-            act == null -> 0f
-            act.kind == SeedlingKind.TIMER -> {
-                val time = SeedlingTimerText.display(act, SystemClock.elapsedRealtime()).digits
-                if (time.isEmpty()) 0f else {
-                    measurePaint.typeface = Typeface.MONOSPACE
-                    measurePaint.textSize = 12f * d
-                    measurePaint.measureText(time) + 4f * d
-                }
-            }
-            else -> {
-                val label = act.compact.label.ifEmpty { act.expanded.title }
-                if (label.isEmpty()) 0f else {
-                    measurePaint.typeface = Typeface.DEFAULT
-                    measurePaint.textSize = 12f * d
-                    measurePaint.measureText(label)
-                }
-            }
-        }
-
-        val maxTextBudget = (params.capsuleContentMaxPx(screenW) - pad * 2f - iconSize - trailingW).coerceAtLeast(48f * d)
-        val textW = measuredTextW.coerceAtMost(maxTextBudget)
-        val contentBase = maxOf(minW, pad * 2f + iconSize + 6f * d + textW + trailingW)
-        val rawW = if (wrap) {
-            SeedlingCutoutGeometry.capsuleWidth(
-                contentBase,
-                hole,
-                params.holeGapPx(density),
-                params.padEndPx(density),
-                iconSize / 2f,
-                trailingW,
-                minTextWidth = textW.coerceAtLeast(24f * d),
-            )
-        } else {
-            contentBase
-        }
-        return rawW.coerceIn(minW.coerceAtMost(maxScreenW), maxScreenW)
+        val timerAct = act?.takeIf { it.kind == SeedlingKind.TIMER }
+        val timerDigits = timerAct?.let {
+            SeedlingTimerText.display(it, SystemClock.elapsedRealtime()).digits
+        } ?: ""
+        val label = if (act == null || timerAct != null) "" else act.compact.label.ifEmpty { act.expanded.title }
+        return SeedlingCapsuleWidth.compute(
+            kind = act?.kind ?: SeedlingKind.UNKNOWN,
+            label = label,
+            timerDigits = timerDigits,
+            hasTrailing = act?.compact?.trailing != null,
+            isCompactMedia = isCompactMediaActivity(act),
+            compactAccessoryPx = compactAccessoryWidth(),
+            compactBracketEdgePx = compactBracketEdge(),
+            params = params,
+            density = d,
+            screenW = screenW,
+            hole = hole,
+            wrap = wrap,
+            measureText = { text, mono ->
+                measurePaint.typeface = if (mono) Typeface.MONOSPACE else Typeface.DEFAULT
+                measurePaint.textSize = params.capsuleTextSizePx(d)
+                measurePaint.measureText(text)
+            },
+        )
     }
 
     private val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -769,7 +751,9 @@ object SeedlingIslandWindow {
 
     private fun capsuleCameraHole(): SeedlingCutoutGeometry.Hole? {
         val hole = cutoutHole ?: return null
-        if (SeedlingCutoutGeometry.classify(hole) == SeedlingCutoutGeometry.CutoutKind.WATERDROP) return hole
+        val kind = SeedlingCutoutGeometry.classify(hole)
+        // 贴边/水滴挖孔按整块保留物理站位；只有居中圆孔收成可见圆弧，避免包围盒把胶囊撑宽
+        if (kind != SeedlingCutoutGeometry.CutoutKind.CENTER) return hole
         val r = SeedlingCutoutGeometry.roundPunchRadius(hole, 7f * density)
         return hole.copy(left = hole.centerX - r, right = hole.centerX + r, top = hole.centerY - r, bottom = hole.centerY + r)
     }
@@ -790,9 +774,22 @@ object SeedlingIslandWindow {
         val capH = params.capsuleHeightPx(density)
         val capTop = statusBarOffsetPx()
         val followsHole = SeedlingTakeoverHook.takeoverAnchorFollow()
-        val capAnchor = if (followsHole) {
+        // 宽度侧包了孔，左侧就必须由孔位反推，否则内容少的一侧会把胶囊推歪、孔与保留位错位
+        val wrapsHole = compactHole != null &&
+            SeedlingCutoutGeometry.classify(compactHole) != SeedlingCutoutGeometry.CutoutKind.NONE &&
+            (followsHole || compactHole.centerX in (screenW * 0.4f)..(screenW * 0.6f))
+        // 媒体紧凑态使用更贴边的 pad/gap 与封面宽做前导，锚点必须同口径
+        val media = isCompactMediaActivity(activity)
+        val anchorGap = if (media) params.mediaGapPx(density) else params.holeGapPx(density)
+        val anchorPad = if (media) params.mediaPadPx(density) else params.padEndPx(density)
+        val anchorLead = if (media) {
+            (capH - 6f * density).coerceIn(params.capsuleCoverMinPx(density), params.capsuleCoverMaxPx(density))
+        } else {
+            params.capsuleIconPx(density)
+        }
+        val capAnchor = if (wrapsHole) {
             SeedlingCutoutGeometry.capsuleLeft(
-                compactHole, screenW.toFloat(), capW, params.holeGapPx(density), params.padEndPx(density),
+                compactHole, screenW.toFloat(), capW, anchorGap, anchorPad, anchorLead,
             ).coerceIn(0f, (screenW - capW).coerceAtLeast(0f))
         } else {
             (screenW - capW) / 2f
@@ -858,6 +855,7 @@ object SeedlingIslandWindow {
             rectSpring.setTarget(target.left, target.top, target.width, target.height)
             ensureAnimRunning()
         }
+        SeedlingStatusBarAvoid.pushOccupy()
     }
 
     /** 从顶部挖孔紧贴尺寸以欠阻尼弹簧弹开到紧凑胶囊。 */
@@ -959,6 +957,17 @@ object SeedlingIslandWindow {
             islandView?.invalidate()
             islandView?.requestLayout()
         }
+    }
+
+    /** 岛占据屏幕的目标矩形，供状态栏图标主动避让；取目标值使避让在动画开始即到位。不占位时返回 null。 */
+    fun currentStatusBarOccupyRect(): android.graphics.Rect? {
+        val v = islandView ?: return null
+        if (!attached || recallOnlyMode || bodyAlphaSpring.target <= 0.01f || !rectSpringInitialized) return null
+        val left = rectSpring.x.target
+        val top = rectSpring.y.target
+        val w = rectSpring.w.target.coerceAtLeast(1f)
+        val h = rectSpring.h.target.coerceAtLeast(1f)
+        return android.graphics.Rect(left.toInt(), top.toInt(), (left + w).toInt(), (top + h).toInt())
     }
 
     /** 计算胶囊顶部偏移。 */
@@ -1109,9 +1118,14 @@ object SeedlingIslandWindow {
     private fun promoteSatellite(id: String) {
         val previous = activity ?: return
         if (previous.id == id || stackCandidates.none { it.id == id }) return
+        val prevIndex = stackCandidates.indexOfFirst { it.id == previous.id }
+        val nextIndex = stackCandidates.indexOfFirst { it.id == id }
         scheduler.compactSelectedId = id
         val layout = relayout()
         activity = layout.main
+        if (activity?.id != previous.id) {
+            islandView?.beginCardSwitch(previous, if (nextIndex >= prevIndex) 1 else -1)
+        }
         laneEpochMs = SystemClock.uptimeMillis()
         startContentCrossfade(previous.compact.label.ifEmpty { previous.expanded.title })
         animateToCurrentTarget()
@@ -1128,6 +1142,7 @@ object SeedlingIslandWindow {
         )
         scheduler.expandedId = if (morphU > 0.5f || morphSpring.target > 0.5f) scheduler.expandedId ?: layout.main?.id else null
         stackCandidates = listOfNotNull(layout.main, layout.left, layout.right) + layout.queued
+        stackQueuedCount = layout.queued.size
         rescheduleExpiry()
         return layout
     }
@@ -1323,6 +1338,7 @@ object SeedlingIslandWindow {
         recallOnlyMode = true
         v.bodyAlpha = 0f
         bodyAlphaSpring.snap(0f)
+        SeedlingStatusBarAvoid.pushOccupy()
         updateRecallRect(v)
         v.invalidate()
         v.requestLayout()
@@ -1350,6 +1366,7 @@ object SeedlingIslandWindow {
         }
         attached = false
         islandView = null
+        SeedlingStatusBarAvoid.pushOccupy()
         layoutParams = null
         morphU = 0f
         morphDirection = 0
@@ -1367,6 +1384,25 @@ object SeedlingIslandWindow {
     }
 
     // ------------------------------------------------------------ 触摸区限定岛矩形
+
+    /**
+     * 强制让窗口重算可触区域。insets 触区只在窗口 relayout 时才上报给 WMS，
+     * 单靠 requestLayout 不够（窗口尺寸 MATCH_PARENT 未变会被跳过），必须 updateViewLayout 触发一次。
+     */
+    private fun forceTouchRegionRefresh(v: View) {
+        val wm = windowManager
+        val lp = layoutParams
+        if (wm == null || lp == null) {
+            v.requestLayout()
+            return
+        }
+        try {
+            wm.updateViewLayout(v, lp)
+        } catch (t: Throwable) {
+            logThrottled("island-touch-refresh-fail", "seedling-island: touch region refresh failed (${t.message})", 2000L)
+            v.requestLayout()
+        }
+    }
 
     private var touchProxy: Any? = null
     private var touchAddMethod: java.lang.reflect.Method? = null
@@ -1513,6 +1549,11 @@ object SeedlingIslandWindow {
         var dragOffsetX = 0f
         var dragOffsetY = 0f
         var cardWrapCutout = false
+
+        /** 换卡过渡：旧卡内容快照与起始时刻，dir=+1 表示新卡自右侧进入。 */
+        internal var cardSwitchFrom: SeedlingActivity? = null
+        internal var cardSwitchStartMs = 0L
+        internal var cardSwitchDir = 1
 
         // 预分配复用绘制对象
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -1725,7 +1766,9 @@ object SeedlingIslandWindow {
             super.onDraw(canvas)
             if (bodyAlpha <= 0.01f || recallOnlyMode) return
             if (morphU > 0.5f) {
-                val shouldCollapse = !s6Disabled && BlurDrawHook.isPanelExpanded()
+                // 锁屏态 NotificationShade 常驻可见，不能当「面板被拉下」把用户刚展开的卡收掉
+                val shouldCollapse = !s6Disabled && BlurDrawHook.isPanelExpanded() &&
+                    !BlurDrawHook.isKeyguardLockedForIsland()
                 if (shouldCollapse && !collapseTriggered) collapseToCapsule()
                 collapseTriggered = shouldCollapse
             } else {
@@ -1766,11 +1809,11 @@ object SeedlingIslandWindow {
                 val glassOn = SeedlingTakeoverHook.takeoverGlassEnabled()
                 val cutPath = notch?.let { foreheadPath(regionRectF, cornerR, it) }
 
-                val stackLayers = if (morphU > 0.5f && !opStackActive) params.stackLayerCount(stackCandidates.size) else 0
+                val stackLayers = if (morphU > 0.5f && !opStackActive) params.stackLayerCount(1 + stackQueuedCount) else 0
                 if (stackLayers > 0) {
                     logThrottled(
                         "island-stack-layers",
-                        "seedling-island: stack layers=$stackLayers queued=${stackCandidates.size} peek=${params.stackPeekPx(d)}",
+                        "seedling-island: stack layers=$stackLayers queued=$stackQueuedCount peek=${params.stackPeekPx(d)}",
                     )
                     val stackCx = left + islandW / 2f
                     for (i in stackLayers downTo 1) {
@@ -1809,27 +1852,29 @@ object SeedlingIslandWindow {
                 actionRects.clear()
                 val act = activity ?: exitActivity
                 if (act != null) {
-                    drawContent(canvas, act, left, top, w.toFloat(), h.toFloat())
-                } else {
-                    val label = if (morphU > 0.5f) "Island Card" else "Island"
-                    canvas.drawText(label, left + islandW / 2f, top + islandH / 2f + 12f, contentPaint)
+                    val from = cardSwitchFrom
+                    val switchT = if (from != null && from.id != act.id) {
+                        ((SystemClock.uptimeMillis() - cardSwitchStartMs).toFloat() / CARD_SWITCH_MS).coerceIn(0f, 1f)
+                    } else {
+                        1f
+                    }
+                    if (from != null && from.id != act.id && switchT < 1f) {
+                        val ease = switchT * switchT * (3f - 2f * switchT)
+                        val off = 18f * d * (1f - ease) * cardSwitchDir
+                        val clipSave = canvas.save()
+                        if (cutPath != null) canvas.clipPath(cutPath) else canvas.clipRect(regionRectF)
+                        drawContent(canvas, from, left - off, top, w.toFloat(), h.toFloat(), 1f - ease, recordHits = false)
+                        canvas.restoreToCount(clipSave)
+                        drawContent(canvas, act, left + off, top, w.toFloat(), h.toFloat(), ease)
+                    } else {
+                        cardSwitchFrom = null
+                        drawContent(canvas, act, left, top, w.toFloat(), h.toFloat())
+                    }
                 }
 
                 canvas.restoreToCount(cardSave)
                 if (opStackActive) {
-                    val alpha = SeedlingTakeoverMotion.contentAlpha(morphU).card
-                    val stackHeight = opCards.fold(h.toFloat()) { sum, candidate ->
-                        sum + params.cardStackGapPx(d) + cardBodyHeight(candidate)
-                    }
-                    val save = if (alpha < 1f) {
-                        tmpRectF.set(0f, top, width.toFloat(), top + stackHeight)
-                        canvas.saveLayerAlpha(tmpRectF, (alpha * 255).toInt())
-                    } else canvas.save()
-                    try {
-                        drawOpStackExtras(canvas, left, top, w.toFloat(), h.toFloat(), glassOn)
-                    } finally {
-                        canvas.restoreToCount(save)
-                    }
+                    drawOpStackExtras(canvas, left, top, w.toFloat(), h.toFloat(), glassOn)
                 } else {
                     cardStackHits.clear()
                 }
@@ -1901,11 +1946,29 @@ object SeedlingIslandWindow {
             }
         }
 
-        private fun drawContent(canvas: Canvas, act: SeedlingActivity, left: Float, top: Float, w: Float, h: Float) {
+        /** 开始一次换卡过渡：旧卡内容横移淡出，新卡反向横移淡入。 */
+        fun beginCardSwitch(from: SeedlingActivity, dir: Int) {
+            cardSwitchFrom = from
+            cardSwitchStartMs = SystemClock.uptimeMillis()
+            cardSwitchDir = if (dir >= 0) 1 else -1
+            invalidate()
+        }
+
+        private fun drawContent(
+            canvas: Canvas,
+            act: SeedlingActivity,
+            left: Float,
+            top: Float,
+            w: Float,
+            h: Float,
+            alphaScale: Float = 1f,
+            recordHits: Boolean = true,
+        ) {
             val d = resources.displayMetrics.density
             val alpha = SeedlingTakeoverMotion.contentAlpha(morphU)
+            val keep = if (recordHits) -1 else actionRects.size
             if (alpha.capsule > 0f) {
-                val save = canvas.saveLayerAlpha(left, top, left + w, top + h, (alpha.capsule * 255).toInt())
+                val save = canvas.saveLayerAlpha(left, top, left + w, top + h, (alpha.capsule * alphaScale * 255).toInt())
                 try {
                     drawCapsuleContent(canvas, act, left, top, w, h, d)
                 } finally {
@@ -1913,7 +1976,7 @@ object SeedlingIslandWindow {
                 }
             }
             if (alpha.card > 0f) {
-                val save = canvas.saveLayerAlpha(left, top, left + w, top + h, (alpha.card * 255).toInt())
+                val save = canvas.saveLayerAlpha(left, top, left + w, top + h, (alpha.card * alphaScale * 255).toInt())
                 try {
                     drawCardContent(canvas, act, left, top + cardHeaderPx, w, h - cardHeaderPx, d)
                 } finally {
@@ -1922,6 +1985,9 @@ object SeedlingIslandWindow {
             } else {
                 actionRects.clear()
                 seekBarRect.setEmpty()
+            }
+            if (keep >= 0) {
+                while (actionRects.size > keep) actionRects.removeAt(actionRects.size - 1)
             }
         }
 
@@ -1936,7 +2002,7 @@ object SeedlingIslandWindow {
             capsuleTextPaint.reset()
             capsuleTextPaint.isAntiAlias = true
             capsuleTextPaint.color = Color.WHITE
-            capsuleTextPaint.textSize = 12f * d
+            capsuleTextPaint.textSize = params.capsuleTextSizePx(d)
             capsuleTextPaint.textAlign = Paint.Align.CENTER
             if (isTimer) {
                 capsuleTextPaint.fontFeatureSettings = "tnum"
@@ -1953,8 +2019,8 @@ object SeedlingIslandWindow {
                 SeedlingTimerText.countUpLabel(act.startedAtElapsedMs, nowElapsed, "录音中")?.let { label = it }
             }
 
-            val iconR = 8f * d
-            val trailingW = if (act.compact.trailing == null) 0f else 18f * d
+            val iconR = params.capsuleIconPx(d) / 2f
+            val trailingW = if (act.compact.trailing == null) 0f else params.capsuleTrailingPx(d)
             val layout = SeedlingCutoutGeometry.capsuleContent(
                 left, w, capsuleHole, params.holeGapPx(d), params.padEndPx(d), iconR, trailingW,
             )
@@ -2000,7 +2066,7 @@ object SeedlingIslandWindow {
                 canvas.drawText(truncate(label), textCx, textBaseline, capsuleTextPaint)
             }
 
-            drawActivityIcon(canvas, act, symCx, cy, 16f * d, Color.WHITE)
+            drawActivityIcon(canvas, act, symCx, cy, params.capsuleIconPx(d), Color.WHITE)
             val trailing = act.compact.trailing
             if (trailing is SeedlingElement.Waveform && trailing.active) {
                 drawWaveform(canvas, waveCx, cy, 9f * d, cachedWaveColors, active = true)
@@ -2012,24 +2078,26 @@ object SeedlingIslandWindow {
             canvas: Canvas, act: SeedlingActivity,
             left: Float, cy: Float, w: Float, h: Float, d: Float,
         ) {
-            val coverSize = (h - 6f * d).coerceIn(18f * d, 24f * d)
+            val coverSize = (h - 6f * d).coerceIn(params.capsuleCoverMinPx(d), params.capsuleCoverMaxPx(d))
             val halfCover = coverSize / 2f
             val waveW = 20f * d
-            val pad = minOf(params.padEndPx(d), 8f * d)
-            val gap = minOf(params.holeGapPx(d), 6f * d)
+            val pad = params.mediaPadPx(d)
+            val gap = params.mediaGapPx(d)
             val ch = capsuleHole
             val kind = ch?.let(SeedlingCutoutGeometry::classify) ?: SeedlingCutoutGeometry.CutoutKind.NONE
+            val holeW = ch?.width ?: 0f
 
             val coverCx: Float
             val waveCx: Float
             when (kind) {
                 SeedlingCutoutGeometry.CutoutKind.LEFT -> {
-                    coverCx = ch!!.right + gap + halfCover
+                    // 孔贴左：胶囊左内边距+间隙之后是孔位，封面贴孔右
+                    coverCx = left + pad + gap + holeW + gap + halfCover
                     waveCx = left + w - pad - waveW / 2f
                 }
                 SeedlingCutoutGeometry.CutoutKind.RIGHT -> {
                     coverCx = left + pad + halfCover
-                    waveCx = ch!!.left - gap - waveW / 2f
+                    waveCx = left + w - pad - gap - holeW - gap - waveW / 2f
                 }
                 else -> {
                     coverCx = left + pad + halfCover
@@ -2494,21 +2562,29 @@ object SeedlingIslandWindow {
             val gap = params.cardStackGapPx(d)
             val rr = params.cardRadiusPx(d)
             val baseId = System.identityHashCode(this)
+            val cardAlpha = SeedlingTakeoverMotion.contentAlpha(morphU).card
             var ct = top + h + gap
             opCards.forEachIndexed { idx, a ->
+                val reveal = SeedlingCardReveal.progress(morphU, idx)
+                val alpha = cardAlpha * reveal
                 val rowH = cardBodyHeight(a)
-                val r = RectF(left, ct, left + w, ct + rowH)
+                val rowTop = ct
+                val r = RectF(left, rowTop, left + w, rowTop + rowH)
+                ct += rowH + gap
+                if (alpha <= 0.01f) return@forEachIndexed
                 val localLeft = left - bodyOffsetX
-                val localTop = ct - bodyOffsetY
+                val localTop = r.top - bodyOffsetY
                 cardStackHits += ActionHit(RectF(localLeft, localTop, localLeft + w, localTop + rowH), a.id)
+                val layerSave = canvas.saveLayerAlpha(r, (alpha * 255f).toInt().coerceIn(0, 255))
                 val cardSave = canvas.save()
+                canvas.translate(0f, SeedlingCardReveal.slideOffsetPx(reveal, 12f * d))
                 scalePressedCard(canvas, a.id, r.centerX(), r.centerY())
 
                 if (glassOn) {
                     val secId = baseId + 100 + idx
                     drawGlassCardBackground(
                         canvas, secId, w.toInt().coerceAtLeast(1), rowH.toInt().coerceAtLeast(1),
-                        r, rr, null, 1f, left, ct,
+                        r, rr, null, 1f, left, rowTop,
                     )
                 } else {
                     fillPaint.shader = null
@@ -2521,11 +2597,11 @@ object SeedlingIslandWindow {
 
                 val savedSeek = RectF(seekBarRect)
                 stackSecondaryDrawing = true
-                drawCardContent(canvas, a, left, ct, w, rowH, d)
+                drawCardContent(canvas, a, left, rowTop, w, rowH, d)
                 stackSecondaryDrawing = false
                 canvas.restoreToCount(cardSave)
+                canvas.restoreToCount(layerSave)
                 seekBarRect.set(savedSeek)
-                ct += rowH + gap
             }
         }
 
@@ -3043,9 +3119,13 @@ object SeedlingIslandWindow {
                                 SeedlingCardModePolicy.Mode.APPLE, stackCandidates, scheduler.expandedId, dir,
                             )
                             if (newId != null && newId != scheduler.expandedId) {
+                                val prevAct = activity
                                 scheduler.expandedId = newId
                                 val nl = relayout()
                                 activity = nl.main
+                                if (prevAct != null && activity?.id != prevAct.id) {
+                                    islandView?.beginCardSwitch(prevAct, dir)
+                                }
                                 animateToCurrentTarget()
                                 scheduleTickIfNeeded()
                                 requestLayout()
@@ -3082,11 +3162,24 @@ object SeedlingIslandWindow {
                         return true
                     }
                     val stackHit = cardStackHits.firstOrNull { it.rect.contains(upLx, upLy) }
+                    if (stackHit == null && morphU > 0.5f && cardStackHits.isNotEmpty()) {
+                        logThrottled(
+                            "island-stack-miss",
+                            "seedling-island: stack tap miss local=(${upLx.toInt()},${upLy.toInt()}) " +
+                                "rects=${cardStackHits.joinToString("|") { "${it.id}:[${it.rect.left.toInt()},${it.rect.top.toInt()},${it.rect.right.toInt()},${it.rect.bottom.toInt()}]" }} " +
+                                "actions=${actionRects.joinToString("|") { "${it.action.id}:[${it.rect.left.toInt()},${it.rect.top.toInt()},${it.rect.right.toInt()},${it.rect.bottom.toInt()}]" }}",
+                            500L,
+                        )
+                    }
                     if (stackHit != null && morphU > 0.5f) {
                         logThrottled("island-stack-tap", "seedling-island: stack card tapped id=${stackHit.id}")
+                        val prevAct = activity
                         scheduler.expandedId = stackHit.id
                         val nl = relayout()
                         activity = nl.main
+                        if (prevAct != null && activity?.id != prevAct.id) {
+                            islandView?.beginCardSwitch(prevAct, 1)
+                        }
                         animateToCurrentTarget()
                         scheduleTickIfNeeded()
                         requestLayout()

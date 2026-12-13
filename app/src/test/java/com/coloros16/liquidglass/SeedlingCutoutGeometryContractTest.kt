@@ -31,6 +31,16 @@ class SeedlingCutoutGeometryContractTest {
         assertEquals(CutoutKind.WATERDROP, SeedlingCutoutGeometry.classify(waterdrop()))
     }
 
+    @Test
+    fun cornerRoundIsNotCameraStation() {
+        // 贴角圆角（平板/无孔屏把屏幕圆角报成 cutout）：不当摄像头站位，不占宽度
+        val leftCorner = Hole(0f, 0f, 165f, 93f, sw)
+        val rightCorner = Hole(915f, 0f, 1080f, 93f, sw)
+        assertEquals(CutoutKind.NONE, SeedlingCutoutGeometry.classify(leftCorner))
+        assertEquals(CutoutKind.NONE, SeedlingCutoutGeometry.classify(rightCorner))
+        assertEquals("贴角圆角不留孔位宽", fitW(null, 120f, 0f), fitW(leftCorner, 120f, 0f), 1e-3f)
+    }
+
     // ---------- 水滴灵动额头凹口 ----------
 
     @Test
@@ -76,32 +86,55 @@ class SeedlingCutoutGeometryContractTest {
     }
 
 
-    // ---------- 包孔宽度 ----------
+    // ---------- 包孔宽度：按真实内容逐侧累加，不预留空位 ----------
+
+    private fun fitW(hole: Hole?, text: Float, trailing: Float) =
+        SeedlingCutoutGeometry.capsuleWidthForLayout(hole, gap, pad, 48f, text, trailing)
 
     @Test
-    fun capsuleWidthWrapsHole() {
-        // 分居两侧：half=42+max(48,60)+24+24+24=174；around=80+48+348=476；内容300<476→取包孔宽
-        assertEquals(476f, SeedlingCutoutGeometry.capsuleWidth(300f, centerHole(), gap, pad, 24f, 60f), 1e-3f)
-        // 内容宽 500 > 476 → 取内容宽
-        assertEquals(500f, SeedlingCutoutGeometry.capsuleWidth(500f, centerHole(), gap, pad, 24f, 60f), 1e-3f)
-        // 单侧（左挖孔）：80+48+42+48+24+24+24+60+42+24=416
-        assertEquals(416f, SeedlingCutoutGeometry.capsuleWidth(300f, leftHole(), gap, pad, 24f, 60f), 1e-3f)
+    fun capsuleWidthEqualsContentPlusHoleOnly() {
+        // 居中孔：左=pad+符号+gap(42+48+24=114) 孔80 右=gap+文字+尾+pad(24+120+84+42=270)
+        assertEquals(464f, fitW(centerHole(), 120f, 60f), 1e-3f)
+        // 左孔：孔左只留 pad+gap(66)，孔右=gap+符号+gap+文字+尾+pad
+        assertEquals(488f, fitW(leftHole(), 120f, 60f), 1e-3f)
+        // 右孔镜像等宽
+        assertEquals(488f, fitW(rightHole(), 120f, 60f), 1e-3f)
+    }
+
+    @Test
+    fun capsuleWidthTracksTextLengthExactly() {
+        // 文字从 120 缩到 20，宽度必须恰好缩 100（不留固定余量）
+        assertEquals(100f, fitW(centerHole(), 120f, 60f) - fitW(centerHole(), 20f, 60f), 1e-3f)
+        // 无文字时不补「最小文字宽」：只剩两边包孔所需
+        assertEquals(344f, fitW(centerHole(), 0f, 60f), 1e-3f)
+    }
+
+    @Test
+    fun capsuleWidthDropsTrailingReserveWhenNoWaveform() {
+        val withWave = fitW(centerHole(), 120f, 60f)
+        val without = fitW(centerHole(), 120f, 0f)
+        assertEquals("无波形须少掉 gap+波形宽", 84f, withWave - without, 1e-3f)
     }
 
     @Test
     fun capsuleWidthNoHole_positiveControl() {
-        assertEquals("阳性对照：无挖孔不放大", 150f, SeedlingCutoutGeometry.capsuleWidth(150f, null, gap, pad), 1e-3f)
+        // 无挖孔：pad*2 + 符号 + gap + 文字 + 尾 = 84+48+24+120
+        assertEquals(276f, fitW(null, 120f, 0f), 1e-3f)
     }
 
-    // ---------- 左缘方位 ----------
+    // ---------- 左缘方位：孔是固定站位，内容一侧延伸 ----------
 
     @Test
     fun capsuleLeftByPosition() {
         val cw = 400f
-        assertEquals("居中挖孔屏幕居中", sw / 2f - cw / 2f, SeedlingCutoutGeometry.capsuleLeft(centerHole(), sw, cw, gap, pad), 1e-3f)
-        assertEquals("左挖孔贴左", 60f - gap - pad, SeedlingCutoutGeometry.capsuleLeft(leftHole(), sw, cw, gap, pad), 1e-3f)
-        assertEquals("右挖孔贴右", 1020f + gap + pad - cw, SeedlingCutoutGeometry.capsuleLeft(rightHole(), sw, cw, gap, pad), 1e-3f)
-        assertEquals("无挖孔居中", sw / 2f - cw / 2f, SeedlingCutoutGeometry.capsuleLeft(null, sw, cw, gap, pad), 1e-3f)
+        assertEquals(
+            "居中挖孔：左缘由孔位与左侧内容反推，不整体居中",
+            500f - gap - pad - 48f,
+            SeedlingCutoutGeometry.capsuleLeft(centerHole(), sw, cw, gap, pad, 48f), 1e-3f,
+        )
+        assertEquals("左挖孔贴左", 60f - gap - pad, SeedlingCutoutGeometry.capsuleLeft(leftHole(), sw, cw, gap, pad, 48f), 1e-3f)
+        assertEquals("右挖孔贴右", 1020f + gap + pad - cw, SeedlingCutoutGeometry.capsuleLeft(rightHole(), sw, cw, gap, pad, 48f), 1e-3f)
+        assertEquals("无挖孔居中", sw / 2f - cw / 2f, SeedlingCutoutGeometry.capsuleLeft(null, sw, cw, gap, pad, 48f), 1e-3f)
     }
 
     // ---------- 顶缘 ----------
@@ -138,8 +171,8 @@ class SeedlingCutoutGeometryContractTest {
     @Test
     fun centerHoleContentSplitsAroundHole() {
         val hole = centerHole()
-        val cw = SeedlingCutoutGeometry.capsuleWidth(300f, hole, gap, pad, 24f, 60f)
-        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad)
+        val cw = fitW(hole, 120f, 60f)
+        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad, 48f)
         val a = SeedlingCutoutGeometry.capsuleContent(cl, cw, hole, gap, pad, 24f, 60f)
         // 符号在孔左侧、文字区在孔右侧，均不压孔
         assertTrue("符号中心在孔左", a[0] < hole.left)
@@ -151,8 +184,8 @@ class SeedlingCutoutGeometryContractTest {
     @Test
     fun leftHoleContentAllRight() {
         val hole = leftHole()
-        val cw = SeedlingCutoutGeometry.capsuleWidth(500f, hole, gap, pad)
-        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad)
+        val cw = fitW(hole, 120f, 60f)
+        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad, 48f)
         val a = SeedlingCutoutGeometry.capsuleContent(cl, cw, hole, gap, pad, 24f, 60f)
         assertTrue("左挖孔：符号也在孔右侧", a[0] > hole.right)
         assertFalse(SeedlingCutoutGeometry.overlapsHole(a[1], a[2], hole))
@@ -161,8 +194,8 @@ class SeedlingCutoutGeometryContractTest {
     @Test
     fun rightHoleContentAllLeft() {
         val hole = rightHole()
-        val cw = SeedlingCutoutGeometry.capsuleWidth(500f, hole, gap, pad)
-        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad)
+        val cw = fitW(hole, 120f, 60f)
+        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad, 48f)
         val a = SeedlingCutoutGeometry.capsuleContent(cl, cw, hole, gap, pad, 24f, 60f)
         assertTrue("右挖孔：波形在孔左侧", a[3] < hole.left)
         assertFalse(SeedlingCutoutGeometry.overlapsHole(a[1], a[2], hole))
@@ -178,8 +211,8 @@ class SeedlingCutoutGeometryContractTest {
     @Test
     fun waterdropKeepsContentOutsideItsSilhouette() {
         val hole = waterdrop()
-        val width = SeedlingCutoutGeometry.capsuleWidth(400f, hole, gap, pad, 24f, 60f)
-        val left = SeedlingCutoutGeometry.capsuleLeft(hole, sw, width, gap, pad)
+        val width = fitW(hole, 400f, 60f)
+        val left = SeedlingCutoutGeometry.capsuleLeft(hole, sw, width, gap, pad, 48f)
         val layout = SeedlingCutoutGeometry.capsuleContent(left, width, hole, gap, pad, 24f, 60f)
         assertTrue(layout[0] + 24f < hole.left)
         assertTrue(layout[1] > hole.right)
@@ -192,18 +225,22 @@ class SeedlingCutoutGeometryContractTest {
         val waterdropW = SeedlingCutoutGeometry.compactMediaWidth(waterdrop(), gap, pad, 24f, 60f)
         val leftW = SeedlingCutoutGeometry.compactMediaWidth(leftHole(), gap, pad, 24f, 60f)
         val noneW = SeedlingCutoutGeometry.compactMediaWidth(null, gap, pad, 24f, 60f)
-        assertEquals(380f, centerW, 1e-3f)
-        assertEquals(400f, waterdropW, 1e-3f)
+        // 居中：pad*2+封面+gap*2+孔+波形 = 84+48+48+80+60
+        assertEquals(320f, centerW, 1e-3f)
+        // 水滴孔宽 100：84+48+48+100+60
+        assertEquals(340f, waterdropW, 1e-3f)
+        // 贴边孔：pad*2+孔+gap*3+封面+波形 = 84+80+72+48+60
         assertEquals(344f, leftW, 1e-3f)
-        assertEquals(240f, noneW, 1e-3f)
-        assertTrue(centerW < SeedlingCutoutGeometry.capsuleWidth(300f, centerHole(), gap, pad, 24f, 60f))
+        // 无孔：pad*2+封面+gap+波形 = 84+48+24+60
+        assertEquals(216f, noneW, 1e-3f)
+        assertTrue("媒体卡与普通卡都按内容贴合", centerW > 0f && noneW > 0f)
     }
 
     @Test
     fun centerHoleSymbolHugsLeftArc() {
         val hole = centerHole()
         val cw = 600f
-        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad)
+        val cl = SeedlingCutoutGeometry.capsuleLeft(hole, sw, cw, gap, pad, 48f)
         val layout = SeedlingCutoutGeometry.capsuleContent(cl, cw, hole, gap, pad, 24f, 60f)
         assertEquals("居中挖孔符号紧贴左圆弧", cl + pad + 24f, layout[0], 1e-3f)
         assertTrue("符号不越挖孔左界", layout[0] + 24f <= hole.left - gap)

@@ -34,6 +34,8 @@ object AodContinuousHook {
     private const val FIELD_MASK_16 = "mAODMask"
     private const val METHOD_MASK_INIT_16 = "checkAodBlackLayoutBeforeAnim"
     private const val METHOD_MASK_OFF_16 = "hideAodBlackView"
+    /** C16 所有「亮黑幕」入口的总闸：内部路径都经它把容器设成 VISIBLE。 */
+    private const val METHOD_MASK_SHOW_16 = "showAodBlackLayout"
 
     /** 息屏请求提前量：赶在系统的转场客户端重置（会落到关屏）之前进入客户端列表。 */
     private const val DOZE_LEAD_MS = 120L
@@ -47,6 +49,7 @@ object AodContinuousHook {
     private var gateAt = 0L
     private var gateOn = false
     private var requestScreenState: Method? = null
+    private var isDreamingMethod: Method? = null
     private var dozeTask: Runnable? = null
 
     /** 窗口钩子里拿到的显示状态机实例：C16 的黑幕宿主与它不同对象，解阻塞仍要回到它。 */
@@ -93,6 +96,9 @@ object AodContinuousHook {
                 String::class.java,
             ).apply { isAccessible = true }
         }.getOrNull()
+        // 诊断用：息屏请求只有在 isDreaming() 为真时才会被系统接受（C16 实为静默 no-op）
+        isDreamingMethod = runCatching { cls.getDeclaredMethod("isDreaming") }.getOrNull()
+            ?: runCatching { cls.getMethod("isDreaming") }.getOrNull()
         var hooks = 0
         hooks += hookWindow(cls)
         var maskHost = "none"
@@ -103,7 +109,7 @@ object AodContinuousHook {
             // C16 的 AODDisplayUtil 没有这两个方法，黑幕在独立控制器类里
             val maskCls = runCatching { Class.forName(CLASS_MASK_HOST_16, false, classLoader) }.getOrNull()
             if (maskCls != null) {
-                maskHooks = hookMaskInit16(maskCls) + hookOffMask16(maskCls)
+                maskHooks = hookMaskInit16(maskCls) + hookOffMask16(maskCls) + hookShowMask16(maskCls)
                 if (maskHooks > 0) maskHost = "controller"
             }
         }
@@ -210,6 +216,31 @@ object AodContinuousHook {
         0
     }
 
+    /**
+     * C16 亮幕总闸：接管时照常取到容器（别处会存下返回值），取完立刻让容器 GONE。
+     *
+     * 只藏 [FIELD_MASK_16] 那颗子视图不够——`initMaskView` / `showAodMask` /
+     * `setAodMaskVisibleWhileNotInDuration` 都会把容器重新设成 VISIBLE 再点亮子视图，
+     * 屏上就是一整块纯黑盖住本层息屏。容器关掉后，子视图再设 VISIBLE 也无效；
+     * 系统自己的 `iSAodBlackLayoutShow` 已置真，后续 show 调用会直接短路，不会再翻上来。
+     */
+    private fun hookShowMask16(cls: Class<*>): Int = try {
+        val m = cls.getDeclaredMethod(METHOD_MASK_SHOW_16)
+        api!!.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept { chain ->
+            val layout = chain.proceed()
+            if (active()) {
+                hideMask16(chain.getThisObject())
+                (layout as? View)?.visibility = View.GONE
+                Lg.i(TAG, "continuous-mask-skip show16")
+            }
+            layout
+        }
+        1
+    } catch (t: Throwable) {
+        Lg.i(TAG, "continuous-maskshow16-miss ${t.javaClass.simpleName}")
+        0
+    }
+
     private fun hideMask(cls: Class<*>, target: Any) {
         val view = runCatching {
             cls.getDeclaredField(FIELD_MASK).apply { isAccessible = true }.get(target)
@@ -256,10 +287,13 @@ object AodContinuousHook {
                     REASON_REQUEST,
                 )
             }.isSuccess
+            val dreaming = runCatching {
+                isDreamingMethod?.invoke(target) as? Boolean
+            }.getOrNull()
             Lg.i(
                 TAG,
                 "continuous-doze state=${AodContinuousPolicy.stateAtWindowEnd()} " +
-                    "hold=${AodContinuousPolicy.DOZE_HOLD_MS}ms ok=$ok",
+                    "hold=${AodContinuousPolicy.DOZE_HOLD_MS}ms ok=$ok dreaming=$dreaming",
             )
         }
         dozeTask = task

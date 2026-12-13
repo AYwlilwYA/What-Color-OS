@@ -13,7 +13,7 @@ class SeedlingLayoutParamsTest {
     @Test
     fun defaultsMatchCurrentIslandGeometry() {
         assertEquals(30f, p.capsuleHeightDp, 0f)
-        assertEquals(100f, p.capsuleFloorDp, 0f)
+        assertEquals(0f, p.capsuleFloorDp, 0f)
         assertEquals(8f, p.holeGapDp, 0f)
         assertEquals(14f, p.padEndDp, 0f)
         assertEquals(24f, p.satelliteSizeDp, 0f)
@@ -27,6 +27,23 @@ class SeedlingLayoutParamsTest {
         assertEquals(16f, p.mediaTitleSp, 0f)
         assertEquals(12f, p.mediaSubtitleSp, 0f)
         assertEquals(11f, p.lyricSp, 0f)
+    }
+
+    @Test
+    fun capsuleRenderMetricsDefaultsAndPx() {
+        assertEquals(12f, p.capsuleTextSp, 0f)
+        assertEquals(16f, p.capsuleIconDp, 0f)
+        assertEquals(18f, p.capsuleTrailingDp, 0f)
+        assertEquals(18f, p.capsuleCoverMinDp, 0f)
+        assertEquals(24f, p.capsuleCoverMaxDp, 0f)
+        assertEquals(12f * 3f, p.capsuleTextSizePx(3f), 0.01f)
+        assertEquals(16f * 3f, p.capsuleIconPx(3f), 0.01f)
+        assertEquals(18f * 3f, p.capsuleTrailingPx(3f), 0.01f)
+        assertEquals(18f * 3f, p.capsuleCoverMinPx(3f), 0.01f)
+        assertEquals(24f * 3f, p.capsuleCoverMaxPx(3f), 0.01f)
+        assertEquals(0f, p.copy(capsuleTrailingDp = -4f).capsuleTrailingPx(3f), 0f)
+        assertTrue(p.copy(capsuleTextSp = 0f).capsuleTextSizePx(3f) > 0f)
+        assertTrue(p.copy(capsuleIconDp = 0f).capsuleIconPx(3f) > 0f)
     }
 
     @Test

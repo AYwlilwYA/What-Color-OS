@@ -3,6 +3,7 @@ package com.coloros16.liquidglass
 import com.coloros16.liquidglass.engine.StageOverlayFadePolicy
 import com.coloros16.liquidglass.engine.TransitionEdge
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -101,22 +102,22 @@ class StageOverlayFadePolicyTest {
         }
     }
 
-    /** 息屏→桌面：整条边就是息屏退场，不套尾淡，否则桌面先亮再被压暗一次。 */
+    /** 息屏→桌面与其余边同一条尾淡：整条边不透明到末段才交给真桌面。 */
     @Test
-    fun aodExitFadesAcrossWholeEdge() {
-        assertEquals(1f, StageOverlayFadePolicy.aodExitAlpha(1f), eps)
-        assertEquals(0f, StageOverlayFadePolicy.aodExitAlpha(0f), eps)
-        assertEquals(0.5f, StageOverlayFadePolicy.aodExitAlpha(0.5f), eps)
-        assertEquals(0f, StageOverlayFadePolicy.aodExitAlpha(-1f), eps)
-        assertEquals(1f, StageOverlayFadePolicy.aodExitAlpha(2f), eps)
-        var prev = 1.1f
-        var a = 1f
-        while (a >= -eps) {
-            val v = StageOverlayFadePolicy.aodExitAlpha(a)
-            assertTrue("a=$a 回弹：$prev -> $v", v <= prev + eps)
-            prev = v
-            a -= 0.02f
+    fun aodExitFollowsSharedTail() {
+        for (t in listOf(0f, 0.3f, 0.7f, StageOverlayFadePolicy.TAIL_START, 0.9f, 1f)) {
+            assertEquals(
+                "t=$t 与尾淡同值",
+                StageOverlayFadePolicy.tail(t),
+                StageOverlayFadePolicy.alpha(TransitionEdge.AOD_TO_HOME, t, 0f),
+                eps,
+            )
         }
+        assertFalse(
+            "不许按息屏进度提前淡（300ms 窗内淡完会露下层黑底）",
+            File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt").readText()
+                .contains("aodExitAlpha"),
+        )
     }
 
     /** 覆盖窗承载息屏→桌面必须自铺黑底：不自铺会先露桌面再压暗。 */
@@ -132,7 +133,7 @@ class StageOverlayFadePolicyTest {
         )
         assertTrue("撤层要复位开关", layer.contains("veilOverHome = false"))
         val stage = File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt").readText()
-        assertTrue("覆盖窗分支按息屏进度淡出", stage.contains("StageOverlayFadePolicy.aodExitAlpha(sceneLayers.aodAlpha)"))
+        assertTrue("覆盖窗分支走同一条尾淡", stage.contains("StageOverlayFadePolicy.alpha(edge, params.t, sceneLayers.homeAlpha)"))
         assertTrue("只在息屏→桌面置位", stage.contains("layer.veilOverHome = edge == TransitionEdge.AOD_TO_HOME"))
         assertTrue("非覆盖窗分支清位", stage.contains("layer.veilOverHome = false"))
     }

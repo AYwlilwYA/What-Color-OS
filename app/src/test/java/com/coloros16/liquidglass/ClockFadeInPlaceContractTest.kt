@@ -1,7 +1,6 @@
 package com.coloros16.liquidglass
 
 import com.coloros16.liquidglass.engine.ClockHandoffPolicy
-import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.TransitionEdge
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,8 +8,10 @@ import org.junit.Test
 import java.io.File
 
 /**
- * 无桌面钟时原地淡出：舞台必须问「桌面有没有承接的小部件」，
- * 而不是把状态栏那颗小时钟当换手目标（照它飞 = 大钟横穿桌面缩进状态栏）。
+ * 原地淡出只留给「桌面端两路承接钟都没有」：有状态栏时钟就必须飞过去。
+ *
+ * 需求总账明确 HOME 终点优先级 = 大时钟小部件 > 状态栏时钟 > 淡出；
+ * 曾经把「状态栏钟不算换手目标」写成原地淡出，真机表现为大钟卡在锁屏位不动。
  */
 class ClockFadeInPlaceContractTest {
 
@@ -37,34 +38,42 @@ class ClockFadeInPlaceContractTest {
         return sb.toString()
     }
 
-    /** 桥口必须区分「小部件」与「状态栏时钟」两种可见度。 */
+    /** 桥口必须能回答「有没有任何承接钟」，不能把状态栏钟漏掉。 */
     @Test
-    fun bridgeExposesWidgetOnlyVisibility() {
+    fun bridgeExposesHomeAnchorPresence() {
         val src = bridge()
-        assertTrue("有只算小部件的入口", src.contains("fun desktopWidgetPresent(): Boolean = widgetAnchor != null"))
+        assertTrue(
+            "两路合并的判口",
+            src.contains("fun homeAnchorPresent(): Boolean = widgetAnchor != null || statusBarAnchor != null"),
+        )
+        assertTrue("写小部件 alpha 仍只看小部件位", src.contains("moduleTranslates() && widgetAnchor != null"))
         assertTrue("状态栏口径仍在（其它链路要它）", src.contains("fun desktopClockVisible(): Boolean = lastVisible"))
     }
 
     /** 姿态求值必须走 fadeInPlace 决策，并按非桌面端锚点原地淡出。 */
     @Test
-    fun stageEvaluatesInPlaceWhenNoDesktopWidget() {
+    fun stageAsksForAnyHomeAnchor() {
         val b = body(stage(), "evaluateClockAnchor").replace("\r\n", "\n")
         assertTrue(
-            "问策略：补平移 ∧ 无小部件 ∧ 交接边",
+            "问策略：补平移 ∧ 有无承接钟 ∧ 交接边",
             b.contains("ClockHandoffPolicy.fadeInPlace(") &&
-                b.contains("DesktopClockAnchorBridge.desktopWidgetPresent()"),
+                b.contains("DesktopClockAnchorBridge.homeAnchorPresent()"),
+        )
+        assertFalse(
+            "不许再拿「只有小部件」当无终点判据",
+            b.contains("homeAnchorPresent = DesktopClockAnchorBridge.desktopWidgetPresent()"),
         )
         assertTrue(
             "原地淡出取非桌面端锚点",
             b.contains("ClockHandoffPolicy.inPlaceAnchor(edge)"),
         )
         assertTrue(
-            "有承接钟时仍走状态机插值",
+            "有承接钟时走状态机插值",
             b.contains("} else {\n            machine.pose\n        }"),
         )
     }
 
-    /** 交接透明度不再以状态栏时钟在场为前提，否则无小部件时钟会满亮飞走。 */
+    /** 交接透明度不再以状态栏时钟在场为前提，否则有终点时时钟会满亮飞走。 */
     @Test
     fun handoffFadeDoesNotRequireStatusBarClock() {
         val b = body(stage(), "handoffAlphaOf").replace("\r\n", "\n")
@@ -76,29 +85,31 @@ class ClockFadeInPlaceContractTest {
         assertTrue("让位档照旧不动", b.contains("moduleTranslates()"))
     }
 
-    /** 阳性对照：策略层真把「无小部件」判成原地淡出，否则上面的接线也没意义。 */
+    /** 阳性对照：策略层把「有承接钟」判成必须平移，否则上面的接线也没意义。 */
     @Test
-    fun positiveControlPolicyActuallyDecidesInPlace() {
+    fun positiveControlPolicyTranslatesWheneverHomeAnchorExists() {
         assertTrue(
+            "两路全无才原地淡出",
             ClockHandoffPolicy.fadeInPlace(
                 nativeTranslates = true,
-                desktopWidget = false,
+                homeAnchorPresent = false,
                 edge = TransitionEdge.LOCK_TO_HOME,
             ),
         )
         assertFalse(
+            "有承接钟（小部件或状态栏钟）⇒ 平移",
             ClockHandoffPolicy.fadeInPlace(
                 nativeTranslates = true,
-                desktopWidget = true,
+                homeAnchorPresent = true,
                 edge = TransitionEdge.LOCK_TO_HOME,
             ),
         )
         assertTrue(ClockHandoffPolicy.handsOff(TransitionEdge.LOCK_TO_HOME))
         assertFalse(ClockHandoffPolicy.handsOff(TransitionEdge.LOCK_TO_AOD))
-        // 状态栏时钟存在也不改变决策：决策只看小部件位
-        assertTrue(
-            "小部件位为假就是原地淡出（与状态栏时钟无关）",
-            ClockHandoffPolicy.fadeInPlace(true, false, TransitionEdge.LOCK_TO_HOME),
+        // 常态档（C15/C16 无灵感时钟）下，状态栏钟在就一定会飞
+        assertFalse(
+            "有状态栏钟时不许原地淡出",
+            ClockHandoffPolicy.fadeInPlace(true, true, TransitionEdge.LOCK_TO_HOME),
         )
     }
 }

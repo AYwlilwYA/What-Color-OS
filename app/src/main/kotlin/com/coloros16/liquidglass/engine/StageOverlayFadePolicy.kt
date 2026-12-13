@@ -25,12 +25,4 @@ object StageOverlayFadePolicy {
         if (edge != TransitionEdge.LOCK_TO_HOME) return tail
         return minOf(tail, (1f - homeAlpha).coerceIn(0f, 1f))
     }
-
-    /**
-     * 息屏→桌面的覆盖层不透明度：整条边就是息屏画面退场，直接取息屏层自身进度。
-     *
-     * 不能套尾淡：桌面在息屏窗撤掉那一刻就已经亮起来，尾淡会让整块息屏层以全不透明
-     * 盖在桌面上再淡出，实测成一记压暗脉动（YAVG 112→75→112）。
-     */
-    fun aodExitAlpha(aodAlpha: Float): Float = aodAlpha.coerceIn(0f, 1f)
 }

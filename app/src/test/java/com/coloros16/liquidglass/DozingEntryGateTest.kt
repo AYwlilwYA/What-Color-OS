@@ -145,6 +145,7 @@ class DozingEntryGateTest {
         assertTrue("C16 黑幕宿主类名", hook.contains("com.oplus.systemui.aod.anim.OplusAODMaskAnimController"))
         assertTrue("C16 初始化时机点", hook.contains("checkAodBlackLayoutBeforeAnim"))
         assertTrue("C16 收尾时机点", hook.contains("hideAodBlackView"))
+        assertTrue("C16 亮幕总闸（initMaskView/showAodMask 都经它把容器点亮）", hook.contains("showAodBlackLayout"))
         assertTrue("C16 黑幕字段", hook.contains("FIELD_MASK_16 = \"mAODMask\""))
         assertTrue(
             "C16 路径必须只在 C15 方法缺失时才探（两代同名方法不重叠）",

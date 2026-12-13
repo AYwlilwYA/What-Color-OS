@@ -212,8 +212,9 @@ class AodTransitionFlashContractTest {
                 prep.contains("mountOverlayStageForAodExit(edge)"),
         )
         assertTrue(
-            "息屏→桌面按息屏进度整段淡出，不套尾淡",
-            src.contains("StageOverlayFadePolicy.aodExitAlpha(sceneLayers.aodAlpha)"),
+            "息屏→桌面走同一条尾淡（按息屏进度提前淡完会露下层黑底）",
+            src.contains("StageOverlayFadePolicy.alpha(edge, params.t, sceneLayers.homeAlpha)") &&
+                !src.contains("aodExitAlpha"),
         )
         val removal = body(src, "scheduleOverlayRemoval")
         assertTrue("预建窗撤窗任务要认 token", removal.contains("if (token != overlayReleaseToken) return@Runnable"))

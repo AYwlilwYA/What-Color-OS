@@ -10,11 +10,22 @@ data class SeedlingLayoutParams(
     // 胶囊
     val capsuleHeightDp: Float = 30f,
     val capsuleThicknessScale: Float = 1f,
-    val capsuleFloorDp: Float = 100f,
+    /** 胶囊最小宽下限（dp）；0=不设下限，完全按内容贴合。 */
+    val capsuleFloorDp: Float = 0f,
     val capsuleContentMaxRatio: Float = 0.6f,
     val capsuleScreenMaxRatio: Float = 0.92f,
     val holeGapDp: Float = 8f,
     val padEndDp: Float = 14f,
+    // 胶囊内容渲染
+    val capsuleTextSp: Float = 12f,
+    val capsuleIconDp: Float = 16f,
+    val capsuleTrailingDp: Float = 18f,
+    val capsuleCoverMinDp: Float = 18f,
+    val capsuleCoverMaxDp: Float = 24f,
+    /** 音乐紧凑态端部内边距（dp）：紧凑胶囊比普通胶囊更贴边。 */
+    val mediaPadDp: Float = 8f,
+    /** 音乐紧凑态内容间隙（dp）。 */
+    val mediaGapDp: Float = 6f,
     // 副岛
     val satelliteSizeDp: Float = 24f,
     val satelliteGapDp: Float = 5f,
@@ -57,7 +68,7 @@ data class SeedlingLayoutParams(
     fun capsuleHeightPx(density: Float): Float =
         capsuleHeightDp.coerceAtLeast(1f) * capsuleThicknessScale.coerceIn(0.5f, 2f) * density
 
-    fun capsuleFloorPx(density: Float): Float = capsuleFloorDp.coerceAtLeast(1f) * density
+    fun capsuleFloorPx(density: Float): Float = capsuleFloorDp.coerceAtLeast(0f) * density
 
     fun capsuleContentMaxPx(screenW: Int): Float = screenW * contentMaxRatio
 
@@ -66,6 +77,20 @@ data class SeedlingLayoutParams(
     fun holeGapPx(density: Float): Float = holeGapDp.coerceAtLeast(0f) * density
 
     fun padEndPx(density: Float): Float = padEndDp.coerceAtLeast(0f) * density
+
+    fun capsuleTextSizePx(density: Float): Float = capsuleTextSp.coerceAtLeast(1f) * density
+
+    fun capsuleIconPx(density: Float): Float = capsuleIconDp.coerceAtLeast(1f) * density
+
+    fun capsuleTrailingPx(density: Float): Float = capsuleTrailingDp.coerceAtLeast(0f) * density
+
+    fun capsuleCoverMinPx(density: Float): Float = capsuleCoverMinDp.coerceAtLeast(1f) * density
+
+    fun capsuleCoverMaxPx(density: Float): Float = capsuleCoverMaxDp.coerceAtLeast(1f) * density
+
+    fun mediaPadPx(density: Float): Float = mediaPadDp.coerceAtLeast(0f) * density
+
+    fun mediaGapPx(density: Float): Float = mediaGapDp.coerceAtLeast(0f) * density
 
     fun cardWidthPx(screenW: Int, density: Float): Float =
         (screenW - 2f * cardMarginDp.coerceAtLeast(0f) * density).coerceAtLeast(1f)

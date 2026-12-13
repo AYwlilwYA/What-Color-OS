@@ -358,6 +358,15 @@ object BlurDrawHook {
     /** [doc/spec/105 P0-2] 各 source 上次实际打印时刻（source → uptimeMillis） */
     private val diagHookLastLogAt = ConcurrentHashMap<String, Long>()
 
+    /** sfc-miss 诊断最小打印间隔：状态不变时按此节流（面板展开期连续抓屏 30~60Hz，每轮必打会刷屏）。 */
+    private const val SFC_MISS_LOG_MIN_INTERVAL_MS = 1000L
+    /** sfc-miss 上次打印时的解析状态指纹（null=尚未打印）；状态变化立即打一条。 */
+    private var sfcMissLastState: String? = null
+    /** sfc-miss 上次实际打印时刻（uptimeMillis）。 */
+    private var sfcMissLastLogMs = 0L
+    /** 距上次打印被节流吞掉的 sfc-miss 条数（打印时附带并清零）。 */
+    private var sfcMissSuppressed = 0
+
     // ---- 任务 D：圆角半径反射（问题 10） ----
     private const val CLASS_BLUR_CONFIG = "com.oplusos.systemui.common.blurability.BlurConfig"
     /** BlurConfig.isFullScreen（public final boolean）：系统用来标记「整层背景」而非元素，据此跳过玻璃化。 */
@@ -19060,9 +19069,13 @@ object BlurDrawHook {
         }
         // [spec/59 追加 2026-08-14 诊断] 三路全断：输出解析前缓存状态，定位 sfc 失败根因
         //（sfcCache 被 detach 清空 / rootCache stale 或 hook 没挂上 / 宿主全 detached）。
-        // 用 diagWorkerLog（lg-wk，无节流，带 sinceAnchor/sinceLast）——失败重试循环每轮必打，不被 logThrottle 吞
-        diagWorkerLog(
-            "sfc-miss",
+        // 走 diagSfcMiss：状态变化立即打，状态不变按 1s 节流——面板展开期连续抓屏（C15 30~60Hz）时
+        // sfc 恒解析不到，原「每轮必打」会 30~60 条/s 把 logcat 冲爆。
+        val sfcState = "${preSfc?.isValid}|${preRoot?.javaClass?.name}|$preRootAttached|" +
+            "${registeredHostViews.values.count { e -> e.ref.get()?.isAttachedToWindow == true }}|" +
+            "${host?.isValid}|${hu?.isValid}"
+        diagSfcMiss(
+            sfcState,
             "before={sfcCache=${preSfc?.let { if (it.isValid) "valid(${reflectSurfaceControlName(it)})" else "invalid" } ?: "null"} " +
                 "rootCache=${preRoot?.let { "${it.javaClass.simpleName}(attached=$preRootAttached)" } ?: "null"} " +
                 "hostsAttached=${registeredHostViews.values.count { e -> e.ref.get()?.isAttachedToWindow == true }}} " +
@@ -19070,6 +19083,21 @@ object BlurDrawHook {
                 "headsUp=${hu?.let { if (it.isValid) "valid(${reflectSurfaceControlName(hu)})" else "invalid" } ?: "null"}}"
         )
         return null
+    }
+
+    /** sfc-miss 诊断节流：解析状态变化立即打（保留根因可见性），状态不变最多 1 条/s 并附吞掉计数。
+     *  调用点在 [resolveShadeSfcOrFallback]（@Synchronized），状态字段无并发写。 */
+    private fun diagSfcMiss(state: String, detail: String) {
+        val now = SystemClock.uptimeMillis()
+        if (state == sfcMissLastState && now - sfcMissLastLogMs < SFC_MISS_LOG_MIN_INTERVAL_MS) {
+            sfcMissSuppressed++
+            return
+        }
+        val sup = if (sfcMissSuppressed > 0) " suppressed=$sfcMissSuppressed" else ""
+        sfcMissSuppressed = 0
+        sfcMissLastState = state
+        sfcMissLastLogMs = now
+        diagWorkerLog("sfc-miss", "$detail$sup")
     }
 
     /** [spec/45] 兜底解析「任一已 attach 宿主窗口根」surface：遍历 registeredHostViews，取第一个 attach

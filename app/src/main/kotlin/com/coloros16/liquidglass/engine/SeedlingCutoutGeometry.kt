@@ -19,10 +19,20 @@ object SeedlingCutoutGeometry {
     }
 
     /**
-     * 位置分类：中心在屏中 ±10% 内=CENTER；贴顶且高<宽（横长条）=WATERDROP；
+     * 贴角圆角：挖孔矩形同时贴顶且贴左/右屏缘，且宽不小于高（圆角包围盒是横宽角区）。
+     * 这类不是摄像头站位，而是屏幕圆角（平板/无孔屏会把圆角报成 cutout），
+     * 不能当真孔去预留宽度；方形/竖高的贴边挖孔仍按摄像头站位处理。
+     */
+    fun isCornerRound(hole: Hole): Boolean =
+        hole.top <= 1f && hole.width >= hole.height &&
+            (hole.left <= 1f || hole.right >= hole.screenW - 1f)
+
+    /**
+     * 位置分类：贴角圆角=NONE；中心在屏中 ±10% 内=CENTER；贴顶且高<宽（横长条）=WATERDROP；
      * 中心在左半=LEFT，右半=RIGHT。
      */
     fun classify(hole: Hole): CutoutKind {
+        if (isCornerRound(hole)) return CutoutKind.NONE
         val cx = hole.centerX
         val mid = hole.screenW / 2f
         if (kotlin.math.abs(cx - mid) <= hole.screenW * 0.1f) {
@@ -32,49 +42,64 @@ object SeedlingCutoutGeometry {
     }
 
     /**
-     * 胶囊最小宽：挖孔宽 + 两侧间隙 + 左半（内边距+符号+间隙）+ 右半（间隙+波形+内边距），
-     * 与内容宽取大——保证包住挖孔且两侧各有内容位。
+     * 胶囊贴合宽（与 [capsuleContent] 严格互逆的逐侧累加）：孔站位固定，两侧各按真实内容取宽，
+     * 不预留空位——符号/文字/波形需要多少就多宽，无内容的一侧只留内边距。
+     *
+     * @param symbolW 符号占位宽（直径）
+     * @param textW   文字实测宽（0=无文字，不补最小宽）
+     * @param trailingW 尾部波形宽（0=无波形）
      */
-    fun capsuleWidth(contentWidth: Float, hole: Hole?, gapPx: Float, padPx: Float, symbolR: Float = 0f,
-                     waveW: Float = 0f, minTextWidth: Float = 24f): Float {
-        if (hole == null) return contentWidth
+    fun capsuleWidthForLayout(
+        hole: Hole?, gapPx: Float, padPx: Float, symbolW: Float, textW: Float, trailingW: Float,
+    ): Float {
+        val gap = gapPx.coerceAtLeast(0f)
+        val pad = padPx.coerceAtLeast(0f)
+        val tail = if (trailingW > 0f) gap + trailingW else 0f
+        val sym = symbolW.coerceAtLeast(0f)
+        val text = textW.coerceAtLeast(0f)
+        if (hole == null) return pad * 2f + sym + gap + text + tail
         return when (classify(hole)) {
-            CutoutKind.CENTER, CutoutKind.WATERDROP -> {
-                // 分居两侧：左右半各需 内边距+元素+间隙+最小文字宽24+间隙，绕孔对称
-                val half = padPx + maxOf(symbolR * 2f, waveW) + gapPx + minTextWidth + gapPx
-                val aroundHole = hole.width + gapPx * 2f + half * 2f
-                maxOf(contentWidth, aroundHole)
-            }
-            else -> {
-                // 单侧布局：孔+两侧间隙+符号+文字+波形+内边距全在一侧（文字区再留一份最小宽）
-                val oneSide = hole.width + gapPx * 2f + padPx + symbolR * 2f + gapPx + minTextWidth + gapPx + waveW + padPx + 24f
-                maxOf(contentWidth, oneSide)
-            }
+            // 符号在孔左、文字在孔右：左=pad+符号+gap，右=gap+文字+尾部+pad
+            CutoutKind.CENTER, CutoutKind.WATERDROP ->
+                pad + sym + gap + hole.width + gap + text + tail + pad
+            // 内容全在孔右（孔左只留 pad+gap 包住孔）
+            CutoutKind.LEFT ->
+                pad + gap + hole.width + gap + sym + gap + text + tail + pad
+            // 镜像：内容全在孔左，孔右只留 gap+pad
+            CutoutKind.RIGHT ->
+                pad + sym + gap + text + tail + gap + hole.width + gap + pad
+            CutoutKind.NONE -> pad * 2f + sym + gap + text + tail
         }
     }
 
-    /** 音乐紧凑态（左封面 + 挖孔 + 右波形）的贴合胶囊宽度。 */
+    /** 音乐紧凑态（左封面 + 挖孔 + 右波形）的贴合胶囊宽度：两侧各按真实内容取，不重复预留。 */
     fun compactMediaWidth(hole: Hole?, gapPx: Float, padPx: Float, symbolR: Float, waveW: Float): Float {
-        if (hole == null) return padPx * 2f + symbolR * 2f + gapPx * 2f + waveW
+        val gap = gapPx.coerceAtLeast(0f)
+        val pad = padPx.coerceAtLeast(0f)
+        val cover = (symbolR * 2f).coerceAtLeast(0f)
+        val wave = waveW.coerceAtLeast(0f)
+        if (hole == null) return pad * 2f + cover + gap + wave
         return when (classify(hole)) {
-            CutoutKind.CENTER, CutoutKind.WATERDROP -> {
-                val side = padPx + maxOf(symbolR * 2f, waveW) + gapPx
-                hole.width + gapPx * 2f + side * 2f
-            }
-            CutoutKind.LEFT, CutoutKind.RIGHT -> {
-                hole.width + gapPx * 2f + padPx * 2f + symbolR * 2f + gapPx + waveW
-            }
-            CutoutKind.NONE -> padPx * 2f + symbolR * 2f + gapPx * 2f + waveW
+            // 封面在孔左、波形在孔右，各留一个间隙
+            CutoutKind.CENTER, CutoutKind.WATERDROP -> pad * 2f + cover + gap * 2f + hole.width + wave
+            // 孔贴一侧：孔左只留 pad+gap，孔右依次符号/文字全区
+            CutoutKind.LEFT, CutoutKind.RIGHT -> pad * 2f + hole.width + gap * 3f + cover + wave
+            CutoutKind.NONE -> pad * 2f + cover + gap + wave
         }
     }
 
-    /** 胶囊左缘（屏幕 px）：居中挖孔=屏幕居中；左挖孔=挖孔左缘-间隙-内边距；右挖孔镜像。 */
-    fun capsuleLeft(hole: Hole?, screenW: Float, capsuleW: Float, gapPx: Float, padPx: Float): Float {
+    /**
+     * 胶囊左缘（屏幕 px）。挖孔是物理固定站位，胶囊绕孔定位、内容一侧延伸；
+     * CENTER/WATERDROP 的左侧内容（内边距+符号）从孔左缘反向推，不再整体居中（居中会把内容少的一侧撑出空白）。
+     */
+    fun capsuleLeft(
+        hole: Hole?, screenW: Float, capsuleW: Float, gapPx: Float, padPx: Float, symbolW: Float = 0f,
+    ): Float {
         if (hole == null) return screenW / 2f - capsuleW / 2f
         return when (classify(hole)) {
             CutoutKind.LEFT -> hole.left - gapPx - padPx
             CutoutKind.RIGHT -> hole.right + gapPx + padPx - capsuleW
-            else -> screenW / 2f - capsuleW / 2f
+            else -> hole.left - gapPx - padPx - symbolW
         }
     }
 
@@ -98,46 +123,62 @@ object SeedlingCutoutGeometry {
      * 居中挖孔：符号在左半、文字在右半（挖孔两侧）；左挖孔：内容全排右侧；右挖孔镜像；
      * 水滴/无挖孔：符号左端、文字居中、波形右端（原布局）。
      */
+    /**
+     * 胶囊内容布局：返回 [符号中心x, 文字区左, 文字区右, 波形中心x]（屏幕 px，-1=不画）。
+     * 全部按「胶囊自身矩形」推导（不取挖孔绝对坐标）：胶囊被屏幕边缘/编组钳位后，
+     * 内容仍严格落在胶囊内、孔位不会被推移出内容区。
+     */
     fun capsuleContent(
         capsuleLeft: Float, capsuleW: Float, hole: Hole?, gapPx: Float, padPx: Float,
         symbolR: Float, waveW: Float,
     ): FloatArray {
         val l = capsuleLeft
         val r = capsuleLeft + capsuleW
-        val cyNone = floatArrayOf(l + padPx + symbolR, l + padPx + symbolR * 2f + gapPx, r - padPx - waveW - gapPx, r - padPx - waveW / 2f)
-        if (hole == null) return cyNone
-        val hl = hole.left - gapPx
-        val hr = hole.right + gapPx
+        val gap = gapPx.coerceAtLeast(0f)
+        val pad = padPx.coerceAtLeast(0f)
+        // 尾部占位与 capsuleWidthForLayout 严格同口径：波形才占「间隙+波形宽」，没有就不留空
+        val tail = if (waveW > 0f) gap + waveW else 0f
+        val textRight = r - pad - tail
+        val waveCx = r - pad - waveW / 2f
+        if (hole == null) {
+            return floatArrayOf(l + pad + symbolR, l + pad + symbolR * 2f + gap, textRight, waveCx)
+        }
         return when (classify(hole)) {
             CutoutKind.CENTER, CutoutKind.WATERDROP -> {
-                val tl = hr + gapPx
-                val tr = r - padPx - waveW - gapPx
-                if (tr - tl < 24f) {
-                    // 右半放不下文字：降级单侧布局（内容全排孔右，胶囊已保证包孔）
-                    floatArrayOf(hr + gapPx + symbolR, hr + gapPx + symbolR * 2f + gapPx, r - padPx - waveW - gapPx, r - padPx - waveW / 2f)
+                // 左内边距+符号+间隙之后就是孔，孔右一个间隙起文字
+                val holeLeft = l + pad + symbolR * 2f + gap
+                val holeRight = holeLeft + hole.width
+                val tl = holeRight + gap
+                if (textRight - tl < 24f) {
+                    // 右半放不下文字：降级为孔右单侧排布（同左挖孔）
+                    floatArrayOf(holeRight + gap + symbolR, holeRight + gap + symbolR * 2f + gap, textRight, waveCx)
                 } else {
-                    val symCx = minOf(l + padPx + symbolR, hl - symbolR)
-                    floatArrayOf(
-                        symCx,                                    // 符号中心紧贴左圆弧且不越挖孔左界
-                        tl,                                       // 文字区左=挖孔右+间隙
-                        tr,                                       // 文字区右=波形左
-                        r - padPx - waveW / 2f,
-                    )
+                    floatArrayOf(l + pad + symbolR, tl, textRight, waveCx)
                 }
             }
-            CutoutKind.LEFT -> floatArrayOf(
-                hr + gapPx + symbolR,
-                hr + gapPx + symbolR * 2f + gapPx,
-                r - padPx - waveW - gapPx,
-                r - padPx - waveW / 2f,
-            )
-            CutoutKind.RIGHT -> floatArrayOf(
-                l + padPx + symbolR,
-                l + padPx + symbolR * 2f + gapPx,
-                hl - gapPx - waveW - gapPx,
-                hl - gapPx - waveW / 2f,
-            )
-            CutoutKind.NONE -> cyNone
+            // 孔贴左：孔左一个间隙，孔右一个间隙起符号，再一个间隙起文字
+            CutoutKind.LEFT -> {
+                val holeLeft = l + pad + gap
+                val holeRight = holeLeft + hole.width
+                floatArrayOf(
+                    holeRight + gap + symbolR,
+                    holeRight + gap + symbolR * 2f + gap,
+                    textRight,
+                    waveCx,
+                )
+            }
+            // 镜像：符号/文字从胶囊左内边距起，文字右缘留「尾部+间隙」给孔
+            CutoutKind.RIGHT -> {
+                val holeRight = r - pad - gap
+                val holeLeft = holeRight - hole.width
+                floatArrayOf(
+                    l + pad + symbolR,
+                    l + pad + symbolR * 2f + gap,
+                    holeLeft - gap - tail,
+                    holeLeft - gap - waveW / 2f,
+                )
+            }
+            CutoutKind.NONE -> floatArrayOf(l + pad + symbolR, l + pad + symbolR * 2f + gap, textRight, waveCx)
         }
     }
 

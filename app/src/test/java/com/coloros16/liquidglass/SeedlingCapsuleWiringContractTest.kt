@@ -24,17 +24,25 @@ class SeedlingCapsuleWiringContractTest {
     }
 
     @Test
-    fun capsuleWidthAndContentShareSameGapAndPad() {
+    fun capsuleRenderMetricsUseLayoutParams() {
         val window = read("hook", "SeedlingIslandWindow.kt")
-        val width = window
-            .substringAfter("SeedlingCutoutGeometry.capsuleWidth(")
-            .take(400)
-        val content = window
+        assertTrue("胶囊字号要取参数", window.contains("capsuleTextSizePx(d)"))
+        assertTrue("胶囊图标要取参数", window.contains("capsuleIconPx(d)"))
+        assertTrue("胶囊尾元素宽要取参数", window.contains("capsuleTrailingPx(d)"))
+        assertTrue("胶囊封面尺寸要取参数", window.contains("capsuleCoverMinPx(d)"))
+        assertFalse("绘制侧不许再硬编码 12sp 字号", window.contains("capsuleTextPaint.textSize = 12f * d"))
+        assertFalse("绘制侧不许再硬编码 16dp 图标", window.contains("16f * d, Color.WHITE"))
+    }
+
+    @Test
+    fun capsuleWidthAndContentShareSameGapAndPad() {
+        val widthSrc = read("engine", "SeedlingCapsuleWidth.kt")
+        val content = read("hook", "SeedlingIslandWindow.kt")
             .substringAfter("SeedlingCutoutGeometry.capsuleContent(")
             .take(300)
-        assertTrue(width.contains("params.holeGapPx(density)"))
-        assertTrue(width.contains("params.padEndPx(density)"))
-        assertTrue(content.contains("params.holeGapPx(d)"))
-        assertTrue(content.contains("params.padEndPx(d)"))
+        assertTrue("宽度侧取贴孔参数", widthSrc.contains("gapPx = params.holeGapPx(d)"))
+        assertTrue("宽度侧取端部参数", widthSrc.contains("val pad = params.padEndPx(d)"))
+        assertTrue("内容侧取贴孔参数", content.contains("params.holeGapPx(d)"))
+        assertTrue("内容侧取端部参数", content.contains("params.padEndPx(d)"))
     }
 }

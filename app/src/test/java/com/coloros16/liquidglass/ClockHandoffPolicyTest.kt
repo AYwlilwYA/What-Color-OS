@@ -221,27 +221,33 @@ class ClockHandoffPolicyTest {
         }
     }
 
-    // ---------------------------------------------------------------- 无桌面钟：原地淡出
+    // ---------------------------------------------------------------- 无承接钟：原地淡出
 
-    /** 桌面没有承接钟（只有状态栏小时钟）时不许平移：HOME 锚点不是换手目标。 */
+    /** 桌面上两路承接钟都没有时原地淡出；只要有一路（小部件或状态栏时钟）就必须平移。 */
     @Test
-    fun noDesktopWidgetFadesInPlaceInsteadOfFlyingToStatusBar() {
+    fun fadesInPlaceOnlyWhenNoHomeAnchorAtAll() {
         assertTrue(
-            "模块补平移 + 无桌面小部件 ⇒ 原地淡出",
+            "模块补平移 + 小部件与状态栏钟都没有 ⇒ 原地淡出",
             ClockHandoffPolicy.fadeInPlace(
-                nativeTranslates = true, desktopWidget = false, edge = TransitionEdge.LOCK_TO_HOME,
+                nativeTranslates = true, homeAnchorPresent = false, edge = TransitionEdge.LOCK_TO_HOME,
             ),
         )
         assertFalse(
-            "有桌面小部件照旧平移换手",
+            "有桌面小部件 ⇒ 按锚点平移换手",
             ClockHandoffPolicy.fadeInPlace(
-                nativeTranslates = true, desktopWidget = true, edge = TransitionEdge.LOCK_TO_HOME,
+                nativeTranslates = true, homeAnchorPresent = true, edge = TransitionEdge.LOCK_TO_HOME,
+            ),
+        )
+        assertFalse(
+            "只有状态栏时钟也必须飞过去（requirements：优先级第二路）",
+            ClockHandoffPolicy.fadeInPlace(
+                nativeTranslates = true, homeAnchorPresent = true, edge = TransitionEdge.LOCK_TO_HOME,
             ),
         )
         assertFalse(
             "宿主自带平移（让位档）本来就不由本模块动",
             ClockHandoffPolicy.fadeInPlace(
-                nativeTranslates = false, desktopWidget = false, edge = TransitionEdge.LOCK_TO_HOME,
+                nativeTranslates = false, homeAnchorPresent = false, edge = TransitionEdge.LOCK_TO_HOME,
             ),
         )
     }
@@ -249,15 +255,33 @@ class ClockHandoffPolicyTest {
     /** 非桌面边（锁屏↔息屏）与原地淡出无关，照常走状态机。 */
     @Test
     fun fadeInPlaceOnlyAppliesToHomeEdges() {
+        for (edge in arrayOf(TransitionEdge.LOCK_TO_AOD, TransitionEdge.AOD_TO_LOCK)) {
+            assertFalse(
+                "edge=$edge 两边都不是桌面",
+                ClockHandoffPolicy.fadeInPlace(
+                    nativeTranslates = true, homeAnchorPresent = false, edge = edge,
+                ),
+            )
+        }
+    }
+
+    /** 桌面边两端任意一端是桌面都算交接：两路皆无才原地淡出，有任一承接钟就平移。 */
+    @Test
+    fun homeEdgesTranslateWhenAnyAnchorExists() {
         for (edge in arrayOf(
-            TransitionEdge.LOCK_TO_AOD, TransitionEdge.AOD_TO_LOCK,
+            TransitionEdge.LOCK_TO_HOME, TransitionEdge.HOME_TO_LOCK,
             TransitionEdge.AOD_TO_HOME, TransitionEdge.HOME_TO_AOD,
         )) {
-            assertEquals(
-                "edge=$edge",
-                edge.from == SceneState.HOME || edge.to == SceneState.HOME,
+            assertTrue(
+                "edge=$edge 两路皆无 ⇒ 原地淡出",
                 ClockHandoffPolicy.fadeInPlace(
-                    nativeTranslates = true, desktopWidget = false, edge = edge,
+                    nativeTranslates = true, homeAnchorPresent = false, edge = edge,
+                ),
+            )
+            assertFalse(
+                "edge=$edge 有承接钟 ⇒ 平移",
+                ClockHandoffPolicy.fadeInPlace(
+                    nativeTranslates = true, homeAnchorPresent = true, edge = edge,
                 ),
             )
         }

@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.hook
 
+import com.coloros16.liquidglass.plugin.WaveformPlugins
 import android.content.Context
 import android.os.Bundle
 import android.os.SystemClock
@@ -189,6 +190,9 @@ object SeedlingTakeoverHook {
     private var cachedIdleHide = Prefs.DEFAULT_SEEDLING_TAKEOVER_IDLE_HIDE
 
     @Volatile
+    private var cachedWaveform = WaveformPlugins.registry.default.implementation
+
+    @Volatile
     private var cachedCardMode = Prefs.DEFAULT_SEEDLING_CARD_MODE
 
     @Volatile
@@ -222,6 +226,9 @@ object SeedlingTakeoverHook {
                 cachedAmbient = p.getBoolean(Prefs.KEY_SEEDLING_TAKEOVER_AMBIENT_STROKE, Prefs.DEFAULT_SEEDLING_TAKEOVER_AMBIENT_STROKE)
                 cachedLyrics = p.getBoolean(Prefs.KEY_SEEDLING_TAKEOVER_LYRICS, Prefs.DEFAULT_SEEDLING_TAKEOVER_LYRICS)
                 cachedIdleHide = p.getBoolean(Prefs.KEY_SEEDLING_TAKEOVER_IDLE_HIDE, Prefs.DEFAULT_SEEDLING_TAKEOVER_IDLE_HIDE)
+                cachedWaveform = WaveformPlugins.registry.resolve(
+                    p.getString(Prefs.KEY_SEEDLING_WAVEFORM_PLUGIN, WaveformPlugins.DEFAULT_ID)
+                ).implementation
                 cachedCardMode = p.getString(Prefs.KEY_SEEDLING_CARD_MODE, Prefs.DEFAULT_SEEDLING_CARD_MODE) ?: Prefs.DEFAULT_SEEDLING_CARD_MODE
                 cachedAnchorFollow = p.getBoolean(Prefs.KEY_SEEDLING_ANCHOR_FOLLOW, Prefs.DEFAULT_SEEDLING_ANCHOR_FOLLOW)
                 cachedWrapCutout = p.getBoolean(Prefs.KEY_SEEDLING_CARD_WRAP_CUTOUT, Prefs.DEFAULT_SEEDLING_CARD_WRAP_CUTOUT)
@@ -261,6 +268,11 @@ object SeedlingTakeoverHook {
         } catch (t: Throwable) {
             Lg.w(TAG, "seedling-takeover: appearance prefs read failed", t)
         }
+    }
+
+    internal fun waveformPlugin(): com.coloros16.liquidglass.plugin.WaveformPlugin {
+        refreshAppearance()
+        return cachedWaveform
     }
 
     fun takeoverBounceDp(): Float {

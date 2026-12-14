@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.ui
 
+import com.coloros16.liquidglass.plugin.WaveformPlugins
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -28,7 +29,6 @@ import com.coloros16.liquidglass.engine.SeedlingSpring
 import com.coloros16.liquidglass.engine.SeedlingTakeoverMotion
 import com.coloros16.liquidglass.engine.SeedlingTemplate
 import com.coloros16.liquidglass.engine.SeedlingTimerText
-import com.coloros16.liquidglass.engine.SeedlingWaveform
 import kotlin.math.abs
 
 /**
@@ -54,6 +54,12 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
             rect.y.dampingRatio = z
             rect.w.dampingRatio = z
             rect.h.dampingRatio = z
+        }
+
+    internal var waveform = WaveformPlugins.registry.default.implementation
+        set(value) {
+            field = value
+            invalidate()
         }
 
     var speedScale: Float = 1f
@@ -485,7 +491,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         }
     }
 
-    /** 绘制由 SeedlingWaveform 驱动的 4 根动态频谱波形条。 */
+    /** 绘制由波形插件驱动的 4 根动态频谱波形条。 */
     private fun drawCompactWaveform(
         canvas: Canvas,
         rightEdge: Float,
@@ -506,8 +512,8 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         iconPaint.shader = null
         iconPaint.style = Paint.Style.FILL
         for (i in 0 until 4) {
-            val amp = if (playing) SeedlingWaveform.amplitude(i, timeSec) else 0.28f
-            val dot = !playing || SeedlingWaveform.isDot(i, timeSec)
+            val amp = if (playing) waveform.amplitude(i, timeSec) else 0.28f
+            val dot = amp < 0.5f
             val barH = if (dot) barW else (maxBarH * amp.coerceIn(0.25f, 1.05f)).coerceAtLeast(barW * 1.4f)
             val bx = startX + i * (barW + barGap)
             workRect.set(bx, cy - barH / 2f, bx + barW, cy + barH / 2f)

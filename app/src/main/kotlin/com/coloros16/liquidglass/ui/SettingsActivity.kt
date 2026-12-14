@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.ui
 
+import com.coloros16.liquidglass.plugin.WaveformPlugins
 import android.app.WallpaperManager
 import android.content.ClipData
 import android.content.ComponentName
@@ -4229,6 +4230,27 @@ class SettingsActivity : AppCompatActivity() {
                 com.coloros16.liquidglass.engine.SeedlingCardModePolicy.Mode.APPLE
             }
             preview.candidates = SeedlingIslandPreviewView.demoCandidates()
+        }
+        view.findViewById<Spinner>(R.id.spinnerSeedlingWaveform)?.apply {
+            val registry = WaveformPlugins.registry
+            var selected = registry.resolve(prefString(Prefs.KEY_SEEDLING_WAVEFORM_PLUGIN, WaveformPlugins.DEFAULT_ID))
+            previewView?.waveform = selected.implementation
+            onItemSelectedListener = null
+            adapter = ArrayAdapter(this@SettingsActivity, android.R.layout.simple_spinner_item,
+                registry.entries.map { it.title }).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            setSelection(registry.entries.indexOf(selected), false)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, row: View?, position: Int, id: Long) {
+                    val next = registry.entries.getOrNull(position) ?: return
+                    if (next.id == selected.id) return
+                    selected = next
+                    previewView?.waveform = next.implementation
+                    writePrefString(Prefs.KEY_SEEDLING_WAVEFORM_PLUGIN, next.id)
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
         }
         // 大卡样式开关（与玻璃分类页同键；切换即时喂预览）
         view.findViewById<Switch>(R.id.switchSeedlingCardMode)?.let { sw ->

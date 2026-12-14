@@ -1420,4 +1420,5 @@
     <string name="lock_widget_music">音乐</string>
     <string name="lock_widget_battery">电量</string>
     <string name="lock_widget_steps">步数</string>
+    <string name="settings_seedling_waveform_plugin">音乐胶囊 · 波形插件</string>
 </resources>

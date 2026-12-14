@@ -130,6 +130,22 @@
             android:textAppearance="?attr/textAppearanceBodySmall"
             android:textColor="?android:attr/textColorSecondary" />
 
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:labelFor="@id/spinnerSeedlingWaveform"
+            android:text="@string/settings_seedling_waveform_plugin"
+            android:textColor="@color/lg_ink_100"
+            android:textSize="15sp" />
+
+        <Spinner
+            android:id="@+id/spinnerSeedlingWaveform"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:saveEnabled="false" />
+
         <com.coloros16.liquidglass.ui.LgSwitch
             android:id="@+id/switchSeedlingCardMode"
             android:layout_width="match_parent"

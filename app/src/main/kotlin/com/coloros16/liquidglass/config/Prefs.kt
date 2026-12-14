@@ -865,6 +865,8 @@ object Prefs {
     const val KEY_SEEDLING_CARD_WRAP_CUTOUT = "seedling_card_wrap_cutout"
     const val DEFAULT_SEEDLING_CARD_WRAP_CUTOUT = false
 
+    const val KEY_SEEDLING_WAVEFORM_PLUGIN = "seedling_waveform_plugin"
+
     /** 接管大卡样式模式（apple=单卡横滑换卡 / op=拉开所有卡竖排）。 */
     const val KEY_SEEDLING_CARD_MODE = "seedling_card_mode"
     const val DEFAULT_SEEDLING_CARD_MODE = "apple"

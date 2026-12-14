@@ -60,7 +60,6 @@ import com.coloros16.liquidglass.engine.SeedlingTimerText
 import com.coloros16.liquidglass.engine.SeedlingTouchTransform
 import com.coloros16.liquidglass.engine.SeedlingTransitionEvent
 import com.coloros16.liquidglass.engine.SeedlingTransitionGate
-import com.coloros16.liquidglass.engine.SeedlingWaveform
 import com.coloros16.liquidglass.log.Lg
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -2927,11 +2926,12 @@ object SeedlingIslandWindow {
         private fun drawWaveform(canvas: Canvas, cx: Float, cy: Float, r: Float, colors: IntArray, active: Boolean) {
             linePaint.strokeWidth = r * 0.28f
             val tSec = if (active) (SystemClock.uptimeMillis() % 100000L) / 1000.0 else 0.0
+            val waveform = if (active) SeedlingTakeoverHook.waveformPlugin() else null
             val spacing = r * 0.54f
             for (i in 0..3) {
                 val x = cx + (i - 1.5f) * spacing
                 val barColor = colors[i % colors.size]
-                val amp = if (active) SeedlingWaveform.amplitude(i, tSec) else 0.35f
+                val amp = waveform?.amplitude(i, tSec) ?: 0.35f
                 if (amp < 0.5f) {
                     fillPaint.shader = null
                     fillPaint.color = barColor

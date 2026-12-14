@@ -1,5 +1,7 @@
 package com.coloros16.liquidglass.ui
 
+import com.coloros16.liquidglass.engine.SeedlingCompactMotion
+import com.coloros16.liquidglass.engine.SeedlingCutoutGeometry
 import com.coloros16.liquidglass.plugin.WaveformPlugins
 import android.content.Context
 import android.graphics.Canvas
@@ -108,6 +110,8 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
 
+    private val previewWaveColors = intArrayOf(0xFF7FD4FF.toInt(), 0xFFA4B8FF.toInt(), 0xFFD2A6FF.toInt(), 0xFFFF9EC8.toInt())
+    private val compactPainter = SeedlingCompactPainter()
     private val regionRect = RectF()
     private val cardRect = RectF()
     private val shadowRect = RectF()
@@ -147,7 +151,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
 
     private fun capsuleTop(): Float = 12f * density
 
-    private fun capsuleH(): Float = 30f * density
+    private fun capsuleH(): Float = layoutParams.capsuleHeightPx(density)
 
     private fun holeCenterX(): Float = width / 2f
 
@@ -157,25 +161,25 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
 
     private fun opGap(): Float = 8f * density
 
-    /** 根据当前活动内容计算贴边紧凑胶囊宽度，避免多余黑区。 */
-    private fun capsuleW(act: SeedlingActivity?): Float {
+    private fun compactGroup(): SeedlingCompactMotion.Group {
+        val pool = orderedPool()
+        val act = pool.firstOrNull()
         val d = density
-        val holeClearance = 28f * d
-        val leftZone = 32f * d
-        if (act == null) return 108f * d
-        val isMedia = act.expanded.template == SeedlingTemplate.MEDIA || act.kind == SeedlingKind.MEDIA
-        if (isMedia || act.compact.trailing is SeedlingElement.Waveform) {
-            return (leftZone + holeClearance + 34f * d).coerceIn(104f * d, 122f * d)
-        }
-        val rightText = compactRightStatus(act)
-        badgePaint.textSize = 11f * d
-        val rightW = if (rightText.isNotEmpty()) {
-            (badgePaint.measureText(rightText) + 18f * d).coerceIn(32f * d, 68f * d)
+        val r = 7f * d
+        val hole = SeedlingCutoutGeometry.Hole(holeCenterX() - r, holeCenterY() - r,
+            holeCenterX() + r, holeCenterY() + r, width.toFloat())
+        val media = act?.kind == SeedlingKind.MEDIA || act?.expanded?.template == SeedlingTemplate.MEDIA
+        badgePaint.textSize = 10.5f * d
+        val desired = if (media) {
+            SeedlingCutoutGeometry.compactMediaWidth(hole, layoutParams.mediaGapPx(d),
+                layoutParams.mediaPadPx(d), SeedlingCompactMotion.coverSize(layoutParams, d) / 2f, 20f * d)
         } else {
-            32f * d
+            val label = act?.let(::compactRightStatus).orEmpty()
+            SeedlingCutoutGeometry.capsuleWidthForLayout(hole, layoutParams.holeGapPx(d),
+                layoutParams.padEndPx(d), layoutParams.capsuleIconPx(d),
+                badgePaint.measureText(label).coerceAtLeast(18f * d), 0f)
         }
-        val maxW = (width * 0.56f).coerceAtLeast(116f * d)
-        return (leftZone + holeClearance + rightW).coerceIn(106f * d, maxW)
+        return SeedlingCompactMotion.group(width.toFloat(), desired, hole, layoutParams, d, media, pool.size)
     }
 
     /** 提取紧凑态右侧精简状态文案。 */
@@ -200,10 +204,11 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val expand = morphSpring.target > 0.5f
         val primary = orderedPool().firstOrNull()
         val op = expand && cardMode == SeedlingCardModePolicy.Mode.OP
+        val group = compactGroup()
         val w = if (expand) {
             (width - 24f * density).coerceAtLeast(220f * density)
         } else {
-            capsuleW(primary)
+            group.width
         }
         val top = if (expand) expandedTop() else capsuleTop()
         val avail = (height - top - 12f * density).coerceAtLeast(64f * density)
@@ -218,7 +223,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
             }
             else -> (112f * density).coerceAtMost(avail)
         }
-        val left = (width - w) / 2f
+        val left = if (expand) (width - w) / 2f else group.left
         rect.setTarget(left, top, w, h)
         startFrames()
     }
@@ -289,23 +294,19 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
 
         // 紧凑态绘制右侧小圆副岛与两侧弧形括号
         hasSatellite = false
-        if (morph < 0.35f && secondary != null) {
-            val satAlpha = (1f - morph / 0.35f).coerceIn(0f, 1f)
-            val satD = h
-            val satGap = 7f * density
-            val satL = l + w + satGap
-            if (satL + satD <= width - 6f * density) {
-                satelliteRect.set(satL, t, satL + satD, t + satD)
-                hasSatellite = true
-                drawGlassSurface(canvas, satelliteRect, satD / 2f, accentColorOf(secondary), satAlpha, expanded = false)
-                drawActivityIcon(canvas, secondary, satelliteRect.centerX(), satelliteRect.centerY(), satD * 0.31f, satAlpha)
-                if (pool.size >= 3) {
-                    drawSwipeBrackets(canvas, l, satelliteRect.right, t + h / 2f, h, satAlpha)
-                }
-            }
-        } else if (morph < 0.35f && pool.size >= 3) {
-            val brAlpha = (1f - morph / 0.35f).coerceIn(0f, 1f)
-            drawSwipeBrackets(canvas, l, l + w, t + h / 2f, h, brAlpha)
+        if (morph < 0.3f && secondary != null) {
+            val u = morph / .3f
+            val satAlpha = 1f - u * u * (3f - 2f * u)
+            val satD = layoutParams.satelliteSizePx(density)
+            val satL = l + w + layoutParams.satelliteGapPx(density)
+            val cy = t + h / 2f
+            satelliteRect.set(satL, cy - satD / 2f, satL + satD, cy + satD / 2f)
+            hasSatellite = true
+            drawGlassSurface(canvas, satelliteRect, satD / 2f, accentColorOf(secondary), satAlpha, expanded = false)
+            drawActivityIcon(canvas, secondary, satelliteRect.centerX(), cy, satD * .28f, satAlpha)
+            if (pool.size >= 3) compactPainter.brackets(
+                canvas, l, satelliteRect.right, cy, minOf(h, capsuleH()), density, satAlpha,
+            )
         }
 
         // OP 模式绘制其余竖排液态玻璃卡片
@@ -355,10 +356,13 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val needWaveformFrame = morph < 0.5f && primary != null &&
             (primary.expanded.template == SeedlingTemplate.MEDIA || primary.compact.trailing is SeedlingElement.Waveform) &&
             primary.expanded.playing
-        if (activeRect || activeMorph || needWaveformFrame) {
+        if (activeRect || activeMorph || needWaveformFrame || compactPainter.animating(now)) {
             postInvalidateOnAnimation()
         } else {
             running = false
+            if (morph > .5f && !op && cardAct?.kind == SeedlingKind.MEDIA && cardAct.expanded.playing) {
+                postInvalidateDelayed(250L)
+            }
         }
     }
 
@@ -462,14 +466,16 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
     private fun drawCompactContent(canvas: Canvas, act: SeedlingActivity, bounds: RectF, nowMs: Long, alpha: Float) {
         val d = density
         val cy = bounds.centerY()
-        val leftPad = 6f * d
-        val iconSize = 19f * d
         val isMedia = act.expanded.template == SeedlingTemplate.MEDIA || act.kind == SeedlingKind.MEDIA
 
+        val leftPad = if (isMedia) layoutParams.mediaPadPx(d) else layoutParams.padEndPx(d)
+        val iconSize = if (isMedia) SeedlingCompactMotion.coverSize(layoutParams, d) else layoutParams.capsuleIconPx(d)
         // 左侧贴边圆角封面或渐变图标
         val iconRect = RectF(bounds.left + leftPad, cy - iconSize / 2f, bounds.left + leftPad + iconSize, cy + iconSize / 2f)
         if (isMedia) {
-            drawAlbumArtwork(canvas, iconRect, 5.5f * d, alpha, compact = true)
+            compactPainter.cover(canvas, act, null, iconRect, compact = true, alpha = alpha)
+            compactPainter.progress(canvas, act.expanded, bounds.left, cy, bounds.width(), bounds.height(),
+                d, 0xFFACB9FF.toInt(), alpha)
         } else {
             drawActivityBadgeSquare(canvas, act, iconRect, 6f * d, alpha)
         }
@@ -477,7 +483,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         // 右侧贴边动态波形或精简状态
         if (isMedia || act.compact.trailing is SeedlingElement.Waveform) {
             val playing = act.expanded.playing
-            drawCompactWaveform(canvas, bounds.right - 8f * d, cy, nowMs, playing, alpha)
+            drawCompactWaveform(canvas, bounds.right - layoutParams.mediaPadPx(d) - 1.9f * d, cy, nowMs, playing, alpha)
         } else {
             val status = compactRightStatus(act)
             if (status.isNotEmpty()) {
@@ -485,7 +491,10 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
                 badgePaint.color = withAlpha(accentTextColorOf(act), alpha)
                 badgePaint.textAlign = Paint.Align.RIGHT
                 val baseline = cy - (badgePaint.ascent() + badgePaint.descent()) / 2f
-                canvas.drawText(status, bounds.right - 9f * d, baseline, badgePaint)
+                val end = bounds.right - layoutParams.padEndPx(d)
+                val available = (end - holeCenterX() - 7f * d - layoutParams.holeGapPx(d)).coerceAtLeast(0f)
+                canvas.drawText(TextUtils.ellipsize(status, badgePaint, available, TextUtils.TruncateAt.END).toString(),
+                    end, baseline, badgePaint)
                 badgePaint.textAlign = Paint.Align.LEFT
             }
         }
@@ -507,7 +516,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val totalW = 4 * barW + 3 * barGap
         val startX = rightEdge - totalW
         val timeSec = nowMs / 1000.0
-        val colors = intArrayOf(0xFF7FD4FF.toInt(), 0xFFA4B8FF.toInt(), 0xFFD2A6FF.toInt(), 0xFFFF9EC8.toInt())
+        val colors = previewWaveColors
 
         iconPaint.shader = null
         iconPaint.style = Paint.Style.FILL
@@ -522,26 +531,6 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         }
     }
 
-    /** 绘制三活动及以上时两侧的精致弧形横滑提示括号。 */
-    private fun drawSwipeBrackets(canvas: Canvas, leftEdge: Float, rightEdge: Float, cy: Float, h: Float, alpha: Float) {
-        val d = density
-        val arcR = h * 0.56f
-        val offset = 5.5f * d
-        strokePaint.shader = null
-        strokePaint.strokeWidth = 1.6f * d
-        strokePaint.strokeCap = Paint.Cap.ROUND
-        strokePaint.color = withAlpha(0x78FFFFFF, alpha)
-
-        // 左侧弧形括号 (
-        workRect.set(leftEdge - offset, cy - arcR, leftEdge - offset + arcR * 1.4f, cy + arcR)
-        canvas.drawArc(workRect, 146f, 68f, false, strokePaint)
-
-        // 右侧弧形括号 )
-        workRect.set(rightEdge + offset - arcR * 1.4f, cy - arcR, rightEdge + offset, cy + arcR)
-        canvas.drawArc(workRect, -34f, 68f, false, strokePaint)
-    }
-
-    /** 绘制 APPLE 展开态媒体大卡：封面、标题副标题、来源角标、进度条时间戳与清爽矢量控制键。 */
     private fun drawExpandedMediaCard(canvas: Canvas, act: SeedlingActivity, bounds: RectF, alpha: Float) {
         val d = density
         val exp = act.expanded
@@ -550,7 +539,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         // 左上圆角专辑封面
         val coverSize = 46f * d
         val coverRect = RectF(bounds.left + pad, bounds.top + pad, bounds.left + pad + coverSize, bounds.top + pad + coverSize)
-        drawAlbumArtwork(canvas, coverRect, 12f * d, alpha, compact = false)
+        compactPainter.cover(canvas, act, null, coverRect, compact = false, alpha = alpha)
 
         // 右上来源小角标
         val srcSize = 20f * d
@@ -578,11 +567,8 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         canvas.drawText(subText, 0, subText.length, textLeft, coverRect.top + 38f * d, subPaint)
 
         // 进度条与左右时间戳
-        val durationMs = if (exp.durationMs > 0L) exp.durationMs else 129_000L
-        val elapsedAdd = if (exp.playing && exp.positionAtElapsedMs > 0L) {
-            ((SystemClock.elapsedRealtime() - exp.positionAtElapsedMs) * exp.playbackSpeed).toLong().coerceAtLeast(0L)
-        } else 0L
-        val posMs = ((if (exp.positionMs > 0L) exp.positionMs else 86_000L) + elapsedAdd).coerceIn(0L, durationMs)
+        val durationMs = exp.durationMs.coerceAtLeast(1L)
+        val posMs = SeedlingCompactMotion.position(exp, SystemClock.elapsedRealtime()).coerceAtMost(durationMs)
         val frac = (posMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
 
         val progressY = coverRect.bottom + 20f * d
@@ -612,13 +598,14 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
             canvas.drawRoundRect(workRect, barH / 2f, barH / 2f, fillPaint)
         }
 
-        // 底部清爽媒体控制区：纯白上一曲/下一曲 + 轻毛玻璃圆底播放/暂停键
+        // 媒体控制区与系统卡片共用点击反馈。
         val ctrlY = (bounds.bottom - 26f * d).coerceAtLeast(progressY + 24f * d)
         val cx = bounds.centerX()
         val sideOffset = 58f * d
         val white = withAlpha(0xF5FFFFFF.toInt(), alpha)
 
-        // 上一曲 |<（无底色纯白矢量）
+        compactPainter.button(canvas, act.id, "prev", cx - sideOffset, ctrlY, 18f * d, alpha)
+        compactPainter.button(canvas, act.id, "next", cx + sideOffset, ctrlY, 18f * d, alpha)
         val prevHitR = 20f * d
         mediaBtnRects["prev"] = RectF(cx - sideOffset - prevHitR, ctrlY - prevHitR, cx - sideOffset + prevHitR, ctrlY + prevHitR)
         drawSkipGlyph(canvas, cx - sideOffset, ctrlY, 7.5f * d, next = false, color = white)
@@ -626,21 +613,10 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         // 中间播放/暂停键（轻毛玻璃圆底 + 纯白矢量）
         val playR = 19f * d
         mediaBtnRects["play_pause"] = RectF(cx - playR, ctrlY - playR, cx + playR, ctrlY + playR)
-        fillPaint.shader = LinearGradient(
-            cx, ctrlY - playR, cx, ctrlY + playR,
-            intArrayOf(withAlpha(0x3DFFFFFF, alpha), withAlpha(0x1CFFFFFF, alpha)),
-            null,
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawCircle(cx, ctrlY, playR, fillPaint)
-        fillPaint.shader = null
-        strokePaint.shader = null
-        strokePaint.strokeWidth = 0.9f * d
-        strokePaint.color = withAlpha(0x52FFFFFF, alpha)
-        canvas.drawCircle(cx, ctrlY, playR, strokePaint)
+        compactPainter.button(canvas, act.id, "play_pause", cx, ctrlY, playR, alpha)
         drawPlayPauseGlyph(canvas, cx, ctrlY, 7.2f * d, playing = exp.playing, color = white)
 
-        // 下一曲 >|（无底色纯白矢量）
+        // 下一曲
         mediaBtnRects["next"] = RectF(cx + sideOffset - prevHitR, ctrlY - prevHitR, cx + sideOffset + prevHitR, ctrlY + prevHitR)
         drawSkipGlyph(canvas, cx + sideOffset, ctrlY, 7.5f * d, next = true, color = white)
     }
@@ -743,7 +719,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
             bounds.centerY() + iconSize / 2f,
         )
         if (act.expanded.template == SeedlingTemplate.MEDIA || act.kind == SeedlingKind.MEDIA) {
-            drawAlbumArtwork(canvas, iconRect, 9f * d, alpha, compact = false)
+            compactPainter.cover(canvas, act, null, iconRect, compact = false, alpha = alpha)
         } else {
             drawActivityBadgeSquare(canvas, act, iconRect, 9f * d, alpha)
         }
@@ -777,31 +753,6 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val chevBase = bounds.centerY() - (subPaint.ascent() + subPaint.descent()) / 2f
         canvas.drawText("›", bounds.right - pad, chevBase, subPaint)
         subPaint.textAlign = Paint.Align.LEFT
-    }
-
-    /** 绘制带渐变质感与音符图标的圆角专辑封面。 */
-    private fun drawAlbumArtwork(canvas: Canvas, bounds: RectF, radius: Float, alpha: Float, compact: Boolean) {
-        val d = density
-        fillPaint.shader = LinearGradient(
-            bounds.left, bounds.top, bounds.right, bounds.bottom,
-            intArrayOf(
-                withAlpha(0xFFFF6B8B.toInt(), alpha),
-                withAlpha(0xFF8C6EFF.toInt(), alpha),
-                withAlpha(0xFF43C6FF.toInt(), alpha),
-            ),
-            floatArrayOf(0f, 0.52f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawRoundRect(bounds, radius, radius, fillPaint)
-        fillPaint.shader = null
-
-        strokePaint.shader = null
-        strokePaint.strokeWidth = 0.8f * d
-        strokePaint.color = withAlpha(0x55FFFFFF, alpha)
-        canvas.drawRoundRect(bounds, radius, radius, strokePaint)
-
-        val noteR = if (compact) bounds.width() * 0.24f else bounds.width() * 0.22f
-        drawMusicNoteGlyph(canvas, bounds.centerX(), bounds.centerY(), noteR, withAlpha(Color.WHITE, alpha))
     }
 
     /** 绘制非媒体活动的渐变圆角图标底块与居中符号。 */
@@ -970,6 +921,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val current = shownActivity() ?: return false
         val hitId = mediaBtnRects.entries.firstOrNull { it.value.contains(x, y) }?.key ?: return false
         if (!SeedlingDemoCards.owns(current.id)) return false
+        compactPainter.tap(current.id, hitId)
         val updated = SeedlingDemoCards.act(current, hitId, SystemClock.elapsedRealtime()) ?: return true
         if (candidates.isNotEmpty()) {
             candidates = candidates.map { if (it.id == current.id) updated else it }
@@ -1069,8 +1021,8 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        val cw = capsuleW(orderedPool().firstOrNull())
-        rect.snap((w - cw) / 2f, capsuleTop(), cw, capsuleH())
+        val group = compactGroup()
+        rect.snap(group.left, capsuleTop(), group.width, capsuleH())
         retarget()
         invalidate()
     }

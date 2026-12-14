@@ -192,7 +192,11 @@ object SeedlingMediaSource {
                 ?: md?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE) ?: ""
             val duration = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
             val pb = active.playbackState
-            val playing = isPlaying(active)
+            // Session selection has a grace period. The visible playback state must pause immediately.
+            val playing = when (pb?.state) {
+                PlaybackState.STATE_PLAYING, PlaybackState.STATE_FAST_FORWARDING, PlaybackState.STATE_REWINDING -> true
+                else -> false
+            }
             val pkg = active.packageName
             val contentId = "media:$pkg:$title"
             // 切歌防抖：同会话换曲且新封面未到 → 最多等 420ms 再发布（一次性延迟）
@@ -258,7 +262,8 @@ object SeedlingMediaSource {
                     subtitle = artist,
                     durationMs = duration,
                     positionMs = pb?.position ?: 0L,
-                    positionAtElapsedMs = SystemClock.elapsedRealtime(),
+                    positionAtElapsedMs = pb?.lastPositionUpdateTime?.takeIf { it > 0L }
+                        ?: SystemClock.elapsedRealtime(),
                     playbackSpeed = pb?.playbackSpeed ?: 1f,
                     playing = playing,
                     actions = actions,

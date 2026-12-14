@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 710" width="960" height="710">
+  <title>流体云 · 居中挖孔布局示意</title>
+  <desc>主胶囊宽 86 高 30，挖孔固定，两个活动时增加 24 的副岛，三个及以上活动时出现双弧。</desc>
+  <defs>
+    <linearGradient id="wall" x2="1" y2="1">
+      <stop stop-color="#f4ebdf"/><stop offset=".52" stop-color="#c5d8e4"/><stop offset="1" stop-color="#9daacd"/>
+    </linearGradient>
+    <linearGradient id="sunset" x2="1" y2="1">
+      <stop stop-color="#f89a75"/><stop offset=".5" stop-color="#a95798"/><stop offset="1" stop-color="#304694"/>
+    </linearGradient>
+    <clipPath id="disc"><circle r="12"/></clipPath>
+    <g id="main">
+      <rect x="-45" y="-15" width="86" height="30" rx="15" fill="#050609"/>
+      <path d="M-2 -13.85 H26 a13.85 13.85 0 0 1 0 27.7 H-30 a13.85 13.85 0 0 1 0 -27.7 Z"
+        pathLength="100" stroke="#a78bfa" stroke-opacity=".86" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-dasharray="42 100"/>
+      <circle r="7" fill="#000"/><circle r="4" fill="#10131a"/><circle r="2.4" fill="#050609"/>
+      <g transform="translate(-25 0)">
+        <g clip-path="url(#disc)">
+          <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="16s" repeatCount="indefinite"/>
+          <rect x="-12" y="-12" width="24" height="24" fill="url(#sunset)"/>
+          <circle cx="3.48" cy="-3.84" r="3.72" fill="#ffecc6"/>
+          <g fill="#2b235f" fill-opacity=".64"><circle cx="-7.56" cy="16.56" r="16.56"/><circle cx="10.2" cy="14.76" r="13.56"/></g>
+          <circle r="2.52" fill="#0b0c15"/><circle r="1" fill="#eff0fd"/>
+          <circle r="11.65" fill="none" stroke="#fff" stroke-width=".65" opacity=".32"/>
+        </g>
+      </g>
+      <g stroke-width="2.66" stroke-linecap="round">
+        <path stroke="#7dd3fc" d="M15.3 -2.5v5"/><path stroke="#a78bfa" d="M20.43 -4.75v9.5"/>
+        <path stroke="#f472b6" d="M25.57 -2.5v5"/><circle fill="#38bdf8" cx="30.7" r="1.33"/>
+      </g>
+    </g>
+    <g id="sat">
+      <circle cx="58" r="12" fill="#050609"/>
+      <g fill="none" stroke="#fff" stroke-width="1.08"><circle cx="58" r="5.1"/><path d="M58 -3.3V0h2.4"/></g>
+    </g>
+    <path id="arc" d="M-46.49 -10.21a14.7 14.7 0 0 0 0 20.42 M71.49 -10.21a14.7 14.7 0 0 1 0 20.42"/>
+  </defs>
+  <rect width="960" height="710" rx="32" fill="url(#wall)"/>
+  <g font-family="sans-serif" fill="#172438">
+    <text x="54" y="71" font-size="34" font-weight="bold">流体云 · 岛群</text>
+    <text x="906" y="68" font-size="18" text-anchor="end" letter-spacing="2">WHAT COLOR OS</text>
+    <path d="M54 103H906 M54 273H906 M54 443H906 M54 613H906" stroke="#1d3357" opacity=".17"/>
+    <g font-size="25" font-weight="bold">
+      <text x="54" y="182">单个活动</text><text x="54" y="352">两个活动</text><text x="54" y="522">三个及以上</text>
+    </g>
+    <g font-size="19" opacity=".76">
+      <text x="54" y="216">音乐播放</text><text x="54" y="386">加入计时器</text><text x="54" y="556">双弧提示可横滑</text>
+      <text x="54" y="667">居中挖孔 · 默认尺寸示意</text><text x="906" y="667" text-anchor="end">主胶囊 86 × 30 dp　副岛 24 dp　间距 5 dp</text>
+    </g>
+  </g>
+  <g stroke="#44567b" stroke-dasharray="3 7" opacity=".52"><path d="M540 114V602"/></g>
+  <g transform="translate(540 188) scale(4)"><use xlink:href="#main"/></g>
+  <g transform="translate(540 358) scale(4)"><use xlink:href="#main"/><use xlink:href="#sat"/></g>
+  <g transform="translate(540 528) scale(4)">
+    <use xlink:href="#main"/><use xlink:href="#sat"/>
+    <g fill="none" stroke-linecap="round">
+      <use xlink:href="#arc" stroke="#090c13" opacity=".8" stroke-width="3.8"/>
+      <use xlink:href="#arc" stroke="#e9effc" opacity=".84" stroke-width="1.35"/>
+    </g>
+  </g>
+</svg>

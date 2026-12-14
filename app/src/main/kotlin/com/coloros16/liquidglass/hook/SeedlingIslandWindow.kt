@@ -1,5 +1,7 @@
 package com.coloros16.liquidglass.hook
 
+import com.coloros16.liquidglass.engine.SeedlingCompactMotion
+import com.coloros16.liquidglass.ui.SeedlingCompactPainter
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -205,6 +207,7 @@ object SeedlingIslandWindow {
         val headerPx: Float,
         val wrapCutout: Boolean,
         val opCards: List<SeedlingActivity>,
+        val satelliteLeft: Boolean,
     )
 
     /** 判断当前活动是否需要 250ms 节流走时刷新。 */
@@ -777,24 +780,9 @@ object SeedlingIslandWindow {
         val wrapsHole = compactHole != null &&
             SeedlingCutoutGeometry.classify(compactHole) != SeedlingCutoutGeometry.CutoutKind.NONE &&
             (followsHole || compactHole.centerX in (screenW * 0.4f)..(screenW * 0.6f))
-        // 媒体紧凑态使用更贴边的 pad/gap 与封面宽做前导，锚点必须同口径
-        val media = isCompactMediaActivity(activity)
-        val anchorGap = if (media) params.mediaGapPx(density) else params.holeGapPx(density)
-        val anchorPad = if (media) params.mediaPadPx(density) else params.padEndPx(density)
-        val anchorLead = if (media) {
-            (capH - 6f * density).coerceIn(params.capsuleCoverMinPx(density), params.capsuleCoverMaxPx(density))
-        } else {
-            params.capsuleIconPx(density)
-        }
-        val capAnchor = if (wrapsHole) {
-            SeedlingCutoutGeometry.capsuleLeft(
-                compactHole, screenW.toFloat(), capW, anchorGap, anchorPad, anchorLead,
-            ).coerceIn(0f, (screenW - capW).coerceAtLeast(0f))
-        } else {
-            (screenW - capW) / 2f
-        }
-        val capLeft = SeedlingCutoutGeometry.compactGroupLeft(
-            capAnchor, screenW.toFloat(), capW, compactAccessoryWidth(), compactBracketEdge(),
+        val group = SeedlingCompactMotion.group(
+            screenW.toFloat(), capW, compactHole.takeIf { wrapsHole }, params, density,
+            isCompactMediaActivity(activity), stackCandidates.size,
         )
 
         val bodyCardH = cardBodyHeight(activity)
@@ -820,9 +808,9 @@ object SeedlingIslandWindow {
         }
 
         return if (expanded) {
-            TargetRect(cardLeft, cardTop, cardWidthPx, cardH, header, wrap, opCards)
+            TargetRect(cardLeft, cardTop, cardWidthPx, cardH, header, wrap, opCards, group.satelliteLeft)
         } else {
-            TargetRect(capLeft, capTop, capW, capH, header, wrap, opCards)
+            TargetRect(group.left, capTop, group.width, capH, header, wrap, opCards, group.satelliteLeft)
         }
     }
 
@@ -835,6 +823,7 @@ object SeedlingIslandWindow {
         val compactHole = capsuleCameraHole()
         v.hole = cutoutHole
         v.capsuleHole = compactHole?.takeIf { followsHole || it.centerX in (screenW * 0.4f)..(screenW * 0.6f) }
+        v.satelliteLeft = target.satelliteLeft
         v.opCards = target.opCards
         v.cardWrapCutout = target.wrapCutout
         targetCardHeaderPx = target.headerPx
@@ -966,7 +955,14 @@ object SeedlingIslandWindow {
         val top = rectSpring.y.target
         val w = rectSpring.w.target.coerceAtLeast(1f)
         val h = rectSpring.h.target.coerceAtLeast(1f)
-        return android.graphics.Rect(left.toInt(), top.toInt(), (left + w).toInt(), (top + h).toInt())
+        // Reserve the painted group without turning the gaps or brackets into touch targets.
+        val compact = morphSpring.target < .5f
+        val extra = if (compact) compactAccessoryWidth() else 0f
+        val edge = if (compact) compactBracketEdge() else 0f
+        val x0 = left - edge - if (v.satelliteLeft) extra else 0f
+        val x1 = left + w + edge + if (v.satelliteLeft) 0f else extra
+        return android.graphics.Rect(x0.toInt().coerceAtLeast(0), top.toInt(),
+            kotlin.math.ceil(x1).toInt().coerceAtMost(screenW), kotlin.math.ceil(top + h).toInt())
     }
 
     /** 计算胶囊顶部偏移。 */
@@ -1537,6 +1533,7 @@ object SeedlingIslandWindow {
         var islandTop = 20f
         var islandLeftPx = 0f
         var hole: SeedlingCutoutGeometry.Hole? = null
+        var satelliteLeft = false
         var capsuleHole: SeedlingCutoutGeometry.Hole? = null
         var cardHeaderPx = 0f
         var opCards: List<SeedlingActivity> = emptyList()
@@ -1555,6 +1552,7 @@ object SeedlingIslandWindow {
         internal var cardSwitchDir = 1
 
         // 预分配复用绘制对象
+        private val compactPainter = SeedlingCompactPainter()
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1744,8 +1742,10 @@ object SeedlingIslandWindow {
         fun needsContinuousVisualFrame(): Boolean {
             if (bodyAlpha <= 0.01f || recallOnlyMode) return false
             val act = activity ?: return false
+            if (compactPainter.animating(SystemClock.uptimeMillis())) return true
             if (morphU < 0.3f) {
                 val trailing = act.compact.trailing
+                if (act.kind == SeedlingKind.MEDIA && act.expanded.playing) return true
                 if (trailing is SeedlingElement.Waveform && trailing.active) return true
                 if (!isCompactMediaActivity(act) && act.kind != SeedlingKind.TIMER && crossfade == null) {
                     val label = act.compact.label.ifEmpty { act.expanded.title }
@@ -2106,27 +2106,15 @@ object SeedlingIslandWindow {
 
             val cover = if (!SeedlingDemoCards.owns(act.id)) SeedlingMediaSource.currentCover else null
             tmpRectF.set(coverCx - halfCover, cy - halfCover, coverCx + halfCover, cy + halfCover)
-            if (cover != null && !cover.isRecycled) {
-                val save = canvas.save()
-                clipPath.reset()
-                clipPath.addRoundRect(tmpRectF, 5f * d, 5f * d, Path.Direction.CW)
-                canvas.clipPath(clipPath)
-                canvas.drawBitmap(cover, null, tmpRectF, null)
-                canvas.restoreToCount(save)
-            } else {
-                fillPaint.shader = LinearGradient(
-                    tmpRectF.left, tmpRectF.top, tmpRectF.right, tmpRectF.bottom,
-                    0xFF5A428A.toInt(), 0xFF28587A.toInt(), Shader.TileMode.CLAMP,
-                )
-                canvas.drawRoundRect(tmpRectF, 5f * d, 5f * d, fillPaint)
-                fillPaint.shader = null
-                drawSymbol(canvas, act.compact.leading ?: SeedlingElement.Symbol("MUSIC"), coverCx, cy, halfCover * 0.56f, Color.WHITE)
-            }
+            if (compactPainter.cover(canvas, act, cover, tmpRectF, compact = true, alpha = 1f)) ensureAnimRunning()
 
             val trailing = act.compact.trailing
-            val waveActive = trailing is SeedlingElement.Waveform && trailing.active
+            val waveActive = (trailing as? SeedlingElement.Waveform)?.active ?: act.expanded.playing
             val colors = waveformColorsForCover(cover)
             drawWaveform(canvas, waveCx, cy, 9.5f * d, colors, active = waveActive)
+            if (kind != SeedlingCutoutGeometry.CutoutKind.WATERDROP) {
+                compactPainter.progress(canvas, act.expanded, left, cy, w, h, d, colors[1], 1f)
+            }
         }
 
         /** 绘制展开大卡内容：音乐大卡含右上角应用图标、细进度条两端时间戳与去蓝底控制行。 */
@@ -2162,25 +2150,7 @@ object SeedlingIslandWindow {
                 val art = params.mediaCoverPx(d)
                 val artTop = top + 12f * d
                 tmpRectF.set(left + pad, artTop, left + pad + art * 2f, artTop + art * 2f)
-                if (cover != null && !cover.isRecycled) {
-                    val save = canvas.save()
-                    clipPath.reset()
-                    clipPath.addRoundRect(tmpRectF, 9f * d, 9f * d, Path.Direction.CW)
-                    canvas.clipPath(clipPath)
-                    canvas.drawBitmap(cover, null, tmpRectF, null)
-                    canvas.restoreToCount(save)
-                } else {
-                    fillPaint.shader = LinearGradient(
-                        tmpRectF.left, tmpRectF.top, tmpRectF.right, tmpRectF.bottom,
-                        0xFF453366.toInt(), 0xFF234766.toInt(), Shader.TileMode.CLAMP,
-                    )
-                    canvas.drawRoundRect(tmpRectF, 9f * d, 9f * d, fillPaint)
-                    fillPaint.shader = null
-                    drawSymbol(canvas, act.compact.leading, left + pad + art, artTop + art, 14f * d, ink)
-                }
-                strokePaint.strokeWidth = 0.6f * d
-                strokePaint.color = 0x26FFFFFF
-                canvas.drawRoundRect(tmpRectF, 9f * d, 9f * d, strokePaint)
+                if (compactPainter.cover(canvas, act, cover, tmpRectF, compact = false, alpha = 1f)) ensureAnimRunning()
                 textX = left + pad + art * 2f + 14f * d
 
                 // 音乐大卡右上角绘制 22dp 圆角来源应用小图标
@@ -2292,8 +2262,7 @@ object SeedlingIslandWindow {
             val barY = top + h - (if (isMedia) params.mediaBarBottomPx(d) else 11f * d)
 
             if (exp.durationMs > 0) {
-                val pos = (exp.positionMs + if (exp.playing) ((now - exp.positionAtElapsedMs) * exp.playbackSpeed).toLong() else 0L)
-                    .coerceIn(0L, exp.durationMs)
+                val pos = SeedlingCompactMotion.position(exp, now)
                 val dragging = seekDragActive && !stackSecondaryDrawing
                 val frac = if (dragging) seekDragFraction else (pos.toFloat() / exp.durationMs).coerceIn(0f, 1f)
                 val displayPos = if (dragging) (exp.durationMs * seekDragFraction).toLong() else pos
@@ -2435,11 +2404,8 @@ object SeedlingIslandWindow {
                     )
                     if (isMedia) {
                         val isPlayPause = action.symbol == "PLAY" || action.symbol == "PAUSE"
-                        if (isPlayPause) {
-                            fillPaint.shader = null
-                            fillPaint.color = if (action.enabled) 0x38FFFFFF else 0x1EFFFFFF
-                            canvas.drawCircle(cx, buttonY, buttonR, fillPaint)
-                        }
+                        compactPainter.button(canvas, act.id, action.id, cx, buttonY, buttonR,
+                            if (action.enabled) 1f else .45f)
                         val symbolInk = when {
                             !action.enabled -> 0x55FFFFFF
                             action.symbol == "HEART" && action.selected -> 0xFFFF5A79.toInt()
@@ -2684,7 +2650,7 @@ object SeedlingIslandWindow {
                 toScreenRect(it.rect).apply { offset(originX.toFloat(), originY.toFloat()) }
             }
 
-        /** 绘制右侧小圆副岛与多活动左右弧形括号。 */
+        /** 绘制小圆副岛与多活动左右弧形括号，右挖孔时镜像。 */
         private fun drawSatellites(canvas: Canvas, mainLeft: Float, top: Float, mainW: Float, mainH: Float, glassOn: Boolean) {
             satelliteRects.clear()
             if (morphU >= 0.3f) {
@@ -2707,13 +2673,15 @@ object SeedlingIslandWindow {
             val diameter = params.satelliteSizePx(d)
             val radius = diameter / 2f
             val cy = top + mainH / 2f
-            val left = mainLeft + mainW + params.satelliteGapPx(d)
+            val mirror = satelliteLeft
+            val left = if (mirror) mainLeft - params.satelliteGapPx(d) - diameter
+                else mainLeft + mainW + params.satelliteGapPx(d)
             val cx = left + radius
             val fade = 1f - smoothstep(morphU / 0.3f)
 
             fun bubble(entry: SeedlingActivity, opacity: Float) {
                 val alpha = (255 * fade * opacity).toInt().coerceIn(0, 255)
-                val x = cx - (1f - opacity) * 5f * d
+                val x = cx + (if (mirror) 1f else -1f) * (1f - opacity) * 5f * d
                 fillPaint.shader = null
                 fillPaint.color = if (glassOn) {
                     ((alpha * 0.78f).toInt().coerceIn(0, 255) shl 24) or 0x0A0C12
@@ -2739,14 +2707,10 @@ object SeedlingIslandWindow {
             satelliteRects += ActionHit(rect, sat.id)
             if (stackCandidates.size < 3) return
 
-            linePaint.strokeWidth = 1.5f * d
-            linePaint.color = (((255 * fade * motion.toAlpha).toInt().coerceIn(0, 255)) shl 24) or 0xC7CCD7
-            val height = 16f * d
-            val inset = 1.5f * d
-            val arcWidth = 6f * d
-            canvas.drawArc(mainLeft - inset - arcWidth, cy - height / 2, mainLeft - inset, cy + height / 2, 110f, 140f, false, linePaint)
-            val right = left + diameter + inset
-            canvas.drawArc(right, cy - height / 2, right + arcWidth, cy + height / 2, -70f, 140f, false, linePaint)
+            compactPainter.brackets(
+                canvas, minOf(mainLeft, left), maxOf(mainLeft + mainW, left + diameter),
+                cy, minOf(mainH, params.capsuleHeightPx(d)), d, fade * motion.toAlpha,
+            )
         }
 
         private fun drawSymbol(
@@ -3152,6 +3116,10 @@ object SeedlingIslandWindow {
                         if (!hit.action.enabled) return true
                         val target = scheduler.get(hit.activityId) ?: return true
                         if (hit.action !in target.expanded.actions) return true
+                        if (target.kind == SeedlingKind.MEDIA) {
+                            compactPainter.tap(target.id, hit.action.id)
+                            ensureAnimRunning()
+                        }
                         logThrottled("island-action-${hit.activityId}-${hit.action.id}", "seedling-island: action=${hit.action.id} activity=${hit.activityId}")
                         when {
                             hit.action.id == "open_source" -> openSourceForActivity(target)

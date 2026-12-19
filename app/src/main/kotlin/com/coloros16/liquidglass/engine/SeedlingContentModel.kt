@@ -130,10 +130,11 @@ class SeedlingScheduler {
             }
             stale.forEach { remove(it.id) }
         }
+        if (activity.kind == SeedlingKind.TIMER && activity.priority == 85) hiddenIds.remove(activity.id)
         activities[activity.id] = activity
     }
 
-    /** 划掉；TIMER 响铃中（priority==85 且未过期）拒划返回 false。 */
+    // 显式隐藏活动，响铃中的有效计时器保持可见
     fun hide(id: String, nowElapsedMs: Long = 0L, staleMs: Long = 0L): Boolean {
         val a = activities[id] ?: return false
         val ringing = a.kind == SeedlingKind.TIMER && a.priority == 85 &&

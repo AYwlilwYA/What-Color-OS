@@ -588,13 +588,18 @@ object SeedlingTakeoverHook {
     }
 
     private var originalRoot = java.lang.ref.WeakReference<View>(null)
+    private var originalCapsule = java.lang.ref.WeakReference<View>(null)
 
     internal fun redrawOriginal() {
+        originalCapsule.get()?.postInvalidateOnAnimation()
         originalRoot.get()?.postInvalidateOnAnimation()
     }
 
     private fun shouldSuppress(view: View): Boolean {
         if (!isOriginalIslandClass(view.javaClass)) return false
+        if (view.javaClass.name == CLASS_CARD_CONTAINER) return false
+        if (view.javaClass.name == CLASS_CAPSULE_VIEW && originalCapsule.get() !== view)
+            originalCapsule = java.lang.ref.WeakReference(view)
         if (view.javaClass.name == CLASS_CAPSULE_PLUGIN_CONTAINER && originalRoot.get() !== view)
             originalRoot = java.lang.ref.WeakReference(view)
         return !SeedlingIslandWindow.systemOwnsIsland

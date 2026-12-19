@@ -87,10 +87,10 @@ object SeedlingTakeoverMotion {
 
     data class ContentAlpha(val capsule: Float, val card: Float)
 
-    fun contentAlpha(morph: Float): ContentAlpha = ContentAlpha(
-        capsule = 1f - fade(morph, 0.18f, 0.47f),
-        card = fade(morph, 0.43f, 0.86f),
-    )
+    fun contentAlpha(morph: Float): ContentAlpha {
+        val card = fade(morph, 0.24f, 0.72f)
+        return ContentAlpha(1f - card, card)
+    }
 
     private fun fade(value: Float, start: Float, end: Float): Float {
         val t = ((value - start) / (end - start)).coerceIn(0f, 1f)

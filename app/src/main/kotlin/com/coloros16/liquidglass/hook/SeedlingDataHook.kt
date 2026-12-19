@@ -228,10 +228,18 @@ object SeedlingDataHook {
         val split = primary != null && secondary != null && primary != secondary &&
             (kind == SeedlingKind.UNKNOWN || kind == SeedlingKind.LIVE_UPDATE || kind == SeedlingKind.STATUS)
         val compactLabel = if (split) "$primary · $secondary" else label
-        SeedlingIslandWindow.updateOwnership { update(id, category, compactLabel) }
+        fun populated(name: String) = (readGetter(data, name) as? Map<*, *>)?.isNotEmpty() == true
+        val nativePanel = com.coloros16.liquidglass.engine.SeedlingNativeOwnership.needsPanel(
+            requested = readGetter(data, "isRequestShowPanel") == true,
+            provider = provider != null,
+            tree = readGetter(data, "getRootNode") != null,
+            panelActions = populated("getPanelActionConfigMap"),
+            interactions = populated("getInteractionData") || populated("getExtensibleActionMap"),
+        )
+        SeedlingIslandWindow.updateOwnership { update(id, category, compactLabel, nativePanel) }
         val directOpen = label.isBlank() && progress == null &&
             com.coloros16.liquidglass.engine.SeedlingOpenSourcePolicy.launchablePackage(pkg)
-        if (label.isBlank() && icon == null && !nativeTrailing && progress == null) {
+        if (!nativePanel && label.isBlank() && icon == null && !nativeTrailing && progress == null) {
             SeedlingIconAssets.release(id)
             val now = SystemClock.uptimeMillis()
             val previous = emptyLogAt.get(id)
@@ -275,7 +283,7 @@ object SeedlingDataHook {
                 milestone = milestone || remindLevel >= 11,
             ),
         )
-        Lg.i(TAG, "seedling-data: kind=$kind split=$split direct=$directOpen milestone=$milestone remind=$remindLevel icon=${icon != null} rightIcon=$nativeTrailing progressIcon=${assets.progress?.bitmap != null} progress=${progress != null} code=${code != null}")
+        Lg.i(TAG, "seedling-data: kind=$kind split=$split direct=$directOpen milestone=$milestone remind=$remindLevel icon=${icon != null} rightIcon=$nativeTrailing progressIcon=${assets.progress?.bitmap != null} progress=${progress != null} code=${code != null} nativePanel=$nativePanel")
         onActivity?.invoke(activity, "data")
     }
 

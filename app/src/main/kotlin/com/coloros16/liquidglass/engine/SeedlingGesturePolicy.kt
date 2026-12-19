@@ -1,12 +1,23 @@
 package com.coloros16.liquidglass.engine
 
-/**
- * 胶囊手势判定（纯 JVM）：横滑划掉 / 竖滑副岛轮换 / 展开卡上下滑。
- * 真值：速度阈值 86dp/s、位移>2×slop、主轴判定（参考 h1.java:56-58 / §4.2）。
- */
+import kotlin.math.abs
+import kotlin.math.tanh
+
+// 按主轴、位移和速度区分切卡、回弹和展开卡操作
 object SeedlingGesturePolicy {
 
-    enum class Gesture { NONE, FLING_DISMISS, ROTATE_SATELLITE_LEFT, ROTATE_SATELLITE_RIGHT, PROMOTE_LEFT, PROMOTE_RIGHT, CARD_COLLAPSE, CARD_FLOATING_OPEN, CARD_CYCLE_LEFT, CARD_CYCLE_RIGHT }
+    enum class Gesture { NONE, REBOUND, ROTATE_SATELLITE_LEFT, ROTATE_SATELLITE_RIGHT, PROMOTE_LEFT, PROMOTE_RIGHT, CARD_COLLAPSE, CARD_FLOATING_OPEN, CARD_CYCLE_LEFT, CARD_CYCLE_RIGHT }
+
+    // 接续按下时的回弹位置并限制拖动幅度
+    fun dragOffset(origin: Float, delta: Float, density: Float): Float {
+        val limit = 28f * density
+        if (limit <= 0f || !limit.isFinite()) return 0f
+        val fraction = tanh(delta * .35f / limit)
+        return (origin * (1f - abs(fraction)) + limit * fraction).coerceIn(-limit, limit)
+    }
+
+    // 对角线移动也按手指实际移动距离取消长按和点击
+    fun moved(dx: Float, dy: Float, slop: Int) = dx * dx + dy * dy > slop.toFloat() * slop
 
     /**
      * 手势分类。
@@ -25,23 +36,16 @@ object SeedlingGesturePolicy {
         hasSatellites: Boolean,
         cardSwipeFloating: Boolean = true,
         launchableSource: Boolean = true,
-        appleCycle: Boolean = false,
     ): Gesture {
         val threshold = 86f * density
-        val cycling = hasSatellites || (expanded && appleCycle)
-        val horizontal = kotlin.math.abs(dx) > 2 * slop &&
-            (kotlin.math.abs(vx) > threshold || (cycling && kotlin.math.abs(dx) >= 36f * density)) &&
-            kotlin.math.abs(dx) > kotlin.math.abs(dy)
+        val horizontal = abs(dx) > 2 * slop &&
+            (abs(vx) > threshold || abs(dx) >= 36f * density) && abs(dx) > abs(dy)
         if (horizontal) {
-            // 展开多卡横滑切换主卡，保留所有候选
-            if (expanded && cycling) {
+            if (!hasSatellites) return Gesture.REBOUND
+            if (expanded) {
                 return if (dx > 0) Gesture.CARD_CYCLE_RIGHT else Gesture.CARD_CYCLE_LEFT
             }
-            // 有副岛：横滑=左右轮换副岛顶上；无副岛才划掉
-            if (!expanded && hasSatellites) {
-                return if (dx > 0) Gesture.ROTATE_SATELLITE_RIGHT else Gesture.ROTATE_SATELLITE_LEFT
-            }
-            return Gesture.FLING_DISMISS
+            return if (dx > 0) Gesture.ROTATE_SATELLITE_RIGHT else Gesture.ROTATE_SATELLITE_LEFT
         }
         val vertical = kotlin.math.abs(dy) > 2 * slop &&
             (kotlin.math.abs(vy) > threshold || (expanded && dy <= -40f * density)) &&

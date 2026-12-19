@@ -77,12 +77,42 @@ class SeedlingCardSwitchContractTest {
             SeedlingGesturePolicy.classify(dx, 2f, vx, 0f, 8, 2f, true, multi)
         assertEquals(SeedlingGesturePolicy.Gesture.CARD_CYCLE_LEFT, swipe(-90f, -660f, true))
         assertEquals(SeedlingGesturePolicy.Gesture.CARD_CYCLE_RIGHT, swipe(90f, 0f, true))
-        assertEquals(SeedlingGesturePolicy.Gesture.FLING_DISMISS, swipe(90f, 660f, false))
+        assertEquals(SeedlingGesturePolicy.Gesture.REBOUND, swipe(90f, 660f, false))
         assertEquals(SeedlingGesturePolicy.Gesture.CARD_COLLAPSE,
             SeedlingGesturePolicy.classify(0f, -90f, 0f, 0f, 8, 2f, true, true))
         assertTrue(src.contains("hasSatellites = hadMultipleOnDown || stackCandidates.size > 1"))
         assertTrue(src.contains("SeedlingCardModePolicy.groupTarget(current, stackCandidates)"))
         assertTrue(src.contains("SeedlingCardSwitch.retarget("))
+    }
+
+    @Test
+    fun swipeNeverHidesAndLongPressExpandsWithoutOpeningTheSource() {
+        val touch = src.substringAfter("override fun onTouchEvent(event: MotionEvent)").substringBefore("override fun onDetachedFromWindow()")
+        val hold = src.substringAfter("private val longPressRunnable = Runnable {").substringBefore("private fun canDismiss()")
+        assertTrue(touch.contains("SeedlingGesturePolicy.Gesture.REBOUND"))
+        assertTrue(!touch.contains("dismissIsland()") && !touch.contains("scheduler.hide("))
+        assertTrue(hold.contains("toggleMorph()") && hold.contains("it.expandable"))
+        assertTrue(!hold.contains("openSourceForActivity"))
+        assertTrue(hold.contains("isKeyguardLockedForIsland()") && hold.contains("movedBeyondSlop"))
+        assertTrue(touch.contains("mainHandler.removeCallbacks(longPressRunnable)"))
+        assertTrue(touch.contains("if (longPressFired) return true"))
+        assertTrue(src.contains("AccessibilityNodeInfo.ACTION_DISMISS"))
+    }
+
+    @Test
+    fun rightSwipesCycleAllCapsulesWithoutHidingAny() {
+        val scheduler = SeedlingScheduler()
+        for (id in listOf("a", "b", "c", "d")) scheduler.upsert(SeedlingActivity(id, id, SeedlingKind.MEDIA))
+        val ids = (0..4).map {
+            val layout = scheduler.layout(0L)
+            val cards = listOfNotNull(layout.main, layout.left, layout.right) + layout.queued
+            scheduler.compactSelectedId = SeedlingCardModePolicy.cycleExpanded(
+                SeedlingCardModePolicy.Mode.APPLE, cards, cards.first().id, -1,
+            )
+            cards.first().id
+        }
+        assertEquals(listOf("a", "d", "c", "b", "a"), ids)
+        assertEquals(0, scheduler.hiddenCount())
     }
 
     @Test
@@ -118,12 +148,16 @@ class SeedlingCardSwitchContractTest {
     fun slowSwipeOnlyCyclesMultipleCards() {
         fun classify(multiple: Boolean) = SeedlingGesturePolicy.classify(-90f, 0f, 0f, 0f, 8, 2f, false, multiple)
         assertEquals(SeedlingGesturePolicy.Gesture.ROTATE_SATELLITE_LEFT, classify(true))
-        assertEquals(SeedlingGesturePolicy.Gesture.NONE, classify(false))
+        assertEquals(SeedlingGesturePolicy.Gesture.REBOUND, classify(false))
     }
 
     @Test
     fun outgoingCardDoesNotOwnHits() {
-        assertTrue(src.contains("val keep = if (recordHits) -1 else actionRects.size"))
+        val slice = src.substringAfter("private fun drawSlice(").substringBefore("private fun drawContent(")
+        assertTrue(slice.contains("recordHits = false"))
+        assertTrue(src.contains("val keep = if (recordHits && morphU >= .999f) -1 else actionRects.size"))
+        val drop = src.substringAfter("if (keep >= 0)").substringBefore("private fun drawCapsuleContent(")
+        assertTrue(drop.contains("seekBarRect.setEmpty()"))
         assertTrue(src.contains("while (actionRects.size > keep) actionRects.removeAt(actionRects.size - 1)"))
     }
 

@@ -16,13 +16,12 @@ class SeedlingGestureContractTest {
         dx: Float, dy: Float, vx: Float, vy: Float,
         expanded: Boolean = false, hasSatellites: Boolean = false,
         cardSwipeFloating: Boolean = true, launchableSource: Boolean = true,
-        appleCycle: Boolean = false,
-    ) = SeedlingGesturePolicy.classify(dx, dy, vx, vy, slop, density, expanded, hasSatellites, cardSwipeFloating, launchableSource, appleCycle)
+    ) = SeedlingGesturePolicy.classify(dx, dy, vx, vy, slop, density, expanded, hasSatellites, cardSwipeFloating, launchableSource)
 
     @Test
-    fun horizontalFlingDismisses() {
-        assertEquals(Gesture.FLING_DISMISS, classify(dx = 100f, dy = 5f, vx = fast, vy = 10f))
-        assertEquals(Gesture.FLING_DISMISS, classify(dx = -100f, dy = 5f, vx = -fast, vy = 10f))
+    fun horizontalFlingReboundsOnSingleCapsule() {
+        assertEquals(Gesture.REBOUND, classify(dx = 100f, dy = 5f, vx = fast, vy = 10f))
+        assertEquals(Gesture.REBOUND, classify(dx = -100f, dy = 5f, vx = -fast, vy = 10f))
     }
 
     @Test
@@ -32,24 +31,36 @@ class SeedlingGestureContractTest {
     }
 
     @Test
-    fun horizontalNoSatellitesStillDismisses_positiveControl() {
-        assertEquals("阳性对照：无副岛横滑仍划掉", Gesture.FLING_DISMISS, classify(dx = 100f, dy = 5f, vx = fast, vy = 10f, hasSatellites = false))
+    fun slowSwipeReboundsOnSingleCard() {
+        assertEquals(Gesture.REBOUND, classify(dx = 108f, dy = 5f, vx = 0f, vy = 10f))
+        assertEquals(Gesture.REBOUND, classify(dx = -108f, dy = 5f, vx = 0f, vy = 10f, expanded = true))
     }
 
     @Test
-    fun expandedAppleHorizontalCycles() {
-        assertEquals("苹果式大卡右滑=换卡", Gesture.CARD_CYCLE_RIGHT, classify(dx = 100f, dy = 5f, vx = fast, vy = 10f, expanded = true, appleCycle = true))
-        assertEquals("苹果式大卡左滑=换卡", Gesture.CARD_CYCLE_LEFT, classify(dx = -100f, dy = 5f, vx = -fast, vy = 10f, expanded = true, appleCycle = true))
+    fun expandedMultipleCardsCycle() {
+        assertEquals(Gesture.CARD_CYCLE_RIGHT, classify(dx = 100f, dy = 5f, vx = fast, vy = 10f, expanded = true, hasSatellites = true))
+        assertEquals(Gesture.CARD_CYCLE_LEFT, classify(dx = -100f, dy = 5f, vx = -fast, vy = 10f, expanded = true, hasSatellites = true))
     }
 
     @Test
-    fun expandedNonAppleHorizontalStillDismisses_positiveControl() {
-        assertEquals("阳性对照：非苹果式大卡横滑仍划掉", Gesture.FLING_DISMISS, classify(dx = 100f, dy = 5f, vx = fast, vy = 10f, expanded = true, appleCycle = false))
+    fun expandedSingleCardRebounds() {
+        assertEquals(Gesture.REBOUND, classify(dx = 100f, dy = 5f, vx = fast, vy = 10f, expanded = true))
+        assertEquals(Gesture.REBOUND, classify(dx = -100f, dy = 5f, vx = -fast, vy = 10f, expanded = true))
     }
 
     @Test
-    fun capsuleAppleCycleIgnored_positiveControl() {
-        assertEquals("阳性对照：胶囊态 appleCycle 不生效仍划掉", Gesture.FLING_DISMISS, classify(dx = 100f, dy = 5f, vx = fast, vy = 10f, expanded = false, appleCycle = true))
+    fun reboundCanBeInterruptedWithoutJumpingOrEscapingBounds() {
+        assertEquals(27f, SeedlingGesturePolicy.dragOffset(27f, 0f, density), 0.001f)
+        assertEquals(-84f, SeedlingGesturePolicy.dragOffset(27f, -10000f, density), 0.001f)
+        assertEquals(84f, SeedlingGesturePolicy.dragOffset(-27f, 10000f, density), 0.001f)
+        assertEquals(0f, SeedlingGesturePolicy.dragOffset(0f, 100f, 0f), 0f)
+    }
+
+    @Test
+    fun diagonalMovementBeyondTouchSlopCancelsLongPress() {
+        assertEquals(true, SeedlingGesturePolicy.moved(18f, 18f, slop))
+        assertEquals(false, SeedlingGesturePolicy.moved(-24f, 0f, slop))
+        assertEquals(false, SeedlingGesturePolicy.moved(2f, -3f, slop))
     }
 
     @Test
@@ -94,6 +105,6 @@ class SeedlingGestureContractTest {
     @Test
     fun horizontalWinsOverVertical() {
         assertEquals("主轴横向优先（有副岛=轮换）", Gesture.ROTATE_SATELLITE_RIGHT, classify(dx = 100f, dy = 60f, vx = fast, vy = fast, hasSatellites = true))
-        assertEquals("无副岛主轴横向=划掉", Gesture.FLING_DISMISS, classify(dx = 100f, dy = 60f, vx = fast, vy = fast, hasSatellites = false))
+        assertEquals(Gesture.REBOUND, classify(dx = 100f, dy = 60f, vx = fast, vy = fast, hasSatellites = false))
     }
 }

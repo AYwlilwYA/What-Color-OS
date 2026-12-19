@@ -17,6 +17,25 @@ class SeedlingSchedulerContractTest {
         SeedlingActivity(id = id, source = "test", kind = kind, updatedAtElapsedMs = updated, compact = SeedlingCompact(label = id))
 
     @Test
+    fun explicitHideSurvivesUpdatesButEndsOnRingingOrRemoval() {
+        val scheduler = SeedlingScheduler()
+        val timer = act("clock", SeedlingKind.TIMER)
+        scheduler.upsert(timer)
+        assertTrue(scheduler.hide(timer.id))
+        scheduler.upsert(timer.copy(updatedAtElapsedMs = 1500L))
+        assertTrue(scheduler.layout(1600L).isEmpty)
+        scheduler.upsert(timer.copy(priority = 85, updatedAtElapsedMs = 2000L))
+        assertEquals(timer.id, scheduler.layout(2100L).main?.id)
+        assertFalse(scheduler.hide(timer.id))
+        assertEquals(0, scheduler.hiddenCount())
+        scheduler.upsert(timer)
+        assertTrue(scheduler.hide(timer.id))
+        scheduler.remove(timer.id)
+        assertEquals(0, scheduler.recallAll())
+        assertTrue(scheduler.layout(2200L).isEmpty)
+    }
+
+    @Test
     fun compactSelectionRotatesQueueWithoutChangingExpandedPriority() {
         val scheduler = SeedlingScheduler()
         scheduler.upsert(act("media", SeedlingKind.MEDIA))

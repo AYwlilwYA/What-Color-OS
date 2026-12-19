@@ -10,6 +10,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SidebarAppsTest {
+    @Test fun recentSlotsSkipPinnedAndBackfillInOrder() {
+        val rows = listOf("first", "fixed", "first", "next", "last")
+        fun pick(pins: Set<String>, slots: Int) = SidebarPins.recentSlots(rows, pins, slots) { it }
+        assertEquals(listOf("first", "next"), pick(setOf("fixed"), 2))
+        assertEquals(listOf("fixed"), pick(setOf("first"), 1))
+        assertEquals(listOf("first", "fixed"), pick(emptySet(), 2))
+        assertTrue(pick(rows.toSet(), 2).isEmpty())
+    }
+
     @Test fun pinOrderRoundTripsAndHasNoDuplicatePackages() {
         assertTrue(SidebarPins.read(null).isEmpty())
         val order = SidebarPins.read("one\ntwo\none\n\nthree")

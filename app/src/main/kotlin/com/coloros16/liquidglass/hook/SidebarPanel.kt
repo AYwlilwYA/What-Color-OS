@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -45,6 +46,11 @@ internal class SidebarPanel(
 ) {
     private val density = ui.resources.displayMetrics.density
     private fun dp(value: Int) = (value * density).roundToInt()
+    private val night = ui.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    private val ink = if (night) Color.WHITE else 0xff161a22.toInt()
+    private val secondary = if (night) 0xe6ffffff.toInt() else 0xdd232833.toInt()
+    private val dividerColor = if (night) 0x55ffffff else 0x330e1827
+    private var candidates = emptyList<App>()
     private val wm = ui.getSystemService(WindowManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor { Thread(it, "lg-sidebar") }
@@ -121,11 +127,12 @@ internal class SidebarPanel(
         val blur = runCatching { wm.isCrossWindowBlurEnabled }.getOrDefault(false)
         window.setBackgroundDrawable(GradientDrawable().apply {
             cornerRadius = dp(31).toFloat()
-            setColor(if (blur) 0x33171b23 else 0x84171b23.toInt())
+            val alpha = if (blur) 0x99 else 0xdc
+            setColor(if (night) Color.argb(alpha, 22, 26, 35) else Color.argb(alpha, 245, 248, 255))
             setStroke(maxOf(1, (density * .7f).roundToInt()), 0x99ffffff.toInt())
         })
         window.decorView.clipToOutline = true
-        if (blur) runCatching { window.setBackgroundBlurRadius(dp(12)) }
+        if (blur) runCatching { window.setBackgroundBlurRadius(dp(24)) }
         buildViews(left)
         dialog.setContentView(content)
         window.setLayout(geometry.rail, geometry.height)
@@ -141,7 +148,8 @@ internal class SidebarPanel(
         dialog.show()
         check(window.decorView.parent != null && dialog.isShowing)
         restartTimeout()
-        recent.replace(listOf(current))
+        candidates = listOf(current)
+        refreshRecent()
         work({ apps.recent() }) { rows ->
             val items = rows.orEmpty()
             val first = items.firstOrNull()
@@ -149,10 +157,13 @@ internal class SidebarPanel(
                 finish(this)
                 return@work
             }
-            if (items.isNotEmpty()) recent.replace(items.take(geometry.recentSlots))
+            if (items.isNotEmpty()) {
+                candidates = items
+                refreshRecent()
+            }
         }
         work({ apps.pinned() }) { updatePins(it.orEmpty()) }
-        Lg.i("LgRightSidebar", "shown left=$left blur=$blur")
+        Lg.i("LgRightSidebar", "shown left=$left blur=$blur night=$night")
     }
 
     private fun buildViews(left: Boolean) {
@@ -170,7 +181,7 @@ internal class SidebarPanel(
             adapter = rows
         }
         fun rule() {
-            rail.addView(View(ui).apply { setBackgroundColor(0x5cffffff) },
+            rail.addView(View(ui).apply { setBackgroundColor(dividerColor) },
                 LinearLayout.LayoutParams(dp(32), maxOf(1, dp(1))).apply {
                     topMargin = dp(4)
                     bottomMargin = dp(4)
@@ -191,13 +202,13 @@ internal class SidebarPanel(
         drawer.addView(TextView(ui).apply {
             text = "更多应用"
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17f)
-            setTextColor(Color.WHITE)
+            setTextColor(ink)
             gravity = Gravity.CENTER
         }, -1, dp(28))
         drawer.addView(TextView(ui).apply {
             text = "轻点小窗打开 · 长按固定或移除"
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
-            setTextColor(0xddffffff.toInt())
+            setTextColor(secondary)
             gravity = Gravity.CENTER
             isSingleLine = true
         }, -1, dp(26))
@@ -241,9 +252,15 @@ internal class SidebarPanel(
         }
     }
 
+    private fun refreshRecent() {
+        val rows = SidebarPins.recentSlots(candidates, pinnedNames, geometry.recentSlots) { it.component.packageName }
+        recent.replace(rows)
+    }
+
     private fun updatePins(items: List<App>) {
         val unique = items.distinctBy { it.component.packageName }
         pinnedNames = unique.map { it.component.packageName }.toSet()
+        refreshRecent()
         pins.replace(unique)
         add.visibility = if (unique.isEmpty()) View.VISIBLE else View.GONE
         library.notifyDataSetChanged()
@@ -316,13 +333,13 @@ internal class SidebarPanel(
         private val image = ImageView(ui).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         private val label = if (grid) TextView(ui).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
-            setTextColor(Color.WHITE)
+            setTextColor(ink)
             gravity = Gravity.CENTER
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
         } else null
         private val mark = View(ui).apply {
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (night) 0xff83cbff.toInt() else 0xff0066c9.toInt()) }
         }
         private var item: App? = null
 
@@ -373,7 +390,7 @@ internal class SidebarPanel(
     }
 
     private inner class GridButton(private val plus: Boolean = false) : View(ui) {
-        private val brush = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val brush = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink }
 
         init {
             contentDescription = if (plus) "添加固定应用" else "更多应用"

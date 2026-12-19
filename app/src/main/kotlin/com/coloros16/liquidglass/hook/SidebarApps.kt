@@ -34,6 +34,9 @@ internal object SidebarPins {
         else -> order + pkg
     }
 
+    fun <T> recentSlots(items: List<T>, pinned: Set<String>, slots: Int, packageOf: (T) -> String): List<T> =
+        items.asSequence().distinctBy(packageOf).filter { packageOf(it) !in pinned }.take(slots).toList()
+
     fun move(order: List<String>, visible: Set<String>, pkg: String, index: Int): List<String> {
         val shown = order.filter { it in visible }.toMutableList()
         if (!shown.remove(pkg)) return order

@@ -69,6 +69,39 @@ object IosNotificationMotion {
         }
     }
 
+    // 跟手时用触点约束下沿，松开后把差值连续归还系统进度。
+    class Drag {
+        private var correction = 0f
+        private var released = -1L
+        var settling = false
+            private set
+
+        fun follow(input: Frame, finger: Float?, held: Boolean, now: Long): Frame {
+            if (held && finger != null && finger.isFinite()) {
+                correction = finger.coerceIn(0f, 1f) - 1f - input.offset
+                released = -1L
+                settling = false
+            } else if (correction != 0f) {
+                if (released < 0L) released = now
+                val mix = smooth((now - released).toFloat(), 0f, 105f)
+                settling = mix < 1f
+                if (!settling) correction = 0f
+                return input.copy(offset = (input.offset + correction * (1f - mix)).coerceIn(-1f, 0f))
+            }
+            return input.copy(offset = (input.offset + correction).coerceIn(-1f, 0f))
+        }
+    }
+
+    // 在不覆盖通知的可用高度内为放大区间预留空间。
+    fun clockSize(natural: Float, limit: Float, percent: Int): Float {
+        if (limit <= 0f || !limit.isFinite() || !natural.isFinite()) return 0f
+        val base = natural.coerceIn(0f, limit * .8f)
+        val scale = percent.coerceIn(50, 400) / 100f
+        if (scale <= 1f) return base * scale
+        val t = scale - 1f
+        return base + (limit - base) * (t * 4f / (3f * (1f + t)))
+    }
+
     data class Layout(val buttonTop: Int, val mediaTop: Int, val mediaHeight: Int, val listEnd: Int)
 
     // 按钮、媒体和通知分别占用独立区域。

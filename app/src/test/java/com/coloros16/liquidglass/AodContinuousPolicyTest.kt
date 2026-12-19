@@ -14,6 +14,13 @@ import org.junit.Test
  * 策略必须保证窗口至少盖住一条锁屏→息屏边，且窗口末直接请求息屏。
  */
 class AodContinuousPolicyTest {
+    @Test fun timedOutKeyguardNeedsBothDisplayGatesAndLiveDream() {
+        for (type in 0..6) for (flags in 0..15) {
+            assertEquals(type == 1 && flags == 15, AodContinuousPolicy.recoverTimeout(
+                type, flags and 1 != 0, flags and 2 != 0, flags and 4 != 0, flags and 8 != 0))
+        }
+    }
+
 
     @Test
     fun takesOverOnlyWhenStageIsOnAndNotReshow() {
@@ -66,6 +73,17 @@ class AodContinuousPolicyTest {
             AodContinuousPolicy.SYSTEM_WINDOW_MS + AodContinuousPolicy.WINDOW_MARGIN_MS,
             AodContinuousPolicy.windowMs(0L),
         )
+    }
+
+    @Test
+    fun normalMaskRequiresActiveVisibleAod() {
+        assertTrue(AodContinuousPolicy.afterNormalMask(0, true, true, true))
+        for (type in listOf(-1, 1, 2, 3)) {
+            assertFalse(AodContinuousPolicy.afterNormalMask(type, true, true, true))
+        }
+        assertFalse(AodContinuousPolicy.afterNormalMask(0, false, true, true))
+        assertFalse(AodContinuousPolicy.afterNormalMask(0, true, false, true))
+        assertFalse(AodContinuousPolicy.afterNormalMask(0, true, true, false))
     }
 
     @Test

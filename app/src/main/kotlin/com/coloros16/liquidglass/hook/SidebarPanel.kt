@@ -1,5 +1,8 @@
 package com.coloros16.liquidglass.hook
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Dialog
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
@@ -25,6 +28,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.GridView
@@ -33,6 +37,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import com.coloros16.liquidglass.engine.SidebarMotion
 import com.coloros16.liquidglass.hook.SidebarApps.App
 import com.coloros16.liquidglass.log.Lg
 import java.util.concurrent.Executors
@@ -55,8 +60,16 @@ internal class SidebarPanel(
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor { Thread(it, "lg-sidebar") }
     private val icons = LruCache<String, Drawable.ConstantState>(48)
-    private val timeout = Runnable { finish(this) }
+    private val timeout = Runnable { hide() }
+    private val exitGuard = Runnable { if (!closed && exiting) finish(this) }
+    private var pose = SidebarMotion.Pose()
+    private var motion: ValueAnimator? = null
+    private var leftEdge = false
+    private var useBlur = false
+    private var lastBlur = -1
     @Volatile private var closed = false
+    @Volatile var exiting = false
+        private set
     private var registered = false
     private var expanded = false
     private var loading = false
@@ -69,7 +82,13 @@ internal class SidebarPanel(
     private val pins = AppsAdapter(false)
     private val library = AppsAdapter(true)
     private val content = FrameLayout(ui)
-    private val drawer = LinearLayout(ui)
+    private val rail = LinearLayout(ui)
+    private val drawer = object : LinearLayout(ui) {
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (!expanded || pose.drawer < .55f) return true
+            return super.dispatchTouchEvent(event)
+        }
+    }
     private val pinArea = FrameLayout(ui)
     private val more = GridButton()
     private val add = GridButton(plus = true)
@@ -80,8 +99,11 @@ internal class SidebarPanel(
         private var focused = false
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-            if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
-                finish(this@SidebarPanel)
+            if (closed || exiting) return true
+            if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE ||
+                ev.actionMasked == MotionEvent.ACTION_DOWN &&
+                (ev.x < 0f || ev.y < 0f || ev.x >= content.width || ev.y >= content.height)) {
+                this@SidebarPanel.hide()
                 return true
             }
             if (ev.actionMasked == MotionEvent.ACTION_DOWN) main.removeCallbacks(timeout)
@@ -89,21 +111,26 @@ internal class SidebarPanel(
             return super.dispatchTouchEvent(ev)
         }
 
+        override fun cancel() {
+            if (expanded) toggleDrawer(false) else this@SidebarPanel.hide()
+        }
+
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-            if (event.keyCode != KeyEvent.KEYCODE_BACK || !expanded) return super.dispatchKeyEvent(event)
-            if (event.action == KeyEvent.ACTION_UP) toggleDrawer(false)
+            if (event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) cancel()
             return true
         }
 
         override fun onWindowFocusChanged(hasFocus: Boolean) {
             super.onWindowFocusChanged(hasFocus)
-            if (focused && !hasFocus && !closed) main.post(timeout)
+            if (focused && !hasFocus && !closed && !exiting) main.post { if (!focused) this@SidebarPanel.hide() }
             focused = hasFocus
         }
     }
 
     fun open(foreground: App, y: Float, left: Boolean) {
         current = foreground
+        leftEdge = left
         val metrics = wm.currentWindowMetrics
         val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
             WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
@@ -116,12 +143,15 @@ internal class SidebarPanel(
         window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
             WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH)
         window.setDimAmount(0f)
+        window.setWindowAnimations(0)
+        val initial = frame()
         window.setGravity(geometry.gravity)
         window.attributes = window.attributes.apply {
             title = "RightBackSidebar"
-            x = dp(9)
+            x = initial.inset
+            alpha = initial.alpha
             this.y = geometry.top
-            width = geometry.rail
+            width = initial.width
             height = geometry.height
         }
         val blur = runCatching { wm.isCrossWindowBlurEnabled }.getOrDefault(false)
@@ -132,11 +162,11 @@ internal class SidebarPanel(
             setStroke(maxOf(1, (density * .7f).roundToInt()), 0x99ffffff.toInt())
         })
         window.decorView.clipToOutline = true
-        if (blur) runCatching { window.setBackgroundBlurRadius(dp(24)) }
+        useBlur = blur
         buildViews(left)
         dialog.setContentView(content)
-        window.setLayout(geometry.rail, geometry.height)
-        dialog.setCanceledOnTouchOutside(true)
+        window.setLayout(initial.width, geometry.height)
+        dialog.setCanceledOnTouchOutside(false)
         dialog.setOnDismissListener { if (!closed) finish(this) }
         ui.applicationContext.registerReceiver(events, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -147,6 +177,8 @@ internal class SidebarPanel(
         registered = true
         dialog.show()
         check(window.decorView.parent != null && dialog.isShowing)
+        transition()
+        check(!closed)
         restartTimeout()
         candidates = listOf(current)
         refreshRecent()
@@ -167,7 +199,7 @@ internal class SidebarPanel(
     }
 
     private fun buildViews(left: Boolean) {
-        val rail = LinearLayout(ui).apply {
+        rail.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(0, dp(8), 0, dp(6))
@@ -220,27 +252,114 @@ internal class SidebarPanel(
             adapter = library
         }
         drawer.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
-        content.addView(drawer, FrameLayout.LayoutParams(geometry.full - geometry.rail, -1,
-            if (left) Gravity.RIGHT else Gravity.LEFT))
+        drawer.pivotX = if (left) 0f else (geometry.full - geometry.rail).toFloat()
+        drawer.pivotY = geometry.height - dp(33).toFloat()
+        val viewport = FrameLayout(ui).apply { addView(drawer, -1, -1) }
+        content.addView(viewport, FrameLayout.LayoutParams(geometry.full - geometry.rail, -1,
+            if (left) Gravity.LEFT else Gravity.RIGHT).apply {
+            if (left) leftMargin = geometry.rail else rightMargin = geometry.rail
+        })
     }
 
     private fun restartTimeout() {
         main.removeCallbacks(timeout)
-        if (!closed) main.postDelayed(timeout, if (expanded) 20000L else 7000L)
+        if (!closed && !exiting) main.postDelayed(timeout, if (expanded) 20000L else 7000L)
+    }
+
+    private fun frame() = SidebarMotion.frame(pose, leftEdge, geometry.rail, geometry.full, dp(9))
+
+    // 通过实际窗口边界同步裁切圆角背景、局部模糊和触摸区域。
+    private fun present(value: SidebarMotion.Pose) {
+        if (closed) return
+        pose = value
+        val state = frame()
+        val window = dialog.window ?: return finish(this)
+        rail.translationX = state.railShift
+        drawer.translationX = state.drawerShift
+        drawer.scaleX = state.drawerScale
+        drawer.scaleY = state.drawerScale
+        drawer.alpha = state.drawerAlpha
+        more.invalidate()
+        val radius = (dp(24) * pose.panel).roundToInt()
+        if (useBlur && radius != lastBlur) {
+            useBlur = runCatching { window.setBackgroundBlurRadius(radius) }.isSuccess
+            lastBlur = radius
+        }
+        val layout = window.attributes
+        if (layout.width != state.width || layout.x != state.inset || layout.alpha != state.alpha) {
+            layout.width = state.width
+            layout.x = state.inset
+            layout.alpha = state.alpha
+            window.attributes = layout
+        }
+    }
+
+    private fun stopMotion() {
+        val running = motion ?: return
+        motion = null
+        running.removeAllUpdateListeners()
+        running.removeAllListeners()
+        running.cancel()
+    }
+
+    private fun transition() {
+        stopMotion()
+        val plan = SidebarMotion.Transition(pose, !exiting, expanded)
+        fun update(value: SidebarMotion.Pose) {
+            runCatching { present(value) }.onFailure {
+                Lg.w("LgRightSidebar", "animation failed ${it.javaClass.simpleName}")
+                finish(this)
+            }
+        }
+        fun settle() {
+            if (closed) return
+            if (exiting) return finish(this)
+            if (pose != plan.end) update(plan.end)
+            if (!expanded) drawer.visibility = View.GONE
+        }
+        if (plan.durationMs == 0L || !ValueAnimator.areAnimatorsEnabled()) return settle()
+        val animator = ValueAnimator.ofFloat(0f, 1f)
+        motion = animator
+        animator.duration = plan.durationMs
+        animator.interpolator = LinearInterpolator()
+        animator.addUpdateListener { running ->
+            if (motion === running) update(plan.at(running.animatedFraction))
+        }
+        animator.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (animation !== motion) return
+                motion = null
+                settle()
+            }
+        })
+        animator.start()
+    }
+
+    private fun hide() {
+        if (closed || exiting) return
+        exiting = true
+        main.removeCallbacks(timeout)
+        content.cancelPendingInputEvents()
+        val window = dialog.window ?: return finish(this)
+        if (!dialog.isShowing || !window.decorView.isAttachedToWindow) return finish(this)
+        main.postDelayed(exitGuard, 420L)
+        runCatching {
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            transition()
+        }.onFailure {
+            Lg.w("LgRightSidebar", "exit failed ${it.javaClass.simpleName}")
+            finish(this)
+        }
     }
 
     private fun toggleDrawer(show: Boolean) {
-        if (closed || show == expanded) return
+        if (closed || exiting || show == expanded) return
         expanded = show
         restartTimeout()
-        drawer.animate().cancel()
-        drawer.visibility = if (show) View.VISIBLE else View.GONE
-        dialog.window?.setLayout(if (show) geometry.full else geometry.rail, geometry.height)
-        more.invalidate()
+        if (show) drawer.visibility = View.VISIBLE else drawer.cancelPendingInputEvents()
         more.contentDescription = if (show) "收起更多应用" else "更多应用"
-        if (!show) return
-        drawer.alpha = 0f
-        drawer.animate().alpha(1f).setDuration(150L).start()
+        transition()
+        if (!show || closed) return
         if (!loaded && !loading) {
             loading = true
             work({ apps.all() }) { rows ->
@@ -267,7 +386,7 @@ internal class SidebarPanel(
     }
 
     private fun togglePin(app: App) {
-        if (closed || editing) return
+        if (closed || exiting || editing) return
         val name = app.component.packageName
         val pin = name !in pinnedNames
         editing = true
@@ -283,13 +402,13 @@ internal class SidebarPanel(
     }
 
     private fun launch(app: App) {
-        if (closed) return
+        if (closed || exiting) return
         val lock = ui.getSystemService(KeyguardManager::class.java)
         if (lock.isKeyguardLocked || lock.isDeviceLocked || !ui.getSystemService(PowerManager::class.java).isInteractive) {
             finish(this)
             return
         }
-        if (runCatching { apps.launch(app) }.getOrDefault(false)) finish(this)
+        if (runCatching { apps.launch(app) }.getOrDefault(false)) hide()
         else notice("该应用暂时无法以小窗打开")
     }
 
@@ -299,14 +418,14 @@ internal class SidebarPanel(
 
     // 后台加载可展示的应用和图标，窗口关闭后丢弃未交付的结果。
     private fun <T> work(read: () -> T, deliver: (T?) -> Unit) {
-        if (closed) return
+        if (closed || exiting) return
         io.execute {
-            if (closed) return@execute
+            if (closed || exiting) return@execute
             val result = runCatching(read).onFailure {
                 Lg.w("LgRightSidebar", "read failed ${it.javaClass.simpleName}")
             }.getOrNull()
-            if (!closed) main.post {
-                if (!closed) runCatching { deliver(result) }.onFailure {
+            if (!closed && !exiting) main.post {
+                if (!closed && !exiting) runCatching { deliver(result) }.onFailure {
                     Lg.w("LgRightSidebar", "bind failed ${it.javaClass.simpleName}")
                 }
             }
@@ -353,8 +472,11 @@ internal class SidebarPanel(
                     rightMargin = dp(6)
                 })
             }
-            setOnClickListener { item?.let { launch(it) } }
-            setOnLongClickListener { item?.let { togglePin(it) }; true }
+            setOnClickListener { if (!grid || expanded) item?.let { launch(it) } }
+            setOnLongClickListener {
+                if (!grid || expanded) item?.let { togglePin(it) }
+                true
+            }
         }
 
         fun bind(app: App) {
@@ -378,6 +500,14 @@ internal class SidebarPanel(
                     if (item?.component == app.component && item?.taskId == app.taskId) showIcon(icon)
                 }
             }
+        }
+
+        override fun onDetachedFromWindow() {
+            image.animate().cancel()
+            image.alpha = 1f
+            image.scaleX = 1f
+            image.scaleY = 1f
+            super.onDetachedFromWindow()
         }
 
         private fun showIcon(drawable: Drawable) {
@@ -407,13 +537,26 @@ internal class SidebarPanel(
                 canvas.drawRoundRect(x - t, y - r, x + t, y + r, t, t, brush)
                 canvas.drawRoundRect(x - r, y - t, x + r, y + t, t, t, brush)
             } else {
-                val spacing = dp(if (expanded) 7 else 8).toFloat()
-                val r = density * 2.5f
+                val t = pose.drawer
+                val spacing = density * (8f - 4f * t)
+                val r = density * 2.5f * (1f - t)
+                val save = canvas.save()
+                canvas.rotate(t * 45f, x, y)
+                brush.alpha = ((1f - t) * 255f).roundToInt()
                 for (i in -1..1) for (j in -1..1) {
                     val cx = x + i * spacing
                     val cy = y + j * spacing
                     canvas.drawRoundRect(cx - r, cy - r, cx + r, cy + r, density, density, brush)
                 }
+                if (t > 0f) {
+                    brush.alpha = (255f * t).roundToInt()
+                    val arm = density * 11f * t
+                    val stroke = density * 1.3f
+                    canvas.drawRoundRect(x - stroke, y - arm, x + stroke, y + arm, stroke, stroke, brush)
+                    canvas.drawRoundRect(x - arm, y - stroke, x + arm, y + stroke, stroke, stroke, brush)
+                }
+                brush.alpha = 255
+                canvas.restoreToCount(save)
             }
         }
     }
@@ -421,6 +564,8 @@ internal class SidebarPanel(
     fun close() {
         if (closed) return
         closed = true
+        stopMotion()
+        content.cancelPendingInputEvents()
         main.removeCallbacksAndMessages(null)
         io.shutdownNow()
         icons.evictAll()

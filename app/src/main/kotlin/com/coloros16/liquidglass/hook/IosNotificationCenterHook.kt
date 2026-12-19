@@ -22,6 +22,7 @@ object IosNotificationCenterHook {
     private var listener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var refreshNow: (() -> Unit)? = null
     @Volatile private var scene: IosShadeScene? = null
+    private var clockPercent = Prefs.DEFAULT_NOTIF_CLOCK_SCALE
     private var separateQs = 0f
     @Volatile private var clean: CleanFrame? = null
     private class CleanFrame(image: Bitmap, val width: Float, val height: Float) {
@@ -64,6 +65,9 @@ object IosNotificationCenterHook {
             if (settings !== prefs) return
             val enabled = runCatching {
                 val current = Prefs.read(api)
+                clockPercent = Prefs.readIntCompat(current, Prefs.KEY_NOTIF_CLOCK_SCALE, Prefs.DEFAULT_NOTIF_CLOCK_SCALE)
+                    .coerceIn(Prefs.NOTIF_CLOCK_SCALE_MIN, Prefs.NOTIF_CLOCK_SCALE_MAX)
+                scene?.setClockScale(clockPercent)
                 val master = current.getBoolean(Prefs.KEY_MASTER, false)
                 val shade = current.getBoolean(Prefs.KEY_IOS_NOTIFICATION_CENTER, false)
                 Lg.i(TAG, "switch master=$master shade=$shade")
@@ -82,7 +86,7 @@ object IosNotificationCenterHook {
             }
         }
         val watcher = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == null || key == Prefs.KEY_MASTER || key == Prefs.KEY_IOS_NOTIFICATION_CENTER)
+            if (key == null || key == Prefs.KEY_MASTER || key == Prefs.KEY_IOS_NOTIFICATION_CENTER || key == Prefs.KEY_NOTIF_CLOCK_SCALE)
                 main.post { refresh() }
         }
         settings = prefs
@@ -225,6 +229,7 @@ object IosNotificationCenterHook {
                 lastBlock = ""
                 val created = IosShadeScene(host, stack, api)
                 scene = created
+                created.setClockScale(clockPercent)
                 created.open()
                 Lg.i(TAG, "opened ${host.width}x${host.height} stack=${stack.width}x${stack.height}")
             }
@@ -278,6 +283,7 @@ object IosNotificationCenterHook {
             if (controller.get() !== owner) controller = WeakReference(owner)
             render?.invoke(owner)
         }
+        handles.add(IosShadeScroll.install(api, loader) { scene?.scroll })
         active = true
         Lg.i(TAG, "mounted heightArgs=${height.parameterCount}")
     }

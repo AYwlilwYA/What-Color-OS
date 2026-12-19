@@ -2785,6 +2785,19 @@ object AodStageHook {
     /** 息屏门控当前判定：false = 定时窗外 / 节能超时，息屏面不该显示。 */
     fun displayVisibleNow(): Boolean = displayVisible
 
+    // 面板进入低功耗前将绘制层移到息屏根所在的层级。
+    fun adoptDozeStage() {
+        if (postToMainIfNeeded { adoptDozeStage() }) return
+        if (!refreshGate() || !screenShow || bouncerVisible || screenAwake() || !displayAllowsAod()) return
+        val root = shadeRootOrNull() as? ViewGroup ?: return
+        val stage = resolveStage(root) as? ViewGroup ?: return
+        if (stateOfStage(stage) != SceneState.AOD || !stage.isAttachedToWindow || !stage.isShown) return
+        val layer = findLayer(stage)
+        if (layer != null && layer.surface == SceneState.AOD && mountSatisfied(layer, mountPointOf(stage))) return
+        Lg.i(TAG, "stage-doze-mount from=${layer?.surface} root=${stage.javaClass.simpleName}")
+        onAttach(root)
+    }
+
     private fun noteDisplay(visible: Boolean, reason: String) {
         if (visible == displayVisible && reason == displayReason) return
         displayVisible = visible

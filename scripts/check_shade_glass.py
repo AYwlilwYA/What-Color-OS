@@ -59,6 +59,8 @@ def check():
         assert pixels[30, 100, 2] > pixels[30, 100, 0]
         assert pixels[145, 100, 2] < pixels[145, 100, 0]
     assert first[70, 100, 3] > second[70, 100, 3]
+    assert first[70, 25, 3] == first[70, 100, 3] == first[70, 175, 3]
+    assert first[63, 5, 3] > first[70, 5, 3]
     assert first[130, 100, 3] < second[130, 100, 3]
     assert (sample(-90, 0, 2) == first).all()
     print("PASS", skia.__version__, "sheet alpha", first[:, :, 3].min(), first[:, :, 3].max())

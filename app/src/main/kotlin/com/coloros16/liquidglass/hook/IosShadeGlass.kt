@@ -14,6 +14,7 @@ import com.coloros16.liquidglass.log.Lg
 internal class IosShadeGlass(private val density: Float) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val box = RectF()
+    var corner = 34f * density
     private val app = Source()
     private val wall = Source()
     private var shader: RuntimeShader? = null
@@ -73,7 +74,7 @@ internal class IosShadeGlass(private val density: Float) {
         if (frame.glass > 0f && fx != null && background != null) {
             box.set(0f, 0f, width, height)
             fx.setFloatUniform("box", box.centerX(), box.centerY(), width / 2f, height / 2f)
-            fx.setFloatUniform("lens", density * 26f, 2f)
+            fx.setFloatUniform("lens", corner.coerceAtMost(width * .5f), 2f)
             paint.style = Paint.Style.FILL
             paint.shader = fx
             paint.alpha = (frame.glass * 255f).toInt()
@@ -82,13 +83,6 @@ internal class IosShadeGlass(private val density: Float) {
         }
         val save = canvas.save()
         canvas.translate(0f, frame.offset * height)
-        val y = layout.buttonTop.toFloat()
-        val edge = density * 32f
-        val d = density * 54f
-        box.set(edge, y, edge + d, y + d)
-        drawLens(d / 2f, frame.buttons, 0f)
-        box.offsetTo(width - edge - d, y)
-        drawLens(d / 2f, frame.buttons, 0f)
         if (layout.mediaHeight > 0) {
             box.set(width * .05f, layout.mediaTop.toFloat(), width * .95f, (layout.mediaTop + layout.mediaHeight).toFloat())
             drawLens(density * 29f, frame.notifications, 1f)
@@ -122,8 +116,9 @@ internal class IosShadeGlass(private val density: Float) {
                 float2 size = box.zw * 2.0;
                 float2 unit = p / size;
                 float front = size.y + movement.x;
-                float curve = (unit.x - .5) * (unit.x - .5);
-                float delta = (p.y - front) / dp + curve * 35.0;
+                float2 corner = float2(abs(p.x - box.x) - box.z + lens.x, p.y - front + lens.x);
+                float2 radial = max(corner, float2(0.0));
+                float delta = (length(radial) + min(max(corner.x, corner.y), 0.0) - lens.x) / dp;
                 float crest = 1.0 - smoothstep(0.0, 26.0, abs(delta));
                 float wake = 1.0 - smoothstep(0.0, 96.0, abs(delta + 20.0));
                 float2 q = abs(p - box.xy) - box.zw + lens.x;
@@ -131,7 +126,7 @@ internal class IosShadeGlass(private val density: Float) {
                 float depth = (lens.x - length(outside) - min(max(q.x,q.y), 0.0)) / dp;
                 float edge = 1.0 - smoothstep(.0, 16.0, max(depth, .0));
                 float2 normal = sign(p - box.xy) * outside / max(length(outside), .001);
-                float2 travel = float2((unit.x - .5) * .36, 1.0);
+                float2 travel = float2(sign(p.x - box.x), 1.0) * radial / max(length(radial), .001);
                 float2 bend = normal * edge + travel * crest;
                 float2 drift = (unit - .5) * (1.6 + wake * 3.0);
                 float2 uv = p - dp * (drift + bend * 9.0 + travel * wake * 1.7);

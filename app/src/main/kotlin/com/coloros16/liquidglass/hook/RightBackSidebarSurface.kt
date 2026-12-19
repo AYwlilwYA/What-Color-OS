@@ -71,7 +71,9 @@ internal object RightBackSidebarSurface {
 
     // 仅校验系统指示条能否展示四格，松手展开时再加载应用图标。
     fun preview(token: Any, context: Context, yPx: Float, left: Boolean): Boolean {
-        if (Looper.myLooper() != Looper.getMainLooper() || !yPx.isFinite() || shown != null) return false
+        if (Looper.myLooper() != Looper.getMainLooper() || !yPx.isFinite()) return false
+        if (shown?.exiting == true) dismiss()
+        if (shown != null) return false
         pending.clear()
         return try {
             if (!unlocked(context)) return declined("locked")

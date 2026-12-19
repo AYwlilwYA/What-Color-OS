@@ -45,6 +45,14 @@ object AodContinuousPolicy {
     /** 窗口结束时请求的显示状态：直接进息屏，不经过关屏。 */
     fun stateAtWindowEnd(): Int = STATE_DOZE
 
+    // 普通熄屏在系统解除转场阻塞后请求低功耗显示。
+    fun afterNormalMask(process: Int, dreaming: Boolean, enabled: Boolean, visible: Boolean) =
+        process == 0 && dreaming && enabled && visible
+
+    // 只补锁屏超时直接关屏分支缺少的息屏请求。
+    fun recoverTimeout(process: Int, offPolicy: Boolean, dreaming: Boolean, enabled: Boolean, visible: Boolean) =
+        process == 1 && offPolicy && dreaming && enabled && visible
+
     /** 本机是否具备接管条件（窗口时长放得进系统上限 5000ms）。 */
     fun windowFits(windowMs: Long): Boolean = windowMs in 1..5000
 }

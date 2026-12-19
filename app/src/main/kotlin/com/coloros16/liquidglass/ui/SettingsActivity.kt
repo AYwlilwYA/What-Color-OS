@@ -4052,6 +4052,7 @@ class SettingsActivity : AppCompatActivity() {
             view, R.id.switchIosNotificationCenter,
             Prefs.KEY_IOS_NOTIFICATION_CENTER, Prefs.DEFAULT_IOS_NOTIFICATION_CENTER,
         )
+        bindNotificationClockScale(view, R.id.seekPanelNotifClockScale, R.id.valPanelNotifClockScale)
         bindNotificationDissolve(view)
         bindNotifTiltControls(view)
         bindGlassSwitch(
@@ -5702,6 +5703,16 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     /** 通知中心时钟：总开关 + 两个下拉选项 + 三条滑杆 + 隐藏设置按钮。 */
+    private fun bindNotificationClockScale(view: View, seekId: Int, valueId: Int) {
+        val step = 5
+        bindIntSeekBarStep(
+            view.findViewById(seekId), view.findViewById(valueId),
+            Prefs.KEY_NOTIF_CLOCK_SCALE, Prefs.DEFAULT_NOTIF_CLOCK_SCALE,
+            (Prefs.NOTIF_CLOCK_SCALE_MAX - Prefs.NOTIF_CLOCK_SCALE_MIN) / step, step,
+            Prefs.NOTIF_CLOCK_SCALE_MIN,
+        ) { v -> "${v}%" }
+    }
+
     private fun bindStatusBarNotifClock(view: View) {
         bindGlassSwitch(
             view, R.id.switchSbNotifClock,
@@ -5737,12 +5748,7 @@ class SettingsActivity : AppCompatActivity() {
             Prefs.NOTIF_CLOCK_DATE_GAP_MAX - Prefs.NOTIF_CLOCK_DATE_GAP_MIN, 1,
             Prefs.NOTIF_CLOCK_DATE_GAP_MIN,
         ) { v -> "${v}dp" }
-        bindIntSeekBarStep(
-            view.findViewById(R.id.seekSbNotifClockScale), view.findViewById(R.id.valSbNotifClockScale),
-            Prefs.KEY_NOTIF_CLOCK_SCALE, Prefs.DEFAULT_NOTIF_CLOCK_SCALE,
-            Prefs.NOTIF_CLOCK_SCALE_MAX - Prefs.NOTIF_CLOCK_SCALE_MIN, 5,
-            Prefs.NOTIF_CLOCK_SCALE_MIN,
-        ) { v -> "${v}%" }
+        bindNotificationClockScale(view, R.id.seekSbNotifClockScale, R.id.valSbNotifClockScale)
         bindIntSeekBarStep(
             view.findViewById(R.id.seekSbNotifDateSize), view.findViewById(R.id.valSbNotifDateSize),
             Prefs.KEY_NOTIF_DATE_SIZE, Prefs.DEFAULT_NOTIF_DATE_SIZE,
@@ -6291,7 +6297,8 @@ class SettingsActivity : AppCompatActivity() {
         }
         try {
             write(fw.edit())
-            if (key == Prefs.KEY_IOS_NOTIFICATION_CENTER || key == Prefs.KEY_RIGHT_BACK_SIDEBAR || key == Prefs.KEY_MASTER) {
+            if (key == Prefs.KEY_IOS_NOTIFICATION_CENTER || key == Prefs.KEY_NOTIF_CLOCK_SCALE ||
+                key == Prefs.KEY_RIGHT_BACK_SIDEBAR || key == Prefs.KEY_MASTER) {
                 runCatching {
                     contentResolver.notifyChange(android.net.Uri.parse(Prefs.SYSTEM_UI_FEATURES_URI), null, 0)
                 }.onFailure { Lg.w(TAG, "ui-feature notify failed", it) }

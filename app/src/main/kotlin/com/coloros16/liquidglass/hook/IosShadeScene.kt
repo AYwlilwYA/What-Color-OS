@@ -1,6 +1,5 @@
 package com.coloros16.liquidglass.hook
 
-import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -21,12 +20,10 @@ import com.coloros16.liquidglass.engine.IosNotificationMotion
 import com.coloros16.liquidglass.engine.edit.ClockInfo
 import com.coloros16.liquidglass.engine.edit.PillType
 import com.coloros16.liquidglass.hook.aod.AodWorldLayer
-import com.coloros16.liquidglass.hook.aod.ExtraPillActions
 import com.coloros16.liquidglass.log.Lg
 import com.coloros16.liquidglass.ui.aod.ClockGlassShader
 import com.coloros16.liquidglass.ui.aod.ClockGlyphPainter
 import com.coloros16.liquidglass.ui.aod.ClockTypefaces
-import com.coloros16.liquidglass.ui.aod.PillGlyphPainter
 import io.github.libxposed.api.XposedInterface
 import java.util.Date
 import java.util.Locale
@@ -41,8 +38,8 @@ internal class IosShadeScene(
     val windowRoot = runCatching { View::class.java.getMethod("getViewRootImpl").invoke(host) }.getOrNull()
     var restoreBlur: (() -> Unit)? = null
     private val backdrop = Curtain(context, api) { close() }
-    private val torch = Shortcut(context, PillType.FLASHLIGHT)
-    private val camera = Shortcut(context, PillType.CAMERA)
+    private val torch = IosShadeShortcut(context, PillType.FLASHLIGHT) { backdrop.wallpaper }
+    private val camera = IosShadeShortcut(context, PillType.CAMERA) { backdrop.wallpaper }
     private val media = IosShadeMedia(context) { refreshLayout() }
     private val mediaHost = object : FrameLayout(context) {
         var ready = false
@@ -134,6 +131,8 @@ internal class IosShadeScene(
         layoutHeight = host.height
         dimensions = IosNotificationMotion.layout(layoutHeight, density, media.available)
         backdrop.geometry = dimensions
+        val radius = host.rootWindowInsets?.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_LEFT)?.radius
+        backdrop.corner = radius?.takeIf { it > 0 }?.toFloat() ?: 34f * density
         val params = mediaHost.layoutParams as FrameLayout.LayoutParams
         params.height = dimensions.mediaHeight
         params.width = (host.width * .9f).toInt()
@@ -165,6 +164,14 @@ internal class IosShadeScene(
         }
     }
 
+    private val drag = IosNotificationMotion.Drag()
+    private var finger: Float? = null
+    internal val scroll = IosShadeScroll(host, stack) { fraction -> finger = fraction }
+    fun setClockScale(percent: Int) {
+        backdrop.clockPercent = percent
+        backdrop.invalidate()
+    }
+
     private val settle = IosNotificationMotion.Settle()
     private var raw: IosNotificationMotion.Frame? = null
     private var tracking = false
@@ -181,11 +188,13 @@ internal class IosShadeScene(
         tracking = held
         collapsing = closing
         val moving = settle.animating
-        val next = settle.resolve(frame, held, closing, android.os.SystemClock.uptimeMillis())
+        val now = android.os.SystemClock.uptimeMillis()
+        val visual = drag.follow(frame, finger, held && !closing && last?.interactive != true, now)
+        val next = settle.resolve(visual, held, closing, now)
         if (!moving && settle.animating)
             Lg.i(IosNotificationCenterHook.TAG, "wall transition offset=${frame.offset} held=$held closing=$closing")
         applyFrame(next)
-        if (settle.animating && !posted) {
+        if ((settle.animating || drag.settling) && !posted) {
             posted = true
             host.postOnAnimation(tick)
         }
@@ -217,6 +226,7 @@ internal class IosShadeScene(
         written = original + delta
         writtenAlpha = originalAlpha * frame.notifications
         stack.translationY = written
+        scroll.update(frame.interactive, dimensions.listEnd)
         stack.transitionAlpha = writtenAlpha
         val firstTop = if (bottom > top) top + delta - dy else host.height * .45f
         backdrop.clockLimit = IosNotificationMotion.clockLimit(host.height, firstTop)
@@ -230,7 +240,7 @@ internal class IosShadeScene(
         mediaHost.ready = frame.interactive
         mediaHost.importantForAccessibility = if (frame.interactive) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        fun sync(button: Shortcut) {
+        fun sync(button: IosShadeShortcut) {
             button.translationY = dy
             button.alpha = frame.buttons
             button.isEnabled = frame.interactive
@@ -245,6 +255,7 @@ internal class IosShadeScene(
     fun close() {
         if (closed) return
         closed = true
+        scroll.close()
         host.removeCallbacks(tick)
         backdrop.needsFrame = false
         host.removeOnAttachStateChangeListener(this)
@@ -286,6 +297,8 @@ internal class IosShadeScene(
         private val opened = android.os.SystemClock.uptimeMillis()
         private val glassLayer = IosShadeGlass(resources.displayMetrics.density)
         lateinit var geometry: IosNotificationMotion.Layout
+        var corner = 0f
+            set(value) { field = value; glassLayer.corner = value }
         @Volatile var needsFrame = true
         @Volatile var loggedSource = false
         private val settings = LayoutConfigStore.readLock(api)
@@ -303,6 +316,8 @@ internal class IosShadeScene(
         private var date = ""
         var frame: IosNotificationMotion.Frame? = null
         var clockLimit = 0f
+        var clockPercent = 100
+        private var loggedPercent = -1
         @Volatile var wallpaper: Bitmap? = null
         var failed = false
             private set
@@ -356,9 +371,14 @@ internal class IosShadeScene(
                 val sx = settings.clockStretchX
                 val sy = settings.clockStretchY
                 val measure = ClockGlyphPainter.measureTime(textPaint, 100f, time, face, style.letterSpacing, sx)
-                val size = minOf(w * .30f * settings.clockScale, w * 89f / measure[0].coerceAtLeast(1f),
+                val maxSize = minOf(w * 89f / measure[0].coerceAtLeast(1f),
                     (space - .069f * w) * 93f / (measure[1] * sy).coerceAtLeast(1f))
+                val size = IosNotificationMotion.clockSize(w * .30f * settings.clockScale, maxSize, clockPercent)
                 if (size <= 0f) return
+                if (loggedPercent != clockPercent && f.interactive) {
+                    loggedPercent = clockPercent
+                    Lg.i(IosNotificationCenterHook.TAG, "clock percent=$clockPercent px=$size limit=$maxSize")
+                }
                 val cx = w / 2f
                 val cy = top + .069f * w + measure[1] * size * sy / 200f
                 val layer = canvas.saveLayerAlpha(0f, top - .025f * w, w, limit, (255 * f.clock).toInt())
@@ -382,25 +402,4 @@ internal class IosShadeScene(
         }
     }
 
-    private class Shortcut(context: Context, val type: PillType) : View(context) {
-        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = Color.WHITE
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-        private val rect = RectF()
-        init {
-            contentDescription = if (type == PillType.CAMERA) "相机" else "手电筒"
-            setOnClickListener {
-                if (isEnabled && isShown && !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked)
-                    ExtraPillActions.perform(context, type.id)
-            }
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            rect.set(0f, 0f, width.toFloat(), height.toFloat())
-            PillGlyphPainter.draw(canvas, rect, type.id, resources.displayMetrics.density, line, fill)
-        }
-    }
 }

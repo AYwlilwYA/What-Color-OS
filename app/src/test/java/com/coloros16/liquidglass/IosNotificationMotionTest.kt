@@ -5,6 +5,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IosNotificationMotionTest {
+    @Test fun fingerControlsStraightEdgeAndHandsBackWithoutJump() {
+        val drag = Motion.Drag()
+        val input = Motion.frame(.9f, 0, 0f, false)
+        assertEquals(-.5f, drag.follow(input, .5f, true, 0).offset, .001f)
+        assertEquals(-.5f, drag.follow(input, null, false, 1).offset, .001f)
+        assertTrue(drag.settling)
+        assertEquals(input.offset, drag.follow(input, null, false, 107).offset, .001f)
+        assertFalse(drag.settling)
+    }
+
+    @Test fun notificationScaleChangesEvenForWidthLimitedClock() {
+        val values = (50..400 step 5).map { Motion.clockSize(500f, 300f, it) }
+        assertTrue(values.zipWithNext().all { (a,b) -> b > a })
+        assertEquals(300f, values.last(), .001f)
+        assertEquals(0f, Motion.clockSize(500f, -1f, 150), .001f)
+    }
+
     @Test fun lockedControlsAndCollapsedNeverDecorate() {
         for (state in listOf(1, 2, -1)) assertFalse(Motion.frame(1f, state, 0f, false).visible)
         for (t in listOf(0f, -1f, Float.NaN)) assertFalse(Motion.frame(t, 0, 0f, false).visible)

@@ -1,5 +1,7 @@
 package com.coloros16.liquidglass
 
+import com.coloros16.liquidglass.engine.edit.ExtraPillMath
+import com.coloros16.liquidglass.engine.edit.PillPlacement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -154,12 +156,18 @@ class AodPillSlotAddContractTest {
         assertTrue("只在已满两个时提示", add.contains("if (taken.size >= 2)"))
         val res = File("src/main/res/values/strings.xml").readText()
         assertTrue("文案资源要在", res.contains("name=\"settings_aod_edit_pill_add_limit\""))
-        // 阳性对照：系统侧确实只搬两个，配置里多出来的不会出现。
-        // 这条钉的是「当前宿主只有两槽」的现状；AOD-135（自绘大丸支持 >2）落地时
-        // 应随能力一起改成本仓新口径，不是回归。
         val hook = File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/PillPlacementApply.kt").readText()
-        assertTrue("hook 取最左", hook.contains("pills.filter { it.x < 0.5f }.minByOrNull"))
-        assertTrue("hook 取最右", hook.contains("pills.filter { it.x >= 0.5f }.maxByOrNull"))
+        assertTrue(hook.contains("val (left, right) = ExtraPillMath.systemSlots(pills)"))
+        assertTrue(hook.contains("place(start, left,") && hook.contains("place(end, right,"))
+        val left = PillPlacement("left", x = .08f)
+        val right = PillPlacement("right", x = .92f)
+        val center = PillPlacement("center", x = .5f)
+        val inside = PillPlacement("inside", x = .4f)
+        val disabled = PillPlacement("disabled", enabled = false, x = .99f)
+        val pills = listOf(inside, right, center, disabled, left)
+        assertEquals("只挂最左与最右启用项", left to right, ExtraPillMath.systemSlots(pills))
+        assertEquals("正中归右槽", null to center, ExtraPillMath.systemSlots(listOf(center)))
+        assertEquals("其余启用项由自绘层处理", listOf(inside, center), ExtraPillMath.extras(pills))
         assertEquals("hook 只搬两个槽", 2, Regex("place\\(start,|place\\(end,").findAll(hook).count())
     }
 }

@@ -41,6 +41,7 @@ import com.coloros16.liquidglass.engine.FeatherPainter
 import com.coloros16.liquidglass.engine.ClockLayoutBridge
 import com.coloros16.liquidglass.engine.ClockAnchor
 import com.coloros16.liquidglass.engine.ClockNotificationBounds
+import com.coloros16.liquidglass.engine.LockHeaderLayout
 import com.coloros16.liquidglass.hook.KeyguardClockLayoutHook
 import com.coloros16.liquidglass.engine.ClockPerspective
 import com.coloros16.liquidglass.engine.MaskGeometry
@@ -469,6 +470,14 @@ class AodTransitionLayer(context: Context) : View(context) {
         invalidate()
     }
 
+    private var lockWidgets: LockWidgetLayer? = null
+
+    internal fun bindLockWidgets(target: LockWidgetLayer?, changed: Boolean = false) {
+        if (target === lockWidgets && !changed) return
+        lockWidgets = target
+        invalidate()
+    }
+
     private val layoutOwner = Any()
     private var lockLayoutAnchor: ClockAnchor? = null
     private var lockLayoutOffset = 0f
@@ -477,6 +486,7 @@ class AodTransitionLayer(context: Context) : View(context) {
 
     // 只撤本层写入的锁屏几何
     private fun releaseLockLayout() {
+        lockWidgets = null
         if (ClockLayoutBridge.clear(layoutOwner)) KeyguardClockLayoutHook.requestLayout(null)
     }
 
@@ -578,13 +588,22 @@ class AodTransitionLayer(context: Context) : View(context) {
         val infoExtra = AodInfoFeed.text(clock.info)
         val infoLine = if (infoBattery) AodInfoRow.text(AodBatteryState.percent, infoExtra) else infoExtra
         val infoIcon = if (infoNotificationIcon) AodInfoIconState.icon else null
+        var fitScale = 1f
         if (surface == SceneState.LOCK) {
             val target = if (lockLayoutTransition) lockLayoutAnchor else null
             val lockFont = if (target != null) ClockLayout.fontPx(w, h, target.scale) else fontPx
             val lockCy = if (target != null) (target.centerY + lockLayoutOffset) * h else cy
             val hasInfo = infoLine != null || infoIcon != null
             val lockHalf = lockHalfHeight(clock, target, lockFont, hasInfo)
-            if (ClockLayoutBridge.publish(lockCy - lockHalf, lockCy + lockHalf, true, layoutOwner)) {
+            val safe = if (lockLayoutTransition || ClockLayoutBridge.isLayoutFollowing()) 0f else notifSafeTopPx
+            val bottom = lockCy + lockHalf
+            val headerBottom = lockWidgets?.arrange(w, h, bottom, safe) ?: bottom
+            val changed = if (headerBottom > bottom) {
+                ClockLayoutBridge.publish(lockCy - lockHalf, headerBottom, true, layoutOwner)
+            } else {
+                ClockLayoutBridge.publish(lockCy - lockHalf, lockCy + lockHalf, true, layoutOwner)
+            }
+            if (changed) {
                 KeyguardClockLayoutHook.requestLayout(this)
             }
             if (!lockLayoutTransition && notifSafeTopPx > 0f && !ClockLayoutBridge.isLayoutFollowing() &&
@@ -592,11 +611,16 @@ class AodTransitionLayer(context: Context) : View(context) {
             ) {
                 val blockBottom = cy + lockHalf
                 if (blockBottom > notifSafeTopPx) cy -= blockBottom - notifSafeTopPx
+                fitScale = LockHeaderLayout.clockScale(lockHalf, notifSafeTopPx)
+                if (fitScale < 1f) cy = notifSafeTopPx * 0.5f
             }
         }
         val layer = if (a < 0.999f) canvas.saveLayerAlpha(0f, 0f, w, h, (a * 255f).toInt()) else -1
-        val rotated = if (clock.rotationDeg != 0f) {
-            canvas.save().also { canvas.rotate(clock.rotationDeg, cx, cy) }
+        val rotated = if (clock.rotationDeg != 0f || fitScale != 1f) {
+            canvas.save().also {
+                canvas.scale(fitScale, fitScale, cx, cy)
+                canvas.rotate(clock.rotationDeg, cx, cy)
+            }
         } else {
             -1
         }

@@ -19,7 +19,7 @@ class LauncherFolderRegionContractTest {
     private fun fnBody(name: String): String {
         val marker = "private fun $name("
         assertTrue("源码缺少 $name", src.contains(marker))
-        return src.substringAfter(marker).take(3000)
+        return src.substringAfter(marker).substringBefore("\n    }")
     }
 
     @Test
@@ -51,11 +51,14 @@ class LauncherFolderRegionContractTest {
     }
 
     @Test
-    fun registrationAlwaysRearmsMotionTracker() {
+    fun changedRegistrationRearmsMotionTrackerOnlyOnce() {
         val body = fnBody("registerBlurRegion")
+        val steady = body.substringAfter("previous.region == region").substringBefore("screenRegionMap[key] = RegionEntry(")
+        assertTrue("相同位置重复绘制必须直接返回", steady.contains("previous.lastSeenMs =") && steady.contains("return"))
+        assertTrue("同一位置重复绘制不得重启跟帧", !steady.contains("kickMotionTracker()"))
         val tail = body.substringAfter("screenRegionMap[key] = RegionEntry(")
-        assertTrue("每次登记都必须清零静止计数", tail.contains("motionIdleFrames = 0"))
-        assertTrue("每次登记都必须重新武装", tail.contains("kickMotionTracker()"))
+        assertTrue("新登记和几何变化必须清零静止计数", tail.contains("motionIdleFrames = 0"))
+        assertTrue("新登记和几何变化必须重新武装", tail.contains("kickMotionTracker()"))
     }
 
     @Test
@@ -93,5 +96,14 @@ class LauncherFolderRegionContractTest {
         assertTrue("挂上后必须登记实例", body.contains("scrollTrackingVtos[vto] = true"))
         assertTrue("滚动必须重新武装",
             body.contains("motionIdleFrames = 0") && body.contains("kickMotionTracker()"))
+    }
+
+    @Test
+    fun overflowNeverDiscardsActiveMapAndCaptureCallbacksDoNotPoll() {
+        assertTrue(!src.contains("screenRegionMap.clear()"))
+        assertTrue(!src.contains("shaderOwnerSet.clear()"))
+        assertTrue(!src.contains("postDelayed({ kickMotionTracker()"))
+        assertTrue(src.contains("vto.addOnWindowFocusChangeListener"))
+        assertTrue(src.contains("if (prev == null) scheduleFolderSettleInvalidate(200L)"))
     }
 }

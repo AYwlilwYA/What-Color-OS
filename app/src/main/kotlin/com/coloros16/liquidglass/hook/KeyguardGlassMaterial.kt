@@ -35,44 +35,17 @@ internal class KeyguardGlassMaterial(val glyph:Boolean) {
         shader.setFloatUniform("uStrength",strength.coerceIn(0f,2f))
         shader.setFloatUniform("uCorner",corner.coerceIn(0f,minOf(width,height)*.5f))
     }
-    class Background:Drawable() {
+    class Background(private val stateTint:Boolean=true):Drawable() {
         val material=KeyguardGlassMaterial(false)
         private val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply { shader=material.shader }
         var radius=24f
-        /** 被替换掉的原生背景，仅在淡入期间垫在玻璃下面。 */
-        var native:Drawable?=null
-        private var nativeAlpha=255
-        private var baseAlpha=255
-        private var fadeStart=0L
-        private var faded=false
-        val fading get()=!faded
-        fun restart() { faded=false;fadeStart=0L }
-        private fun fade():Float {
-            if(faded)return 1f
-            val now=android.os.SystemClock.uptimeMillis()
-            if(fadeStart==0L) { fadeStart=now;nativeAlpha=native?.alpha ?: 255 }
-            val value=(now-fadeStart)/FADE_MS
-            if(value>=1f) { faded=true;return 1f }
-            return value
-        }
         override fun draw(canvas:Canvas) {
-            if(!canvas.isHardwareAccelerated)return
-            val fade=fade()
-            if(fade<1f) {
-                native?.let {
-                    it.setBounds(bounds)
-                    it.alpha=nativeAlpha
-                    it.draw(canvas)
-                }
-                paint.alpha=(baseAlpha*fade).toInt().coerceIn(0,255)
-                invalidateSelf()
-            } else paint.alpha=baseAlpha
-            canvas.drawRect(bounds,paint)
+            if(canvas.isHardwareAccelerated)canvas.drawRect(bounds,paint)
         }
         override fun getOutline(outline:Outline) { outline.setRoundRect(bounds,radius) }
-        override fun setAlpha(alpha:Int) { baseAlpha=alpha;paint.alpha=alpha;invalidateSelf() }
+        override fun setAlpha(alpha:Int) { paint.alpha=alpha;invalidateSelf() }
         override fun setColorFilter(filter:ColorFilter?) {
-            // Preserve native active-state tint as a translucent colour, rather than an opaque fill.
+            if(!stateTint)return
             val colour=when(filter) { is PorterDuffColorFilter->try { filter.javaClass.getMethod("getColor").invoke(filter) as Int } catch(_:Throwable) { Color.TRANSPARENT };is BlendModeColorFilter->filter.color;else->Color.TRANSPARENT }
             material.shader.setFloatUniform("uStateTint",Color.red(colour)/255f,Color.green(colour)/255f,Color.blue(colour)/255f,if(colour==Color.TRANSPARENT)0f else .12f)
             invalidateSelf()
@@ -80,7 +53,6 @@ internal class KeyguardGlassMaterial(val glyph:Boolean) {
         @Deprecated("Deprecated in Android") override fun getOpacity()=PixelFormat.TRANSLUCENT
     }
     companion object {
-        const val FADE_MS=520f
         const val SOURCE="""
             uniform shader uContent;
             uniform shader uWallpaper;
@@ -95,7 +67,7 @@ internal class KeyguardGlassMaterial(val glyph:Boolean) {
                 float2 q=abs(p-uSize*0.5)-(uSize*0.5-uCorner);
                 return min(max(q.x,q.y),0.0)+length(max(q,0.0))-uCorner;
             }
-            float glyphMask(float2 q) { return smoothstep(0.35,0.65,float(uContent.eval(q).a)); }
+            float glyphMask(float2 q) { return float(uContent.eval(q).a); }
             half4 main(float2 p) {
                 float alpha;
                 float2 grad;
@@ -107,13 +79,13 @@ internal class KeyguardGlassMaterial(val glyph:Boolean) {
                                 glyphMask(p+float2(0.0,1.25))-glyphMask(p-float2(0.0,1.25)));
                     float2 farGrad=float2(glyphMask(p+float2(bevel,0.0))-glyphMask(p-float2(bevel,0.0)),
                                 glyphMask(p+float2(0.0,bevel))-glyphMask(p-float2(0.0,bevel)));
-                    grad=nearGrad*0.35+farGrad*0.65;
+                    grad=nearGrad*0.56+farGrad*0.44;
                 } else {
                     float d=distanceBox(p);alpha=1.0-smoothstep(-0.75,0.75,d);
                     if(alpha<0.001)return half4(0.0);
                     float2 normal=float2(distanceBox(p+float2(1.0,0.0))-distanceBox(p-float2(1.0,0.0)),
                                          distanceBox(p+float2(0.0,1.0))-distanceBox(p-float2(0.0,1.0)));
-                    grad=-normal*exp(-abs(d)/max(bevel,2.2));
+                    grad=-normal*0.5*exp(-abs(d)/max(bevel,2.2));
                 }
                 float edge=clamp(length(grad),0.0,1.0);
                 float2 normal=-grad/max(length(grad),0.001);
@@ -121,11 +93,13 @@ internal class KeyguardGlassMaterial(val glyph:Boolean) {
                 float2 source=float2(dot(float3(q,1.0),uMapX),dot(float3(q,1.0),uMapY));
                 half3 glass=uWallpaper.eval(source).rgb;
                 float lum=dot(float3(glass),float3(0.2126,0.7152,0.0722));
-                half contrast=lum>0.52?half(0.0):half(1.0);
-                glass=mix(glass,half3(contrast),half(uMode<0.5?0.09:0.10));
+                float dark=1.0-smoothstep(0.08,0.95,lum);
                 float facing=dot(normal,normalize(float2(-0.55,-0.83)));
-                glass+=half3(max(facing,0.0)*edge*0.66*uStrength);
-                glass-=half3(max(-facing,0.0)*edge*0.22*uStrength);
+                float glint=0.14+0.51*max(facing,0.0)+0.22*max(-facing,0.0);
+                float rim=edge*glint*uStrength;
+                float lift=(uMode<0.5?0.16:0.016)*dark;
+                glass*=half(1.0+dark*(uMode<0.5?0.36:0.10));
+                glass+=(half3(1.0)-glass)*half(clamp(lift+rim,0.0,1.0));
                 glass=mix(glass,half3(uStateTint.rgb),half(uStateTint.a));
                 return half4(clamp(glass,half3(0.0),half3(1.0))*half(alpha),half(alpha));
             }

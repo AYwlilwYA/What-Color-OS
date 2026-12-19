@@ -23,6 +23,7 @@ import android.view.SurfaceControl
 import android.view.View
 import android.view.ViewGroup
 import com.coloros16.liquidglass.engine.PressGlow
+import com.coloros16.liquidglass.engine.LauncherGlassBudget
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.debug.DebugElement
 import com.coloros16.liquidglass.debug.DebugOverlay
@@ -299,7 +300,7 @@ object LauncherHook {
         val autoBounds: Rect,
         val hostViewName: String,
         val cornerRadius: Float,
-        val lastSeenMs: Long,
+        @Volatile var lastSeenMs: Long,
         val hostViewRef: WeakReference<View>,
     )
 
@@ -591,7 +592,9 @@ object LauncherHook {
     /** 每个 drawable（identityHashCode）一个液态玻璃 RuntimeShader 实例（防 uniform 串扰） */
     private val shaderCache = ConcurrentHashMap<Int, RuntimeShader>()
     /** [spec/90 #5] shader 身份集合：O(1) 判「paint.shader 是否本模块实例」，替代 containsValue O(n) 每帧扫描 */
-    private val shaderOwnerSet = ConcurrentHashMap.newKeySet<RuntimeShader>()
+    private val shaderOwnerSet = java.util.Collections.synchronizedSet(
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<RuntimeShader, Boolean>())
+    )
     private val appliedUniformsMap = ConcurrentHashMap<Int, AppliedKey>()
     /** drawable(identityHashCode) → 屏幕区域 + 局部 bounds（映射 hook 建立） */
     private val screenRegionMap = ConcurrentHashMap<Int, RegionEntry>()
@@ -2514,17 +2517,25 @@ object LauncherHook {
         // 动画/跨页期间 getGlobalVisibleRect 会给出被裁掉的窄条或屏外矩形；
         // 用它覆盖完整映射会让玻璃按错误采样窗录制，之后没有重绘就一直错下去。
         if (isDegenerateRegion(region, bw, bh)) {
-            if (previous == null) {
-                logOncePerSecond("region-geom-skip") {
-                    Lg.w(TAG, "coord: $hostName 跳过退化几何 region=$region raw=${bw}x${bh}")
+            if (previous == null || previous.hostViewRef.get() !== hostView) {
+                if (hostName != "FolderIcon") return
+                // 新画笔首次出现在裁剪边缘时，用同一宿主的完整几何。
+                val loc = IntArray(2)
+                hostView.getLocationOnScreen(loc)
+                region.set(loc[0].toFloat(), loc[1].toFloat(), loc[0] + bw.toFloat(), loc[1] + bh.toFloat())
+            } else {
+                if (!frameCallbackPosted) {
+                    motionIdleFrames = 0
+                    kickMotionTracker()
                 }
                 return
             }
-            motionIdleFrames = 0
-            kickMotionTracker()
-            logOncePerSecond("region-geom-keep") {
-                Lg.d(TAG, "coord: $hostName 保留上次映射（本帧 region 退化 $region raw=${bw}x${bh}）")
-            }
+        }
+        if (previous != null && previous.hostViewRef.get() === hostView &&
+            previous.region == region && previous.cornerRadius == resolvedCorner &&
+            previous.autoBounds.width() == bw && previous.autoBounds.height() == bh
+        ) {
+            previous.lastSeenMs = SystemClock.uptimeMillis()
             return
         }
         screenRegionMap[key] = RegionEntry(
@@ -2535,11 +2546,16 @@ object LauncherHook {
             SystemClock.uptimeMillis(),
             WeakReference(hostView),
         )
-        // 每次登记都重新武装：动画期 onDraw 会反复进来，静止 6 帧后才自然停
+        // 只在新建或几何变化时重新武装。
         motionIdleFrames = 0
         kickMotionTracker()
         if (previous == null) {
-            if (screenRegionMap.size > 512) screenRegionMap.clear()
+            if (screenRegionMap.size > 512) {
+                for (old in LauncherGlassBudget.evictions(screenRegionMap.keys, key, 512, ::lastRegionUse)) {
+                    screenRegionMap.remove(old)
+                    releaseShader(old)
+                }
+            }
             Lg.i(
                 TAG,
                 "coord: $hostName id=$key view=${hostView.javaClass.simpleName} region=$region raw=${bw}x${bh} " +
@@ -2549,6 +2565,29 @@ object LauncherHook {
             triggerBackgroundCapture()
         }
         // 位置/尺寸/重绘更新仅写表不重抓（背景为静态壁纸快照，srcRect 渲染侧实时折算已跟手）
+    }
+
+    private fun lastRegionUse(id: Int): Long {
+        val entry = screenRegionMap[id] ?: return Long.MIN_VALUE
+        return if (entry.hostViewRef.get()?.isAttachedToWindow == true) entry.lastSeenMs else Long.MIN_VALUE
+    }
+
+    private fun releaseShader(id: Int) {
+        shaderCache.remove(id)
+        appliedUniformsMap.remove(id)
+    }
+
+    private fun trimShaderCache(current: Int) {
+        if (shaderCache.size <= 128) return
+        for (old in LauncherGlassBudget.evictions(shaderCache.keys, current, 128, ::lastRegionUse)) {
+            releaseShader(old)
+        }
+    }
+
+    private fun trimAppliedKeys(current: Int) {
+        for (old in LauncherGlassBudget.evictions(appliedUniformsMap.keys, current, 128, ::lastRegionUse)) {
+            appliedUniformsMap.remove(old)
+        }
     }
 
     /** 登记几何是否退化：裁剪到屏内后不足原始面积的阈值（动画期窄条/整块屏外）。 */
@@ -2914,7 +2953,7 @@ object LauncherHook {
         val params = buildParams(w.toFloat(), h.toFloat(), corner, elementId = id)
         val shader = shaderCache.getOrPut(id) { ShaderInstancePool.pollOrCreate() }
         shaderOwnerSet.add(shader)
-        if (shaderCache.size > 128) { shaderCache.clear(); shaderOwnerSet.clear() }
+        trimShaderCache(id)
         val sourceShader = LiquidGlassShader.createSourceBitmapShader(renderSource.source)
         val wantDiv = LowResTier.tierOf(0.807f * params.blurRadius)
         val tier = LowResTier.tierShaderOf(renderSource.source, renderSource.srcRect, wantDiv)
@@ -3111,7 +3150,7 @@ object LauncherHook {
         val params = buildParams(w.toFloat(), h.toFloat(), 0f, elementId = id)
         val shader = shaderCache.getOrPut(id) { ShaderInstancePool.pollOrCreate() }
         shaderOwnerSet.add(shader)
-        if (shaderCache.size > 128) { shaderCache.clear(); shaderOwnerSet.clear() }
+        trimShaderCache(id)
         val sourceShader = LiquidGlassShader.createSourceBitmapShader(backdrop.bitmap)
         val srcRect = RectF(0f, 0f, backdrop.bitmap.width.toFloat(), backdrop.bitmap.height.toFloat())
         val wantDiv = LowResTier.tierOf(0.807f * params.blurRadius)
@@ -3282,7 +3321,7 @@ object LauncherHook {
         val source = renderSource.source
         val shader = shaderCache.getOrPut(id) { ShaderInstancePool.pollOrCreate() }
         shaderOwnerSet.add(shader)
-        if (shaderCache.size > 128) { shaderCache.clear(); shaderOwnerSet.clear() }
+        trimShaderCache(id)
         val params = buildParams(bounds.width().toFloat(), bounds.height().toFloat(), entry.cornerRadius, elementId = id)
         val sourceShader = LiquidGlassShader.createSourceBitmapShader(source)
         // σ 分档三档源（texel≈σ 根除点阵）：命中绑档位 shader + 折算 lowResSrcRect，
@@ -3307,7 +3346,7 @@ object LauncherHook {
             lowResDiv = if (tier != null) wantDiv else 4,
         )
         applyPressGlowUniforms(shader, id, bounds.width(), bounds.height())
-        if (appliedUniformsMap.size > 128) appliedUniformsMap.clear()
+        if (appliedUniformsMap.size > 128) trimAppliedKeys(id)
         return LiquidShaderBuild(shader)
     }
 
@@ -3376,7 +3415,7 @@ object LauncherHook {
             }
             applyPressGlowUniforms(shader, id, bounds.width(), bounds.height())
             appliedUniformsMap[id] = AppliedKey(sourceBitmapId, viewport, srcRect, entry.cornerRadius, refractionHeight, materialHash, boundDiv)
-            if (appliedUniformsMap.size > 128) appliedUniformsMap.clear()
+            if (appliedUniformsMap.size > 128) trimAppliedKeys(id)
             return true
         } catch (t: Throwable) {
             Lg.e(TAG, "launcher render: refresh uniform failed, keep existing liquid glass shader", t)
@@ -3389,7 +3428,6 @@ object LauncherHook {
      * 折算到快照坐标（移动实时跟手，不重抓）。快照缺失 → 异步请求后台 worker 抓屏，本帧 null 回退系统模糊。
      */
     private fun resolveRenderSource(id: Int, screenRegion: RectF): RenderSource? {
-        ensureLiveMotionTracker()
         val snap = requestScreenSnapshotAsync()
         if (snap != null && snap.bitmap.width > 0 && snap.bitmap.height > 0 && snap.region.width() > 0f) {
             val scaleX = snap.bitmap.width.toFloat() / snap.region.width()
@@ -3489,6 +3527,9 @@ object LauncherHook {
      * 内部判定），其余情况 no-op，消除 Launcher 侧持续抓屏耗电。动态壁纸/解码失败回退 captureDisplay 抓屏。
      */
     private fun triggerBackgroundCapture(force: Boolean = false) {
+        if (!force && (isPowerSaveGlassOff() || !Prefs.glassEnabled(api) ||
+                SfGlassChannel.renderMode(api) == Prefs.RENDER_MODE_SF ||
+                (screenSnapshot != null && !launcherFocused))) return
         if (wallpaperFileSourceEnabled()) {
             refreshWallpaperSourceIfChanged(force)
             return
@@ -3507,12 +3548,6 @@ object LauncherHook {
             false
         }
         return liveWallpaperCached
-    }
-
-    /** 动态壁纸帧刷新走既有 Choreographer 运动追踪帧回调（只在桌面可见且壁纸在播时武装）。 */
-    private fun ensureLiveMotionTracker() {
-        if (!liveWallpaperActive() || frameCallbackPosted) return
-        kickMotionTracker()
     }
 
     /** 采样检查抓屏是否为空缓冲（全透明 = 抓空）。 */
@@ -3534,12 +3569,18 @@ object LauncherHook {
 
     /** 入队背景源刷新任务（唯一任务 = SNAPSHOT_ID 整屏快照/壁纸解码；pending 去重防 onBlurReady
      *  多 drawable 同帧连调重复入队）。失败冷却期内不重入队（3 次失败暂停，下个内容变化/渲染兜底重试）。
-     *  节流间隔走桌面独立配置键（亮屏 / 锁屏息屏两条，默认均为 0 = 不节流）。 */
+     *  节流间隔取桌面配置与当前帧预算中的较长值。 */
     private fun enqueueSnapshotCapture(force: Boolean = false) {
         val now = SystemClock.uptimeMillis()
         if (now < (elementCaptureQuitAt[SNAPSHOT_ID] ?: 0L)) return
-        val minInterval = launcherCaptureMinIntervalMs()
-        if (!force && minInterval > 0 && now - lastSnapshotCaptureAtMs < minInterval) return
+        val mode = captureMode()
+        val minInterval = LauncherGlassBudget.intervalMs(
+            launcherCaptureMinIntervalMs(), mode == Prefs.BG_CAPTURE_MODE_IMMEDIATE, liveStillFrames,
+        )
+        if (!force && !wallpaperDecodePending && screenSnapshot != null) {
+            if (mode == Prefs.BG_CAPTURE_MODE_STATIC || !launcherFocused || !isLauncherFrameTrackableNow()) return
+            if (captureInFlightIds.contains(SNAPSHOT_ID) || now - lastSnapshotCaptureAtMs < minInterval) return
+        }
         if (force) {
             forceCaptureIds.add(SNAPSHOT_ID)
             logOncePerSecond("staticForceCapture") {
@@ -3706,12 +3747,17 @@ object LauncherHook {
                 if (bg != null) {
                     val prev = screenSnapshot
                     val unchanged = prev != null &&
-                        prev.region == bg.region &&
+                        prev.region == bg.region && prev.screenRect == bg.screenRect &&
+                        prev.isWallpaperStrip == bg.isWallpaperStrip && prev.stripBaseRect == bg.stripBaseRect &&
+                        prev.stripMaxScroll == bg.stripMaxScroll &&
                         prev.wallpaperZoomAtCapture == bg.wallpaperZoomAtCapture &&
                         sameBitmapContent(prev.bitmap, bg.bitmap)
-                    if (liveWallpaperActive()) liveStillFrames = if (unchanged) (liveStillFrames + 1).coerceAtMost(8) else 0
-                    LowResTier.prebuild(bg.bitmap)
-                    screenSnapshot = bg
+                    val live = liveWallpaperActive()
+                    liveStillFrames = if (live && unchanged) (liveStillFrames + 1).coerceAtMost(LauncherGlassBudget.STILL_LIMIT) else 0
+                    if (!unchanged) {
+                        LowResTier.prebuild(bg.bitmap)
+                        screenSnapshot = bg
+                    }
                     staticBootstrapFailures = 0
                     elementCaptureRetries[id] = 0
                     elementCaptureQuitAt.remove(id)
@@ -3720,25 +3766,24 @@ object LauncherHook {
                             Lg.d(TAG, "bg-element: launcher background unchanged, skip invalidate")
                         }
                     } else {
-                        Lg.i(TAG, "bg-element: launcher background ready ${bg.bitmap.width}x${bg.bitmap.height} region=${bg.region.toShortString()}")
-                        postInvalidateRegistered()
-                        // 快照就绪时部分宿主可能尚未登记，补一次延迟重绘把它们从系统白模糊切到玻璃
-                        try {
-                            mainHandler().postDelayed({ invalidateRegisteredHostViews() }, 200L)
-                        } catch (t: Throwable) {
-                            Lg.w(TAG, "bg-element: delayed invalidate post failed", t)
+                        logOncePerSecond("bgReady") {
+                            Lg.i(TAG, "bg-element: launcher background ready ${bg.bitmap.width}x${bg.bitmap.height} region=${bg.region.toShortString()}")
                         }
+                        postInvalidateRegistered()
+                        if (prev == null) scheduleFolderSettleInvalidate(200L)
                     }
                 } else {
                     // 失败重试（3 次/320ms），用尽冷却
                     val n = (elementCaptureRetries[id] ?: 0) + 1
                     elementCaptureRetries[id] = n
                     if (n < 3) {
-                        try {
-                            Thread.sleep(320L)
-                        } catch (ignored: InterruptedException) {
-                        }
-                        enqueueCapture(id)
+                        mainHandler().postDelayed({
+                            if (elementCaptureRetries[id] == n && !captureInFlightIds.contains(id)) {
+                                if (forced) forceCaptureIds.add(id)
+                                enqueueCapture(id)
+                                kickElementCaptureWorker()
+                            }
+                        }, 320L)
                     } else {
                         elementCaptureRetries[id] = 0
                         elementCaptureQuitAt[id] = SystemClock.uptimeMillis() + ELEMENT_CAPTURE_COOLDOWN_MS
@@ -3758,6 +3803,7 @@ object LauncherHook {
         } finally {
             synchronized(this) {
                 if (elementCaptureWorkerRunning > 0) elementCaptureWorkerRunning--
+                if (elementCaptureQueue.isNotEmpty()) kickElementCaptureWorker()
             }
         }
     }
@@ -4408,34 +4454,38 @@ object LauncherHook {
 
     // ------------------------------------------------------------ 运动追踪（区域冻结根治）
 
+    @Volatile
+    private var launcherFocused = false
+
+    @Synchronized
+    private fun visibleHost(): Boolean = registeredHostViews.any {
+        val v = it.ref.get()
+        v != null && v.isAttachedToWindow && v.isShown && v.windowVisibility == View.VISIBLE && v.hasWindowFocus()
+    }
+
     private val motionFrameCallback = Choreographer.FrameCallback {
         frameCallbackPosted = false
         try {
-            // [spec/90 #3] 熄屏/锁屏门控：不可见时跳过位置比对，500ms 降频自续代替每帧回调
-            if (!isLauncherFrameTrackableNow()) {
-                motionIdleFrames = 0
-                mainHandler().postDelayed({ kickMotionTracker() }, POWER_SAVE_STATE_CACHE_MS)
+            launcherFocused = visibleHost()
+            if (!launcherFocused || !isLauncherFrameTrackableNow() || isPowerSaveGlassOff() ||
+                !Prefs.glassEnabled(api) || SfGlassChannel.renderMode(api) == Prefs.RENDER_MODE_SF) {
+                motionIdleFrames = MOTION_IDLE_FRAMES
                 return@FrameCallback
             }
-            motionIdleFrames = if (trackHostViewMotion()) 0 else motionIdleFrames + 1
+            if (motionIdleFrames < MOTION_IDLE_FRAMES) {
+                motionIdleFrames = if (trackHostViewMotion()) 0 else motionIdleFrames + 1
+            }
+            val follow = LauncherGlassBudget.followLive(
+                launcherFocused, liveWallpaperActive(), captureMode() == Prefs.BG_CAPTURE_MODE_STATIC, liveStillFrames,
+            ) && screenSnapshot != null && SystemClock.uptimeMillis() >= (elementCaptureQuitAt[SNAPSHOT_ID] ?: 0L)
+            if (follow) enqueueSnapshotCapture()
+            if (motionIdleFrames < MOTION_IDLE_FRAMES || follow) kickMotionTracker()
+            else logOncePerSecond("motionIdle") {
+                Lg.d(TAG, "launcher motion: idle hosts=${registeredHostViews.size} unchanged=$liveStillFrames")
+            }
         } catch (t: Throwable) {
             Lg.e(TAG, "launcher taskG+: trackHostViewMotion error", t)
         }
-        // 动态壁纸在播：帧回调保持武装（动画播放期）。画面在动→每帧入队（节流仍走配置键）；
-        // 画面连续未变→按 50ms 步进退让、上限 200ms，一旦有变化 liveStillFrames 归零立即回满速。
-        val live = liveWallpaperActive()
-        if (live) {
-            val ease = (liveStillFrames * 50).coerceAtMost(200)
-            if (ease == 0 || SystemClock.uptimeMillis() - lastSnapshotCaptureAtMs >= ease) enqueueSnapshotCapture()
-        }
-        if (motionIdleFrames >= MOTION_IDLE_FRAMES && !live) return@FrameCallback
-        var hasLive = false
-        synchronized(this) {
-            for (entry in registeredHostViews) {
-                if (entry.ref.get() != null) { hasLive = true; break }
-            }
-        }
-        if (hasLive) kickMotionTracker()
     }
 
     /** 登记宿主 View（WeakReference 防泄漏）：清理失效弱引用，再按 referent 去重。 */
@@ -4447,7 +4497,10 @@ object LauncherHook {
             if (it.next().ref.get() == null) it.remove()
         }
         for (entry in registeredHostViews) {
-            if (entry.ref.get() === view) return
+            if (entry.ref.get() === view) {
+                ensureScrollTracking(view)
+                return
+            }
         }
         registeredHostViews.add(HostEntry(view))
         motionIdleFrames = 0
@@ -4468,8 +4521,20 @@ object LauncherHook {
             val vto = view.viewTreeObserver ?: return
             if (scrollTrackingVtos.containsKey(vto)) return
             if (!vto.isAlive) return
+            vto.addOnWindowFocusChangeListener { focused ->
+                launcherFocused = focused || visibleHost()
+                trackableCachedAtMs = 0L
+                if (launcherFocused) {
+                    motionIdleFrames = 0
+                    liveStillFrames = 0
+                    kickMotionTracker()
+                    if (screenSnapshot == null) requestScreenSnapshotAsync()
+                    postInvalidateRegistered()
+                }
+            }
             vto.addOnScrollChangedListener {
                 motionIdleFrames = 0
+                liveStillFrames = 0
                 kickMotionTracker()
             }
             scrollTrackingVtos[vto] = true
@@ -4571,7 +4636,7 @@ object LauncherHook {
                 continue
             }
             try {
-                v.invalidate()
+                if (v.isAttachedToWindow && v.isShown && v.windowVisibility == View.VISIBLE) v.invalidate()
             } catch (t: Throwable) {
                 Lg.e(TAG, "launcher taskG+: invalidate host view failed", t)
             }
@@ -4579,10 +4644,17 @@ object LauncherHook {
     }
 
     /** [worker → 主线程] 新快照就绪 → 主线程 invalidate 宿主重录（渲染触发异步请求后本帧可能回退了系统模糊）。 */
+    private val sourceInvalidatePending = java.util.concurrent.atomic.AtomicBoolean(false)
     private fun postInvalidateRegistered() {
         try {
-            mainHandler().post { invalidateRegisteredHostViews() }
+            if (!sourceInvalidatePending.compareAndSet(false, true)) return
+            if (!mainHandler().post {
+                    sourceInvalidatePending.set(false)
+                    invalidateRegisteredHostViews()
+                    if (launcherFocused && liveWallpaperCached && liveStillFrames == 0) kickMotionTracker()
+                }) sourceInvalidatePending.set(false)
         } catch (t: Throwable) {
+            sourceInvalidatePending.set(false)
             Lg.e(TAG, "bg-element: postInvalidateRegistered failed", t)
         }
     }
@@ -5004,10 +5076,11 @@ object LauncherHook {
                 override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
                     try {
                         liveWallpaperCachedAtMs = 0L
-                        wallpaperDecodePending = true
+                        liveStillFrames = 0
                         val live = liveWallpaperActive()
+                        wallpaperDecodePending = !live && wallpaperFileSourceEnabled()
                         logOncePerSecond("wallpaperChanged") {
-                            Lg.i(TAG, "bg-wallpaper-changed: live=$live decodePending=true, background refresh enqueued")
+                            Lg.i(TAG, "bg-wallpaper-changed: live=$live decodePending=$wallpaperDecodePending, background refresh enqueued")
                         }
                         triggerBackgroundCapture(force = true)
                     } catch (t: Throwable) {

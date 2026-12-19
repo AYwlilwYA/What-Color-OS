@@ -3,6 +3,12 @@ package com.coloros16.liquidglass.hook.aod
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.graphics.RectF
+import android.graphics.drawable.LayerDrawable
+import android.widget.ImageView
+import com.coloros16.liquidglass.engine.KeyguardShortcutMotion
+import com.coloros16.liquidglass.engine.edit.ExtraPillMath
+import java.util.WeakHashMap
 import com.coloros16.liquidglass.engine.AodStageAnchors
 import com.coloros16.liquidglass.engine.edit.EditLayoutSolver
 import com.coloros16.liquidglass.engine.edit.LockLayoutSettings
@@ -40,10 +46,55 @@ object PillPlacementApply {
         val sy: Float,
         val pivotX: Float,
         val pivotY: Float,
+        val pivotExplicit: Boolean,
+        val start: Boolean,
     )
 
-    private val origins = HashMap<Int, Origin>()
-    private val last = HashMap<Int, FloatArray>()
+    private val origins = WeakHashMap<View, Origin>()
+    private val last = WeakHashMap<View, FloatArray>()
+    private val plugins = WeakHashMap<View, Boolean>()
+    private val bounds = RectF()
+    private val location = IntArray(2)
+    private val detached = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) {
+            plugins.remove(v)
+            restore(v, "detach")
+            v.removeOnAttachStateChangeListener(this)
+        }
+    }
+
+    // 记录插件实际挂在底部区域的匿名按钮。
+    internal fun notePluginButton(view: ImageView) {
+        if (view.javaClass.name != "com.oplus.keyguard.ui.base.widget.OplusLaunchableImageView") return
+        var parent = view.parent as? View
+        while (parent != null) {
+            if (parent.javaClass.name == "com.oplus.keyguard.ui.base.view.BottomAffordanceContainer") {
+                if (plugins.put(view, true) == null) view.addOnAttachStateChangeListener(detached)
+                return
+            }
+            parent = parent.parent as? View
+        }
+    }
+
+    // 初次落位前记住所属侧，重排后不按新位置交换系统动作。
+    private fun buttons(root: View): Pair<View?, View?> {
+        var left: View? = null
+        var right: View? = null
+        for (view in plugins.keys) {
+            if (!view.isAttachedToWindow || view.rootView !== root || !view.isShown || view.width == 0) continue
+            val start = origins[view]?.start ?: run {
+                view.getLocationInWindow(location)
+                location[0] + view.width * .5f < root.width * .5f
+            }
+            if (start) left = view else right = view
+        }
+        if (left != null || right != null) return left to right
+        val area = find(root, ID_BOTTOM_AREA) as? ViewGroup ?: root
+        val start = find(area, ID_START_BUTTON)
+        val end = find(area, ID_END_BUTTON)
+        return if (area.layoutDirection == View.LAYOUT_DIRECTION_RTL) end to start else start to end
+    }
     private val rect = EditLayoutSolver.Rect()
 
     private fun logThrottled(key: String, msg: String, intervalMs: Long = THROTTLE_MS) {
@@ -65,13 +116,10 @@ object PillPlacementApply {
             logThrottled("pill-noroot", "根视图为空")
             return
         }
-        val area = find(root, ID_BOTTOM_AREA) as? ViewGroup
-        if (area == null) {
-            logThrottled("pill-noarea", "底部区域未找到 id=$ID_BOTTOM_AREA")
-            return
+        val (start, end) = buttons(root)
+        for (previous in origins.keys.toList()) {
+            if (previous !== start && previous !== end && previous.rootView === root) restore(previous, "rebind")
         }
-        val start = find(area, ID_START_BUTTON)
-        val end = find(area, ID_END_BUTTON)
         if (start == null && end == null) {
             logThrottled("pill-nobutton", "两侧按钮都未找到")
             return
@@ -83,8 +131,7 @@ object PillPlacementApply {
             return
         }
         val pills = EditLayoutSolver.enabledPills(settings)
-        val left = pills.filter { it.x < 0.5f }.minByOrNull { it.x }
-        val right = pills.filter { it.x >= 0.5f }.maxByOrNull { it.x }
+        val (left, right) = ExtraPillMath.systemSlots(pills)
         reportOverflow(pills, left, right)
         place(start, left, w, h, "start")
         place(end, right, w, h, "end")
@@ -129,28 +176,49 @@ object PillPlacementApply {
             return
         }
         val parent = view.parent as? View ?: return
-        val loc = IntArray(2)
-        parent.getLocationOnScreen(loc)
-        val dx = rect.centerX - loc[0] - (view.left + vw * 0.5f)
-        val dy = rect.centerY - loc[1] - (view.top + vh * 0.5f)
-        val scale = if (vw > 0) rect.width / vw else 1f
-
-        val key = System.identityHashCode(view)
-        val next = floatArrayOf(dx, dy, scale)
+        parent.getLocationInWindow(location)
+        var centerX = vw * .5f
+        var centerY = vh * .5f
+        val host = minOf(vw, vh).toFloat()
+        var circle = host
+        if (view is ImageView) {
+            val layers = view.drawable as? LayerDrawable
+            if (layers != null && layers.numberOfLayers >= 3) {
+                val native = layers.getDrawable(0).bounds
+                if (!native.isEmpty) {
+                    bounds.set(native)
+                    view.imageMatrix.mapRect(bounds)
+                    bounds.offset(view.paddingLeft.toFloat(), view.paddingTop.toFloat())
+                    if (bounds.centerX() in 0f..vw.toFloat() && bounds.centerY() in 0f..vh.toFloat()) {
+                        centerX = bounds.centerX()
+                        centerY = bounds.centerY()
+                        circle = minOf(bounds.width(), bounds.height())
+                    }
+                }
+            }
+        }
+        val dx = rect.centerX - location[0] - (view.left + centerX)
+        val dy = rect.centerY - location[1] - (view.top + centerY)
+        val scale = KeyguardShortcutMotion.scale(rect.width, circle, host, view.resources.displayMetrics.density)
+        val key = view
+        val next = floatArrayOf(dx, dy, scale, centerX, centerY)
         val prev = last[key]
         if (prev != null &&
             kotlin.math.abs(prev[0] - dx) < PX_EPS &&
             kotlin.math.abs(prev[1] - dy) < PX_EPS &&
-            kotlin.math.abs(prev[2] - scale) < EPS
+            kotlin.math.abs(prev[2] - scale) < EPS &&
+            kotlin.math.abs(prev[3] - centerX) < PX_EPS &&
+            kotlin.math.abs(prev[4] - centerY) < PX_EPS
         ) return
         if (!origins.containsKey(key)) {
             origins[key] = Origin(
                 view.translationX, view.translationY, view.scaleX, view.scaleY,
-                view.pivotX, view.pivotY,
+                view.pivotX, view.pivotY, view.isPivotSet, slot == "start",
             )
+            if (!plugins.containsKey(view)) view.addOnAttachStateChangeListener(detached)
         }
-        view.pivotX = vw * 0.5f
-        view.pivotY = vh * 0.5f
+        view.pivotX = centerX
+        view.pivotY = centerY
         view.translationX = dx
         view.translationY = dy
         view.scaleX = scale
@@ -168,35 +236,30 @@ object PillPlacementApply {
     /** 撤效果：两侧都还原成写入前的原值。 */
     fun restoreAll(root: View?) {
         if (root == null) return
-        val area = find(root, ID_BOTTOM_AREA) as? ViewGroup ?: return
-        restore(find(area, ID_START_BUTTON), "start")
-        restore(find(area, ID_END_BUTTON), "end")
+        for (view in origins.keys.toList()) {
+            if (view.rootView === root || !view.isAttachedToWindow) restore(view, "release")
+        }
     }
 
     private fun restore(view: View?, slot: String) {
         if (view == null) return
-        val key = System.identityHashCode(view)
-        val origin = origins.remove(key) ?: return
-        last.remove(key)
-        view.translationX = origin.tx
-        view.translationY = origin.ty
-        view.scaleX = origin.sx
-        view.scaleY = origin.sy
-        view.pivotX = origin.pivotX
-        view.pivotY = origin.pivotY
-        logThrottled("pill-restore-$slot", "已还原")
+        val origin = origins.remove(view) ?: return
+        val applied = last.remove(view) ?: return
+        if (!plugins.containsKey(view)) view.removeOnAttachStateChangeListener(detached)
+        if (KeyguardShortcutMotion.owns(view.translationX, applied[0])) view.translationX = origin.tx
+        if (KeyguardShortcutMotion.owns(view.translationY, applied[1])) view.translationY = origin.ty
+        if (KeyguardShortcutMotion.owns(view.scaleX, applied[2])) view.scaleX = origin.sx
+        if (KeyguardShortcutMotion.owns(view.scaleY, applied[2])) view.scaleY = origin.sy
+        if (KeyguardShortcutMotion.owns(view.pivotX, applied[3]) && KeyguardShortcutMotion.owns(view.pivotY, applied[4])) {
+            if (origin.pivotExplicit) {
+                view.pivotX = origin.pivotX
+                view.pivotY = origin.pivotY
+            } else view.resetPivot()
+        }
+        logThrottled("pill-restore-$slot", "已释放布局")
     }
 
-    fun forget(root: View?) {
-        if (root == null) return
-        val area = find(root, ID_BOTTOM_AREA) as? ViewGroup ?: return
-        for (name in arrayOf(ID_START_BUTTON, ID_END_BUTTON)) {
-            val v = find(area, name) ?: continue
-            val key = System.identityHashCode(v)
-            origins.remove(key)
-            last.remove(key)
-        }
-    }
+    fun forget(root: View?) = restoreAll(root)
 
     private fun find(root: View, name: String): View? {
         val id = id(root, name)

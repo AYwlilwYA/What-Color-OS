@@ -18,13 +18,14 @@ internal class KeyguardGlassAttachment(view:View,val role:Int,native:RenderEffec
     val imageSlot=role==KeyguardGlassPolicy.SHORTCUT && view is ImageView &&
         runCatching { view.resources.getResourceEntryName(view.id)=="affordance_background_circle" }.getOrDefault(false)
     var originalImage:Drawable?=(view as? ImageView)?.drawable
-    val background=if(role==KeyguardGlassPolicy.TEXT)null else KeyguardGlassMaterial.Background()
-        .also { it.native=if(imageSlot)originalImage else originalBackground }
+    val background=if(role==KeyguardGlassPolicy.TEXT)null else KeyguardGlassMaterial.Background(role==KeyguardGlassPolicy.SHORTCUT)
     private val material by lazy { background?.material ?: KeyguardGlassMaterial(true) }
     var applied=false;private set
     fun compose(native:RenderEffect?):RenderEffect? {
-        if(!outerGlyph && KeyguardGlyphDraw.owns(view.get()))return native
-        return material.effect?.let { if(native!=null)RenderEffect.createChainEffect(it,native) else it }
+        if(role==KeyguardGlassPolicy.CARD)return null
+        if(role!=KeyguardGlassPolicy.TEXT)return native
+        if(!outerGlyph && KeyguardGlyphDraw.owns(view.get()))return null
+        return material.effect
     }
     fun apply(image:Bitmap,matrix:FloatArray,screenW:Int,screenH:Int,strength:Float,corner:Float,zoom:Float=1f) {
         val v=view.get() ?: return
@@ -37,16 +38,26 @@ internal class KeyguardGlassAttachment(view:View,val role:Int,native:RenderEffec
                     if(!outerGlyph && effect!=null && KeyguardGlyphDraw.bind(v,effect))setEffect(v,null)
                     else setEffect(v,compose(originalEffect))
                 }
-                else if(role==KeyguardGlassPolicy.SHORTCUT && KeyguardLayeredShortcut.supported(v)) {
+                else if(role==KeyguardGlassPolicy.CARD) {
+                    if(originalEffect!=null)setEffect(v,null)
+                    if(v.background!==background)v.background=background
+                }
+                else if(role==KeyguardGlassPolicy.SHORTCUT && KeyguardLayeredShortcut.host(v)) {
+                    if(!KeyguardLayeredShortcut.supported(v)) {
+                        KeyguardLayeredShortcut.unbind(v)
+                        return@change
+                    }
+                    val circle=checkNotNull(background)
                     val transform=Matrix();val coords=FloatArray(9)
                     val weakButton=WeakReference(v as ImageView)
-                    check(KeyguardLayeredShortcut.bind(v as ImageView,background!!) { bounds ->
+                    check(KeyguardLayeredShortcut.bind(v as ImageView,circle) { bounds ->
                         val button=weakButton.get() ?: return@bind
                         transform.reset();button.transformMatrixToGlobal(transform)
                         transform.preTranslate(button.paddingLeft.toFloat(),button.paddingTop.toFloat())
                         transform.preConcat(button.imageMatrix)
                         transform.preTranslate(bounds.left.toFloat(),bounds.top.toFloat())
                         transform.getValues(coords)
+                        circle.radius=minOf(bounds.width(),bounds.height())*.5f
                         material.update(image,coords,bounds.width().toFloat(),bounds.height().toFloat(),screenW,screenH,
                             strength,minOf(bounds.width(),bounds.height())*.5f,zoom)
                     }) { "Native shortcut layer hook unavailable" }
@@ -62,11 +73,15 @@ internal class KeyguardGlassAttachment(view:View,val role:Int,native:RenderEffec
         val v=view.get() ?: return
         try {
             change { if(role==KeyguardGlassPolicy.TEXT)setEffect(v,originalEffect)
+                else if(role==KeyguardGlassPolicy.CARD) {
+                    if(v.background===background)v.background=originalBackground
+                    if(originalEffect!=null)setEffect(v,originalEffect)
+                }
                 else if(imageSlot) { if((v as ImageView).drawable===background)v.setImageDrawable(originalImage) }
                 else if(v.background===background)v.background=originalBackground }
         } finally {
             KeyguardGlyphDraw.unbind(v);KeyguardLayeredShortcut.unbind(v)
-            applied=false;background?.restart();material.clearImage()
+            applied=false;material.clearImage()
         }
     }
 }

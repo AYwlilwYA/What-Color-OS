@@ -10,6 +10,7 @@ import android.graphics.Shader
 import android.view.View
 import android.view.View.MeasureSpec
 import com.coloros16.liquidglass.engine.PaintOccupancy
+import com.coloros16.liquidglass.engine.LockHeaderLayout
 import com.coloros16.liquidglass.engine.edit.EditLayoutSolver
 import com.coloros16.liquidglass.engine.edit.LockLayoutSettings
 import com.coloros16.liquidglass.engine.edit.LockWidget
@@ -48,6 +49,14 @@ class LockWidgetLayer(context: Context) : View(context) {
     private var widgets: List<LockWidget> = emptyList()
     private var names: Map<String, String> = emptyMap()
     private var feedsBound = false
+    private var lockFace = false
+    private var boxes = emptyList<PaintOccupancy.Box>()
+    private var header: LockHeaderLayout.Layout? = null
+    private var clockEdge = 0f
+    private var notificationEdge = 0f
+    private var idealBottom = 0f
+    private var gridWidth = 0f
+    private var gridHeight = 0f
 
     private val onFeedChange: () -> Unit = {
         if (isAttachedToWindow) invalidate()
@@ -61,18 +70,26 @@ class LockWidgetLayer(context: Context) : View(context) {
     }
 
     /** 由挂载方写入；空列表即整层不画。 */
-    fun bind(settings: LockLayoutSettings?, nameOf: (String) -> String) {
-        val next = if (settings == null) emptyList() else EditLayoutSolver.enabledWidgets(settings)
-        if (next == widgets) return
+    fun bind(settings: LockLayoutSettings, onLock: Boolean, nameOf: (String) -> String): Boolean {
+        val next = EditLayoutSolver.enabledWidgets(settings)
+        if (next == widgets && lockFace == onLock) return false
+        if (next.map { it.typeId } != widgets.map { it.typeId }) unbindFeeds()
+        lockFace = onLock
+        header = null
+        gridWidth = 0f
         widgets = next
         names = next.associate { it.typeId to nameOf(it.typeId) }
-        bindFeeds()
+        if (widgets.isNotEmpty()) bindFeeds()
         invalidate()
+        return true
     }
 
     fun release() {
         if (widgets.isEmpty() && !feedsBound) return
         widgets = emptyList()
+        header = null
+        boxes = emptyList()
+        gridWidth = 0f
         names = emptyMap()
         unbindFeeds()
         invalidate()
@@ -99,12 +116,16 @@ class LockWidgetLayer(context: Context) : View(context) {
     private fun unbindFeeds() {
         if (!feedsBound) return
         feedsBound = false
-        AodBatteryState.onChange = null
-        AodStepState.onChange = null
-        AodStepState.release()
-        AodMediaState.onChange = null
-        AodMediaState.release()
-        AodInfoFeed.onWeather = null
+        if (AodBatteryState.onChange === onFeedChange) AodBatteryState.onChange = null
+        if (AodStepState.onChange === onFeedChange) {
+            AodStepState.onChange = null
+            AodStepState.release()
+        }
+        if (AodMediaState.onChange === onFeedChange) {
+            AodMediaState.onChange = null
+            AodMediaState.release()
+        }
+        if (AodInfoFeed.onWeather === onFeedChange) AodInfoFeed.onWeather = null
     }
 
     /** 按父容器实尺寸自量：宿主是 ConstraintLayout，无约束的 MATCH_PARENT 子项会量成 0 宽。 */
@@ -115,11 +136,11 @@ class LockWidgetLayer(context: Context) : View(context) {
         setMeasuredDimension(w, h)
     }
 
-    override fun onDraw(canvas: Canvas) {
-        if (widgets.isEmpty()) return
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
+    private fun solveGrid(w: Float, h: Float) {
+        if (w == gridWidth && h == gridHeight) return
+        gridWidth = w
+        gridHeight = h
+        header = null
         val boxes = ArrayList<PaintOccupancy.Box>(widgets.size)
         for (widget in widgets) {
             if (!EditLayoutSolver.widgetRect(widget, w, h, EditLayoutSolver.WIDGET_GRID_TOP, grid, rect)) {
@@ -129,14 +150,38 @@ class LockWidgetLayer(context: Context) : View(context) {
             EditLayoutSolver.clampInto(rect, w, h)
             boxes.add(PaintOccupancy.Box(rect.left, rect.top, rect.width, rect.height))
         }
-        val keep = PaintOccupancy.accept(boxes)
-        if (keep.size < widgets.size) {
-            Lg.i(TAG, "widget overlap: ${widgets.size - keep.size} dropped, kept=${keep.size}")
+        this.boxes = boxes
+    }
+
+    // 布局与绘制复用同一组矩形，时钟优先于小组件。
+    fun arrange(w: Float, h: Float, clockBottom: Float, safeTop: Float): Float {
+        if (!lockFace || widgets.isEmpty()) return clockBottom
+        solveGrid(w, h)
+        if (clockEdge == clockBottom && notificationEdge == safeTop && header != null) return idealBottom
+        clockEdge = clockBottom
+        notificationEdge = safeTop
+        val next = LockHeaderLayout.solve(boxes, w, h, clockBottom, safeTop)
+        idealBottom = if (safeTop > 0f) LockHeaderLayout.solve(boxes, w, h, clockBottom).bottom else next.bottom
+        val old = header
+        header = next
+        if (old == null || old.slots.size != next.slots.size || old.bottom != next.bottom) {
+            Lg.i(TAG, "widget-layout clock=$clockBottom safe=$safeTop bottom=${next.bottom} kept=${next.slots.size}")
+        }
+        invalidate()
+        return idealBottom
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (widgets.isEmpty() || width <= 0 || height <= 0) return
+        val slots = if (lockFace) {
+            header?.slots ?: return
+        } else {
+            solveGrid(width.toFloat(), height.toFloat())
+            PaintOccupancy.accept(boxes).map { LockHeaderLayout.Slot(it, boxes[it]) }
         }
         plate.shader = null
-        for (i in keep) {
+        for ((i, box) in slots) {
             val widget = widgets[i]
-            val box = boxes[i]
             drawRect.set(box.left, box.top, box.right, box.bottom)
             plate.shader = gradientFor(drawRect)
             WidgetPlatePainter.draw(

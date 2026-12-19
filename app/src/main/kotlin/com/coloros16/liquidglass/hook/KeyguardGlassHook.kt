@@ -101,6 +101,7 @@ object KeyguardGlassHook {
         if(mounted || Application.getProcessName()!="com.android.systemui")return
         this.api=api
         KeyguardGlyphDraw.install(api)
+        KeyguardLayeredShortcut.install(api)
         try {
             // Install discovery even when disabled: the next screen-on can discover an already
             // attached plugin after enabling. Disabled consider() returns before any tree scan.
@@ -153,7 +154,7 @@ object KeyguardGlassHook {
                 if(entry!=null && !membershipGranted())entry.restore()
                 if(entry!=null && entry.role!=KeyguardGlassPolicy.TEXT) {
                     entry.originalBackground=background;entry.dirty()
-                    if(entry.applied) {
+                    if(entry.applied && !(entry.role==KeyguardGlassPolicy.SHORTCUT && view!=null && KeyguardLayeredShortcut.host(view))) {
                         val args=chain.getArgs().toTypedArray();args[0]=entry.background;return@intercept chain.proceed(args)
                     }
                 }
@@ -573,27 +574,37 @@ object KeyguardGlassHook {
         }
         consider(view)
     } }
-    /** 小组件玻璃挂面板背景层，但卡片引擎视图自带不透明/磨砂底盖在玻璃上 → 掀掉子树不透明底让玻璃透出，内容图标保留。可还原。 */
+    // 仅在确认面板可替换后移走整面底色，保留小组件前景。
     private fun liftWidgetCardBase(panel:View) {
         if(panel !is ViewGroup || panel.childCount==0)return
-        val saved=ArrayList<Pair<View,Drawable?>>()
+        val candidates=ArrayList<Pair<View,Drawable>>()
         var surface=false
         fun walk(node:View,depth:Int) {
-            if(depth>6)return
-            if(node is android.view.SurfaceView || node is android.view.TextureView) { surface=true;return }
-            if(node!==panel) {
-                node.background?.let { bg ->
-                    if(bg.opacity!=PixelFormat.TRANSPARENT) { saved.add(node to bg);node.background=null }
-                }
+            if(depth>6 || surface)return
+            if(node is SurfaceView || node is TextureView) { surface=true;return }
+            val bg=node.background
+            if(node!==panel && bg!=null && bg.opacity!=PixelFormat.TRANSPARENT &&
+                KeyguardGlassPolicy.widgetBackdrop(node.width,node.height,panel.width,panel.height,
+                    node is ViewGroup,bg is android.graphics.drawable.ColorDrawable || bg is android.graphics.drawable.GradientDrawable,
+                    node is TextView || node is android.widget.ImageView)) {
+                candidates.add(node to bg)
             }
             if(node is ViewGroup)for(i in 0 until node.childCount)walk(node.getChildAt(i),depth+1)
         }
         walk(panel,0)
-        if(surface) { RuntimeDiagnostics.mark("keyguard_card_surface","小组件含 Surface/Texture 子视图，背景玻璃被独立 surface 遮挡：${panel.javaClass.simpleName}");return }
-        if(saved.isNotEmpty()) {
-            liftedCardBases[panel]=saved
-            RuntimeDiagnostics.mark("keyguard_card_base_lifted","掀掉卡片引擎不透明底 ${saved.size} 层让玻璃透出：${panel.javaClass.simpleName}#${resourceId(panel)}")
+        if(surface) {
+            restoreWidgetCardBase(panel)
+            RuntimeDiagnostics.mark("keyguard_card_surface","小组件含独立绘制层，保留原生内容：${panel.javaClass.simpleName}")
+            return
         }
+        if(candidates.isEmpty())return
+        val saved=liftedCardBases.getOrPut(panel) { ArrayList() }
+        for((node,bg) in candidates) {
+            saved.removeAll { it.first===node }
+            saved.add(node to bg)
+            node.background=null
+        }
+        RuntimeDiagnostics.mark("keyguard_card_base_lifted","面板已分离 ${saved.size} 层底色：${panel.javaClass.simpleName}#${resourceId(panel)}")
     }
     private fun restoreWidgetCardBase(panel:View) {
         liftedCardBases.remove(panel)?.forEach { (node,bg) -> if(node.background==null)node.background=bg }
@@ -646,6 +657,7 @@ object KeyguardGlassHook {
     }
     private fun consider(view:View) {
         if(Looper.myLooper()!=Looper.getMainLooper() || entries.containsKey(view) || entries.size>=64 || !view.isAttachedToWindow)return
+        if(view is android.widget.ImageView)com.coloros16.liquidglass.hook.aod.PillPlacementApply.notePluginButton(view)
         preferences();if(!enabled)return
         if(view.javaClass.name.startsWith("com.oplus.keyguard.clock.digital."))installNativeMounts(view)
         if(view.javaClass.name.startsWith("com.oplus.keyguard.clock."))api?.let { installPluginRoutes(it,view.javaClass.classLoader) }
@@ -1015,6 +1027,7 @@ object KeyguardGlassHook {
                 restore();return
             }
             if(!v.isHardwareAccelerated || v.width<=0 || v.height<=0) { restore();return }
+            if(role==KeyguardGlassPolicy.SHORTCUT)KeyguardLayeredShortcut.updateState(v)
             request(v)
             armLiveFrame()
             val image=source ?: run {
@@ -1051,6 +1064,8 @@ object KeyguardGlassHook {
                     RuntimeDiagnostics.mark("keyguard_material","锁屏角色=${role}已挂载GPU材质；真机外观待确认")
                     RuntimeDiagnostics.mark("keyguard_material_$role","${v.javaClass.simpleName}#${resourceId(v)} ${v.width}x${v.height}")
                     if(nativeMounts[v]==true)RuntimeDiagnostics.mark("keyguard_native_mount_applied","主题最终父层已合成玻璃：${v.javaClass.simpleName}#${resourceId(v)} ${v.width}x${v.height}")
+                    if(role==KeyguardGlassPolicy.TEXT || role==KeyguardGlassPolicy.CARD)
+                        RuntimeDiagnostics.mark("keyguard_single_pass_$role","单次壁纸合成 ${v.javaClass.simpleName}#${resourceId(v)} glyphNode=${KeyguardGlyphDraw.owns(v)}")
                     if(role==KeyguardGlassPolicy.TEXT && resourceId(v).contains("digital_time"))
                         RuntimeDiagnostics.update("keyguard_digits","当前数字 GPU 材质已应用：${v.width}x${v.height}")
                     if(com.coloros16.liquidglass.BuildConfig.DEBUG && role==KeyguardGlassPolicy.TEXT && resourceId(v).contains("digital_time"))runCatching {

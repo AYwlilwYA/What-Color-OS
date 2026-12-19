@@ -66,6 +66,7 @@ object ClockAnchorApply {
         reason: String,
         driftWeight: Float = 1f,
         rest: ClockAnchor? = null,
+        originAlpha: Float? = null,
     ) {
         if (anchor == null) {
             logThrottled("apply-null", "锚点为空 state=$state reason=$reason")
@@ -150,7 +151,7 @@ object ClockAnchorApply {
             key,
             Origin(
                 view.translationX, view.translationY, view.scaleX, view.scaleY,
-                view.alpha, view.pivotX, view.pivotY, view.rotation,
+                originAlpha ?: view.alpha, view.pivotX, view.pivotY, view.rotation,
             ),
         )
         view.pivotX = pivotX

@@ -18,7 +18,6 @@ import java.util.WeakHashMap
 /** 主题时钟自带 RT 文本绘制。把原生 onDraw 录制一次到自有节点，再把该节点按玻璃材质提交，
  * 不重建字体、不生成副本、不读回像素；原生效与父层转场继续由系统持有。 */
 internal object KeyguardGlyphDraw {
-    private const val FADE_MS=520f
     /** 各代主题时钟数字视图的类名，绘制入口都靠 drawMethod() 向上找 onDraw。 */
     private val NATIVE=setOf(
         "com.oplus.keyguard.clock.digital.widget.MyCustomizedTextView",
@@ -97,14 +96,6 @@ internal object KeyguardGlyphDraw {
         private var recording=false
         private var retryAt=0L
         var nativeDraws=0;private set
-        private var fadeStart=0L
-        private var faded=false
-        /** 挂载过渡：原字与玻璃同帧交叉淡入淡出。 */
-        private fun progress(elapsed:Float):Float=when {
-            elapsed<=0f -> 0f
-            elapsed>=FADE_MS -> 1f
-            else -> elapsed/FADE_MS
-        }
         fun available()=!recording && effect!=null && SystemClock.uptimeMillis()>=retryAt
         fun block() { retryAt=SystemClock.uptimeMillis()+30_000L }
         fun draw(canvas:Canvas,view:View,native:(Canvas)->Any?):Any? {
@@ -117,32 +108,9 @@ internal object KeyguardGlyphDraw {
             try { nativeDraws++;result=native(raw) }
             finally { try { node.endRecording() } finally { recording=false } }
             try {
-                val submitted=effect
-                if(faded || submitted==null) {
-                    node.setRenderEffect(submitted)
-                    canvas.drawRenderNode(node)
-                } else {
-                    val now=SystemClock.uptimeMillis()
-                    if(fadeStart==0L)fadeStart=now
-                    val elapsed=(now-fadeStart).toFloat()
-                    val glass=progress(elapsed)
-                    if(glass>=1f) {
-                        faded=true;fadeStart=0L
-                        node.setRenderEffect(submitted)
-                        canvas.drawRenderNode(node)
-                    } else {
-                        // 原生字形保持全不透明垫底，玻璃按进度叠在上面：线性交叉淡入，不叠加亮度。
-                        node.setRenderEffect(null)
-                        canvas.drawRenderNode(node)
-                        if(glass>0f) {
-                            node.setRenderEffect(submitted)
-                            val layer=canvas.saveLayerAlpha(null,(glass*255f).toInt().coerceIn(0,255))
-                            canvas.drawRenderNode(node)
-                            canvas.restoreToCount(layer)
-                        }
-                        view.invalidate()
-                    }
-                }
+                // 只提交一次字形节点，原始绘制仅提供透明度轮廓。
+                node.setRenderEffect(effect)
+                canvas.drawRenderNode(node)
             } catch(error:Throwable) {
                 // Keep the already recorded original glyph; never call native onDraw twice.
                 block();node.setRenderEffect(null);canvas.drawRenderNode(node)

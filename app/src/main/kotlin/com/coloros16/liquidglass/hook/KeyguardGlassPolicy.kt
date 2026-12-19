@@ -11,6 +11,11 @@ object KeyguardGlassPolicy {
     /** 小组件内面板：即时卡/空卡的可见面（自带圆角 outline），背景替换与尺寸以它为准。入参小写比较。 */
     fun isWidgetPanel(name:String,id:String)=
         name.lowercase().endsWith(".instantcardview") || name.lowercase().endsWith(".emptycardview") || id.lowercase()=="instant_card"
+    // 只替换覆盖面板的底层，保留图标、文字和局部装饰。
+    fun widgetBackdrop(width:Int,height:Int,panelWidth:Int,panelHeight:Int,container:Boolean,
+                       simpleFill:Boolean,content:Boolean):Boolean =
+        !content && (container || simpleFill) && panelWidth>0 && panelHeight>0 &&
+            width>=panelWidth*.90f && height>=panelHeight*.90f
     @JvmOverloads
     fun role(names:List<String>,id:String,textView:Boolean,background:Boolean,clickable:Boolean,aspect:Float,
         trustedRole:Int=NONE,customGlyph:Boolean=false):Int {

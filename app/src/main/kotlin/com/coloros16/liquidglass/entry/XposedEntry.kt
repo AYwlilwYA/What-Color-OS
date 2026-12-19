@@ -10,6 +10,7 @@ import com.coloros16.liquidglass.hook.DesktopClockAnchorBridge
 import com.coloros16.liquidglass.hook.DesktopClockAnchorHook
 import com.coloros16.liquidglass.hook.LauncherAnimHook
 import com.coloros16.liquidglass.hook.LauncherIconMotionHook
+import com.coloros16.liquidglass.hook.QuickBackHook
 import com.coloros16.liquidglass.hook.ListFoldHook
 import com.coloros16.liquidglass.hook.LauncherHook
 import com.coloros16.liquidglass.hook.LgNativeProbe
@@ -133,6 +134,7 @@ class XposedEntry : XposedModule() {
             Lg.w(TAG, "hot-reload: aod handoff shutdown failed", t)
         }
         try {
+            QuickBackHook.shutdownForHotReload()
             LauncherIconMotionHook.shutdownForHotReload()
         } catch (t: Throwable) {
             Lg.w(TAG, "hot-reload: icon motion shutdown failed", t)
@@ -261,7 +263,10 @@ class XposedEntry : XposedModule() {
                     if (profile.launcherAnimHook) LauncherAnimHook.install(this, classLoader)
                     LauncherTiltHook.install(this, classLoader)
                 }
-                if (profile.launcherMainHook) LauncherIconMotionHook.install(this, classLoader)
+                if (profile.launcherMainHook) {
+                    LauncherIconMotionHook.install(this, classLoader)
+                    installStep("QuickBack") { QuickBackHook.install(this, classLoader) }
+                }
                 DesktopClockAnchorHook.install(this, classLoader)
             }
             // 第三方 App（相册/计算器/侧边栏/速览/搜索/日历/笔记/天气）：A/B 族 + COUI 弹窗 + 背板玻璃，见 AppGlassHook 头注。

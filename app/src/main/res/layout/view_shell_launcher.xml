@@ -14,6 +14,43 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
         <LinearLayout style="@style/ShellGroupHead">
+            <TextView style="@style/ShellGroupTitle" android:text="@string/folder_style_title" />
+            <View style="@style/ShellGroupRule" />
+        </LinearLayout>
+        <com.google.android.material.card.MaterialCardView style="@style/ShellPlate"
+            android:layout_width="match_parent" android:layout_height="wrap_content" app:cardCornerRadius="14dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" android:padding="16dp">
+                <com.coloros16.liquidglass.ui.LgSwitch
+                    android:id="@+id/switchFolderStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/folder_style_enable"
+                    android:textColor="@color/lg_ink_100"
+                    android:textSize="15sp"
+                    android:thumb="@drawable/lg_sw_thumb"
+                    android:track="@drawable/lg_sw_track" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/folder_style_desc"
+                    android:textAppearance="?attr/textAppearanceBodySmall"
+                    android:textColor="?android:attr/textColorSecondary" />
+                <LinearLayout android:id="@+id/rowFolderSize"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp" android:gravity="center_vertical" android:minHeight="48dp"
+                    android:background="?attr/selectableItemBackground">
+                    <TextView android:layout_width="0dp" android:layout_height="wrap_content"
+                        android:layout_weight="1" android:text="@string/folder_style_size"
+                        android:textColor="@color/lg_ink_100" android:textSize="15sp" />
+                    <TextView android:id="@+id/folderSizeValue"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:textColor="@color/lg_blued_ink" android:textSize="15sp" />
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+        <LinearLayout style="@style/ShellGroupHead">
             <TextView style="@style/ShellGroupTitle" android:text="@string/settings_launcher_group_anim" />
             <View style="@style/ShellGroupRule" />
         </LinearLayout>

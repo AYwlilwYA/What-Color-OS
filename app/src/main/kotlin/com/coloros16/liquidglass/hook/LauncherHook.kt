@@ -822,6 +822,7 @@ object LauncherHook {
         mountDrawBlurShader(api, classLoader)
         mountPreviewBackground(api, classLoader)
         mountFolderRoundImageView(api, classLoader)
+        LauncherFolderStyleHook.install(api, classLoader)
         // [doc/spec/66] 桌面 Dock 栏液态玻璃化（借壳：解开系统门控让 Dock 拿到 LayerBlurDrawable，
         // 再补映射交给现有 drawBlurShader 替换链渲染玻璃）
         mountDockGlass(api, classLoader)

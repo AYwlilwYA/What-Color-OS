@@ -210,6 +210,7 @@ class SettingsActivity : AppCompatActivity() {
         // 其他组件：音量条 + 第三方 App（相册/计算器/智能侧边栏）的组件级玻璃开关
         Category("components", R.string.cat_components, R.string.cat_components_desc, R.layout.view_cat_components),
         Category("sidebar", R.string.settings_func_sidebar, R.string.settings_func_sidebar_desc, R.layout.view_cat_sidebar),
+        Category("misc", R.string.settings_func_misc, R.string.settings_func_misc_desc, R.layout.view_cat_misc),
         Category("fun-effects", R.string.settings_func_fun_effects, R.string.settings_func_fun_effects_desc, R.layout.view_cat_fun_effects),
         Category("statusbar", R.string.cat_statusbar, R.string.cat_statusbar_desc, R.layout.view_cat_statusbar),
         Category("notif", R.string.cat_notif, R.string.cat_notif_desc, R.layout.view_cat_notif),
@@ -949,6 +950,11 @@ class SettingsActivity : AppCompatActivity() {
                 R.string.settings_func_fun_effects, R.string.settings_func_fun_effects_desc,
                 "滑动列表 折叠动效 作用域 list fold",
             ),
+            FuncEntry(
+                R.id.funcRowMisc, "cat/misc",
+                R.string.settings_func_misc, R.string.settings_func_misc_desc,
+                "系统修复 返回 退出 应用 动画 后台 最近任务",
+            ),
         )
         val devText = getString(R.string.settings_in_development)
         entries.forEachIndexed { index, entry ->
@@ -977,6 +983,7 @@ class SettingsActivity : AppCompatActivity() {
                     "seedling" -> R.drawable.ic_row_cloud
                     "cat/statusbar" -> R.drawable.ic_row_statusbar
                     "cat/notif" -> R.drawable.ic_row_panel
+                    "cat/misc" -> R.drawable.ic_row_config
                     "cat/fun-effects" -> R.drawable.ic_row_sparkle
                     else -> R.drawable.ic_row_moon
                 },
@@ -1096,6 +1103,8 @@ class SettingsActivity : AppCompatActivity() {
         FuncSub(R.string.settings_clear_all_btn_glass, "deskobj", "最近任务 清除"),
         FuncSub(R.string.settings_edit_toolbar_glass, "deskedit", "整理 完成"),
         FuncSub(R.string.settings_edit_toolbtn_glass, "deskedit", "工具条"),
+        FuncSub(R.string.quick_back_title, "cat/misc", "返回 上一级 退出 最近任务 动画"),
+        FuncSub(R.string.folder_style_title, "launcher", "文件夹 大小 占格 边框 分页"),
         FuncSub(R.string.motion_list_fold, "cat/fun-effects", "滑动列表 折叠 展开 作用域"),
         FuncSub(R.string.motion_icon_orbit, "launcher", "图标 翻页 旋转 聚散"),
         FuncSub(R.string.motion_icon_gravity, "launcher", "图标 重力 物理 摇晃"),
@@ -2492,6 +2501,7 @@ class SettingsActivity : AppCompatActivity() {
             "desktop" -> bindDesktop(view)
             "components" -> bindComponents(view)
             "sidebar" -> bindSidebar(view)
+            "misc" -> bindGlassSwitch(view, R.id.switchQuickBack, Prefs.KEY_QUICK_BACK, false)
             "fun-effects" -> bindGlassSwitch(view, R.id.switchListFold, Prefs.KEY_LIST_FOLD_ENABLE, false)
             "statusbar" -> bindStatusBar(view)
             "notif" -> bindNotif(view)
@@ -4079,10 +4089,64 @@ class SettingsActivity : AppCompatActivity() {
         )
     }
 
-    /** 桌面 Launcher：动画三组 + 参数入口 + 动态倾斜。 */
+    // 同一次保存提交列数与行数。
+    private fun bindFolderSize(view: View) {
+        val value = view.findViewById<TextView>(R.id.folderSizeValue)
+        val prefs = Prefs.read(this)
+        var x = Prefs.readIntCompat(prefs, Prefs.KEY_LAUNCHER_FOLDER_SPAN_X, 4).coerceAtLeast(1)
+        var y = Prefs.readIntCompat(prefs, Prefs.KEY_LAUNCHER_FOLDER_SPAN_Y, 3).coerceAtLeast(1)
+        fun render() { value.text = getString(R.string.folder_style_value, x, y) }
+        render()
+        view.findViewById<View>(R.id.rowFolderSize).setOnClickListener {
+            val box = LinearLayout(this).apply {
+                val inset = (resources.displayMetrics.density * 22).toInt()
+                setPadding(inset, 0, inset, 0)
+                orientation = LinearLayout.HORIZONTAL
+            }
+            fun field(label: Int, initial: Int) = EditText(this).apply {
+                setHint(label)
+                contentDescription = getString(label)
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                setText(initial.toString())
+                setSelectAllOnFocus(true)
+                box.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            val columns = field(R.string.folder_style_columns, x)
+            box.addView(TextView(this).apply { text = " × " })
+            val rows = field(R.string.folder_style_rows, y)
+            val dialog = MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.folder_style_size)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                fun positive(input: EditText): Int? {
+                    val n = input.text.toString().toIntOrNull()?.takeIf { it > 0 }
+                    if (n == null) input.error = getString(R.string.folder_style_invalid)
+                    return n
+                }
+                val w = positive(columns)
+                val h = positive(rows)
+                if (w != null && h != null) {
+                    putConfig(Prefs.KEY_LAUNCHER_FOLDER_SPAN_X) {
+                        it.putInt(Prefs.KEY_LAUNCHER_FOLDER_SPAN_X, w)
+                            .putInt(Prefs.KEY_LAUNCHER_FOLDER_SPAN_Y, h).apply()
+                    }
+                    x = w
+                    y = h
+                    render()
+                    dialog.dismiss()
+                }
+            }
+        }
+    }
+
     private fun bindLauncherPage(view: View) {
         bindAnim(view)
         bindAnimTiltControls(view)
+        bindGlassSwitch(view, R.id.switchFolderStyle, Prefs.KEY_LAUNCHER_FOLDER_STYLE_ENABLE, false)
+        bindFolderSize(view)
         bindGlassSwitch(view, R.id.switchIconOrbit, Prefs.KEY_ICON_ORBIT_ENABLE, false)
         bindGlassSwitch(view, R.id.switchIconGravity, Prefs.KEY_ICON_GRAVITY_ENABLE, false)
     }

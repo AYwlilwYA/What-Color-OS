@@ -217,16 +217,35 @@ internal object RightBackSidebarHook {
 
     private class Indicator(val session: Session, val cycle: Long, val view: View, val image: Bitmap) {
         var submitted = false
+        var firstDraw = -1L
+        var step = -1
+        var current = image
+
+        fun frame(): Bitmap {
+            val now = SystemClock.uptimeMillis()
+            if (firstDraw < 0) firstDraw = now
+            val next = RightBackHold.gridStep(now - firstDraw)
+            if (next == RightBackHold.GRID_STEPS) {
+                current = image
+                return image
+            }
+            if (next != step) {
+                step = next
+                current = grid(image, RightBackHold.gridScale(next))
+            }
+            view.postInvalidateOnAnimation()
+            return current
+        }
     }
     @Volatile private var indicator: Indicator? = null
 
     // 四格沿用返回箭头的画布、矩阵和系统着色。
-    private fun grid(original: Bitmap): Bitmap {
+    private fun grid(original: Bitmap, scale: Float = 1f): Bitmap {
         val result = Bitmap.createBitmap(original.width, original.height, Bitmap.Config.ARGB_8888)
         result.density = original.density
         val canvas = Canvas(result)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.WHITE }
-        val side = minOf(original.width, original.height).toFloat()
+        val side = minOf(original.width, original.height) * scale
         for (row in 0..1) for (col in 0..1) {
             val x = original.width * .5f + (col - .5f) * side * .46f
             val y = original.height * .5f + (row - .5f) * side * .46f
@@ -268,13 +287,13 @@ internal object RightBackSidebarHook {
                     val saved = host.icon.get(view) as? Bitmap ?: return@runCatching null
                     if (saved.isRecycled || saved.width != mark.image.width || saved.height != mark.image.height)
                         return@runCatching null
-                    host.icon.set(view, mark.image)
+                    host.icon.set(view, mark.frame())
                     saved
                 }.getOrNull() else null
                 val result = try {
                     chain.proceed()
                 } finally {
-                    if (original != null && mark != null && host.icon.get(view) === mark.image)
+                    if (original != null && mark != null && host.icon.get(view) === mark.current)
                         host.icon.set(view, original)
                 }
                 if (original != null && mark != null && !mark.submitted) {

@@ -915,7 +915,7 @@ class SettingsActivity : AppCompatActivity() {
             FuncEntry(
                 R.id.funcRowSidebar, "cat/sidebar",
                 R.string.settings_func_sidebar, R.string.settings_func_sidebar_desc,
-                "侧边栏手势 返回手势停留打开侧边栏 左右边缘 左边缘 右边缘 左滑 右滑 向内滑 边缘停留 停留两秒 停留2秒 最近任务 sidebar gesture",
+                "侧边栏手势 返回手势停留打开侧边栏 左右边缘 左边缘 右边缘 左滑 右滑 向内滑 边缘停留 停留半秒 四格 最近任务 固定应用 更多应用 小窗 sidebar gesture",
             ),
             FuncEntry(
                 R.id.funcRowLauncher, "launcher",

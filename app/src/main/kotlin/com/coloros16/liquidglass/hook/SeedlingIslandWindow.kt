@@ -121,6 +121,30 @@ object SeedlingIslandWindow {
         private set
 
     private val scheduler = SeedlingScheduler()
+    private val ownership = com.coloros16.liquidglass.engine.SeedlingNativeOwnership()
+    @Volatile var systemOwnsIsland = false
+        private set
+
+    private fun syncOwnership(current: SeedlingActivity?) {
+        val next = ownership.useNative(current)
+        if (systemOwnsIsland == next) return
+        systemOwnsIsland = next
+        islandView?.let { view ->
+            view.visibility = if (next) View.INVISIBLE else View.VISIBLE
+            if (view.isAttachedToWindow) forceTouchRegionRefresh(view)
+        }
+        SeedlingTakeoverHook.redrawOriginal()
+        Lg.i(TAG, "seedling-island: native owner=$next")
+    }
+
+    internal fun updateOwnership(change: com.coloros16.liquidglass.engine.SeedlingNativeOwnership.() -> Unit) {
+        if (Looper.myLooper() != mainHandler.looper) {
+            mainHandler.post { updateOwnership(change) }
+            return
+        }
+        ownership.change()
+        syncOwnership(activity)
+    }
 
     @Volatile
     private var stackCandidates: List<SeedlingActivity> = emptyList()
@@ -521,6 +545,7 @@ object SeedlingIslandWindow {
                 "status" -> "status:"
                 else -> "demo:"
             }
+            if (sourceTag == "data") ownership.clearTransit()
             val n = scheduler.removeByIdPrefix(prefix)
             logThrottled("island-source-remove", "seedling-island: source=$sourceTag removed n=$n")
         }
@@ -646,7 +671,9 @@ object SeedlingIslandWindow {
             cardWidthPx = params.cardWidthPx(screenW, density)
 
             if (islandView == null) {
-                islandView = IslandView(appCtx)
+                islandView = IslandView(appCtx).apply {
+                    if (systemOwnsIsland) visibility = View.INVISIBLE
+                }
             }
             val v = islandView ?: return
             val newlyAttached = !attached
@@ -803,7 +830,7 @@ object SeedlingIslandWindow {
         // 媒体紧凑态使用更贴边的 pad/gap 与封面宽做前导，锚点必须同口径
         val media = isCompactMediaActivity(activity)
         val anchorGap = if (media) params.mediaGapPx(density) else params.holeGapPx(density)
-        val anchorPad = if (media) params.mediaPadPx(density) else params.padEndPx(density)
+        val anchorPad = if (media) params.mediaPadPx(density) else capsulePainter.anchorPad(activity, params, density)
         val current = activity
         val anchorLead = if (media) {
             (capH - 6f * density).coerceIn(params.capsuleCoverMinPx(density), params.capsuleCoverMaxPx(density))
@@ -986,6 +1013,7 @@ object SeedlingIslandWindow {
 
     /** 岛占据屏幕的目标矩形，供状态栏图标主动避让；取目标值使避让在动画开始即到位。不占位时返回 null。 */
     fun currentStatusBarOccupyRect(): android.graphics.Rect? {
+        if (systemOwnsIsland) return null
         val v = islandView ?: return null
         if (!attached || recallOnlyMode || bodyAlphaSpring.target <= 0.01f || !rectSpringInitialized) return null
         val left = rectSpring.x.target
@@ -1027,6 +1055,7 @@ object SeedlingIslandWindow {
             return
         }
         val previous = activity
+        ownership.remove(id)
         scheduler.remove(id)
         val layout = relayout()
         activity = layout.main
@@ -1181,6 +1210,7 @@ object SeedlingIslandWindow {
             includeRegardlessOfKind = { SeedlingDemoCards.owns(it.id) },
             kindAllowed = { SeedlingTakeoverHook.kindSwitches().allows(it) },
         )
+        syncOwnership(layout.main)
         scheduler.expandedId = if (morphSpring.target > 0.5f) layout.main?.id else null
         stackCandidates = listOfNotNull(layout.main, layout.left, layout.right) + layout.queued
         stackQueuedCount = layout.queued.size
@@ -1468,6 +1498,7 @@ object SeedlingIslandWindow {
 
     /** 计算窗口可触区域：正常态为岛本体与副岛/副卡并集，召回待机态仅暴露挖孔热区。 */
     private fun islandTouchRegion(): android.graphics.Region {
+        if (systemOwnsIsland) return android.graphics.Region()
         val v = islandView ?: return android.graphics.Region()
         if (recallOnlyMode) {
             if (recallArmed && !recallRect.isEmpty) {
@@ -1731,10 +1762,24 @@ object SeedlingIslandWindow {
             }
         }
 
+        private val assetPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        private fun drawAsset(canvas: Canvas, image: android.graphics.Bitmap?, x: Float, y: Float, size: Float, alpha: Int = 255): Boolean {
+            if (image == null || image.isRecycled || size <= 0f) return false
+            val scale = size * .5f / maxOf(image.width, image.height)
+            val dx = image.width * scale
+            val dy = image.height * scale
+            tmpRectF.set(x - dx, y - dy, x + dx, y + dy)
+            assetPaint.alpha = alpha.coerceIn(0, 255)
+            canvas.drawBitmap(image, null, tmpRectF, assetPaint)
+            return true
+        }
+
         private fun drawActivityIcon(
             canvas: Canvas, act: SeedlingActivity,
             cx: Float, cy: Float, size: Float, fallbackColor: Int,
         ) {
+            if (capsulePainter.drawBattery(canvas, act, cx, cy, size)) return
             val nativeIcon = SeedlingDataHook.iconOf(act.id)
             val half = size / 2f
             tmpRectF.set(cx - half, cy - half, cx + half, cy + half)
@@ -2088,6 +2133,9 @@ object SeedlingIslandWindow {
                     alpha = 1f,
                     drawIcon = { x, y, size, tint -> drawActivityIcon(canvas, act, x, y, size, tint) },
                     drawWave = { x, y, r, playing -> drawWaveform(canvas, x, y, r, cachedWaveColors, playing) },
+                    drawTailIcon = { x, y, size ->
+                        drawAsset(canvas, SeedlingDataHook.trailingIconOf(act.id), x, y, size)
+                    },
                 )
                 return
             }
@@ -2429,7 +2477,8 @@ object SeedlingIslandWindow {
                 seekBarRect.setEmpty()
             }
 
-            exp.progress?.let { pr ->
+            val chargeCard = SeedlingCapsuleStyle.isCharging(act)
+            if (!chargeCard) exp.progress?.let { pr ->
                 val barW = barRight - barLeft
                 linePaint.strokeWidth = 4f * d
                 linePaint.color = 0x30FFFFFF
@@ -2446,13 +2495,19 @@ object SeedlingIslandWindow {
                     acc += seg.fraction
                 }
             }
-            if (exp.progress == null) {
+            if (!chargeCard && exp.progress == null) {
                 exp.progressFraction?.let { frac ->
                     linePaint.strokeWidth = 4f * d
-                    linePaint.color = 0x30FFFFFF
-                    canvas.drawLine(barLeft, barY, barRight, barY, linePaint)
-                    linePaint.color = 0xE6FFFFFF.toInt()
-                    canvas.drawLine(barLeft, barY, barLeft + (barRight - barLeft) * frac.coerceIn(0f, 1f), barY, linePaint)
+                    linePaint.color = SeedlingDataHook.progressBackgroundColorOf(act.id) ?: 0x30FFFFFF
+                    val marker = SeedlingDataHook.progressIconOf(act.id)
+                    val inset = if (marker != null) 7f * d else 0f
+                    val start = barLeft + inset
+                    val end = maxOf(start, barRight - inset)
+                    val pos = start + (end - start) * frac.coerceIn(0f, 1f)
+                    canvas.drawLine(start, barY, end, barY, linePaint)
+                    linePaint.color = act.compact.progressColorArgb ?: 0xE6FFFFFF.toInt()
+                    canvas.drawLine(start, barY, pos, barY, linePaint)
+                    drawAsset(canvas, marker, pos, barY, 14f * d)
                 }
             }
 
@@ -2826,6 +2881,8 @@ object SeedlingIslandWindow {
                     strokePaint.color = ((alpha * 0.24f).toInt().coerceIn(0, 255) shl 24) or 0xFFFFFF
                     canvas.drawCircle(x, cy, radius - 0.4f * d, strokePaint)
                 }
+                if (capsulePainter.drawBattery(canvas, entry, x, cy, radius * 1.38f, alpha / 255f)) return
+                if (drawAsset(canvas, SeedlingDataHook.iconOf(entry.id), x, cy, radius * 1.38f, alpha)) return
                 drawSymbol(
                     canvas, entry.compact.leading ?: SeedlingElement.Symbol("INFO"),
                     x, cy, 6f * d, (alpha shl 24) or 0xFFFFFF,

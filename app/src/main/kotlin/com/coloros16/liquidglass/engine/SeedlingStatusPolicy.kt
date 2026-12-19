@@ -43,8 +43,17 @@ object SeedlingStatusPolicy {
     fun headsetLabel(wired: Boolean): String = if (wired) "耳机已连接" else "蓝牙耳机已连接"
 
     /** 充电岛活动（STATUS 低优先，事件驱动；不可展开按钮回传，仅展示）。 */
-    fun chargingActivity(level: Int, plugType: Int, nowElapsedMs: Long): SeedlingActivity {
-        val full = isFull(level, charging = true)
+    @JvmOverloads
+    fun chargingActivity(
+        level: Int, plugType: Int, nowElapsedMs: Long,
+        fast: Boolean = false, full: Boolean = isFull(level, charging = true),
+    ): SeedlingActivity {
+        val title = when {
+            full -> "已充满"
+            fast -> "超级闪充"
+            else -> "充电中"
+        }
+        val percent = if (full) 100 else clampLevel(level)
         return SeedlingActivity(
             id = CHARGING_ID,
             source = SOURCE,
@@ -53,14 +62,13 @@ object SeedlingStatusPolicy {
             updatedAtElapsedMs = nowElapsedMs,
             compact = SeedlingCompact(
                 leading = SeedlingElement.Symbol("BATTERY"),
-                label = chargingLabel(level, full),
+                label = if (full) title else "$title $percent%",
                 contentId = CHARGING_ID,
             ),
             expanded = SeedlingExpanded(
                 template = SeedlingTemplate.STATUS,
-                title = if (full) "已充满" else "充电中",
-                subtitle = chargingSubtitle(level, plugType),
-                progressFraction = clampLevel(level) / 100f,
+                title = title,
+                subtitle = chargingSubtitle(percent, plugType),
             ),
             expandable = false,
             hideWhenSourceForeground = false,

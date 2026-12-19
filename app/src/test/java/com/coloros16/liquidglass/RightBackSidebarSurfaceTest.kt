@@ -7,32 +7,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RightBackSidebarSurfaceTest {
-    @Test fun keepsGestureSideWhenOnlyTheCurrentApplicationIsAvailable() {
-        val left = requireNotNull(SidebarWindowLayout.place(true, 380f, 1, 20, 700, 1f))
-        val right = requireNotNull(SidebarWindowLayout.place(false, 380f, 1, 20, 700, 1f))
+    @Test fun keepsGestureSideAndLeavesRoomForAnAppGrid() {
+        val left = requireNotNull(SidebarWindowLayout.place(true, 380f, 20, 360, 800, 1f))
+        val right = requireNotNull(SidebarWindowLayout.place(false, 380f, 20, 360, 800, 1f))
         assertEquals(Gravity.TOP or Gravity.LEFT, left.gravity)
         assertEquals(Gravity.TOP or Gravity.RIGHT, right.gravity)
-        assertEquals(1, left.count)
-        assertEquals(72, left.height)
         assertEquals(left.copy(gravity = right.gravity), right)
-        assertEquals(324, left.top)
+        assertEquals(72, left.rail)
+        assertEquals(342, left.full)
+        assertEquals(322, left.top)
+        assertEquals(2, left.recentSlots)
     }
 
-    @Test fun keepsOneUsableSlotWhenAnotherTaskDoesNotFit() {
-        val result = requireNotNull(SidebarWindowLayout.place(true, 500f, 2, 20, 88, 1f))
-        assertEquals(1, result.count)
-        assertEquals(8, result.top)
-        assertNull(SidebarWindowLayout.place(false, 500f, 2, 20, 87, 1f))
+    @Test fun smallLandscapeKeepsThePinAreaAndAppGridButton() {
+        val result = requireNotNull(SidebarWindowLayout.place(true, 500f, 20, 480, 220, 1f))
+        assertEquals(1, result.recentSlots)
+        assertEquals(9, result.top)
+        assertTrue(result.height - 14 - 18 - 54 - 54 >= 54)
+        assertNull(SidebarWindowLayout.place(false, 500f, 20, 480, 219, 1f))
     }
 
-    @Test fun clampsToInsetsAndCapsTheNumberOfTasks() {
-        val start = requireNotNull(SidebarWindowLayout.place(true, 0f, 20, 75, 1600, 3f))
-        val end = requireNotNull(SidebarWindowLayout.place(false, 2100f, 20, 75, 1600, 3f))
-        assertEquals(6, start.count)
-        assertEquals(24, start.top)
-        assertEquals(1576, end.top + end.height)
-        assertNull(SidebarWindowLayout.place(true, Float.NaN, 2, 75, 1600, 3f))
-        assertNull(SidebarWindowLayout.place(false, 0f, 0, 75, 1600, 3f))
+    @Test fun clampsToSafeInsetsAndRejectsInvalidBounds() {
+        val start = requireNotNull(SidebarWindowLayout.place(true, 0f, 75, 1080, 1600, 3f))
+        val end = requireNotNull(SidebarWindowLayout.place(false, 2100f, 75, 1080, 1600, 3f))
+        assertEquals(27, start.top)
+        assertEquals(1573, end.top + end.height)
+        assertNull(SidebarWindowLayout.place(true, Float.NaN, 75, 1080, 1600, 3f))
+        assertNull(SidebarWindowLayout.place(false, 0f, 75, 0, 1600, 3f))
     }
 
     @Test fun equalButDistinctTokensCannotConsumeThePreview() {
@@ -57,23 +58,25 @@ class RightBackSidebarSurfaceTest {
         val source = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/RightBackSidebarSurface.kt").readText()
         val preflight = source.substringBefore("    fun expand(token: Any)")
         assertTrue(preflight.contains("left: Boolean): Boolean"))
-        assertTrue(preflight.contains("Tasks(context).current()"))
+        assertTrue(preflight.contains("SidebarApps(context).current()"))
         assertTrue(preflight.contains("pending.store(token,"))
         assertFalse(preflight.contains("loadIcon("))
         assertFalse(preflight.contains("loadLabel("))
         assertFalse(preflight.contains("Bitmap"))
         assertFalse(preflight.contains("wm.addView("))
-        assertTrue(source.substringAfter("private class Panel(").contains("loadIcon("))
+        assertFalse(preflight.contains("apps.all()"))
+        assertFalse(preflight.contains("dialog.show()"))
+        val panel = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/SidebarPanel.kt").readText()
+        assertTrue(panel.contains("apps.icon(app)"))
+        assertTrue(panel.contains("apps.launch(app)"))
     }
 
-    @Test fun releasedPanelExpandsAwayFromTheNearestScreenEdge() {
-        val upper = requireNotNull(SidebarWindowLayout.expandFrom(true, 120f, 5, 20, 800, 1f))
-        assertFalse(upper.reverse)
-        assertEquals(120, 20 + upper.top + 36)
-        val lower = requireNotNull(SidebarWindowLayout.expandFrom(false, 735f, 5, 20, 800, 1f))
-        assertTrue(lower.reverse)
-        assertEquals(735, 20 + lower.top + lower.height - 36)
-        assertEquals(Gravity.TOP or Gravity.RIGHT, lower.gravity)
-        assertTrue(lower.top >= 8 && lower.top + lower.height <= 792)
+    @Test fun blurAndTintAreConfinedToTheSmallPanel() {
+        val panel = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/SidebarPanel.kt").readText()
+        assertTrue(panel.contains("window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND or WindowManager.LayoutParams.FLAG_BLUR_BEHIND)"))
+        assertTrue(panel.contains("window.setBackgroundBlurRadius("))
+        assertFalse(panel.contains("setBlurBehindRadius("))
+        assertTrue(panel.contains("window.decorView.clipToOutline = true"))
+        assertTrue(panel.contains("io.shutdownNow()"))
     }
 }

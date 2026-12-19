@@ -12,15 +12,15 @@ class IosNotificationMotionTest {
         assertFalse(Motion.frame(1f, 0, 0f, true).visible)
     }
 
-    @Test fun buttonsThenCardsThenWallpaperAndClock() {
+    @Test fun buttonsThenCardsThenClockBeforeWallpaper() {
         fun frame(t: Float) = Motion.frame(t, 0, 0f, false)
         assertTrue(frame(0.1f).buttons > frame(0.1f).notifications)
         assertEquals(0f, frame(0.45f).wallpaper, 0f)
         assertEquals(1f, frame(0.45f).notifications, 0f)
-        assertTrue(frame(0.72f).wallpaper > frame(0.72f).clock)
+        assertTrue(frame(0.9f).clock > frame(0.9f).wallpaper)
         assertFalse(frame(0.95f).interactive)
         val full = frame(1f)
-        assertTrue(full.interactive)
+        assertFalse(full.interactive)
         assertEquals(0f, full.offset, 0f)
         assertEquals(1f, full.clock, 0f)
         assertEquals(full, frame(1.4f))
@@ -39,11 +39,55 @@ class IosNotificationMotionTest {
             last = y
             if (i in 20..65) {
                 assertEquals(0f, f.wallpaper, 0f)
-                assertEquals(1f, f.rim, 0f)
+                assertEquals(1f, f.glass, 0f)
                 assertEquals(1f, f.buttons, 0f)
             }
         }
-        assertEquals(0f, Motion.frame(1f, 0, 0f, false).rim, 0f)
+        assertEquals(1f, Motion.frame(1f, 0, 0f, false).glass, 0f)
+    }
+
+    @Test fun heldAtBottomKeepsTheGlassUntilRelease() {
+        val settle = Motion.Settle()
+        val bottom = Motion.frame(1f, 0, 0f, false)
+        for (ms in 0L..3000L step 20L) {
+            val held = settle.resolve(bottom, true, false, ms)
+            assertEquals(0f, held.wallpaper, 0f)
+            assertEquals(1f, held.glass, 0f)
+            assertFalse(held.interactive)
+            assertFalse(settle.animating)
+        }
+        val released = settle.resolve(bottom, false, false, 3100L)
+        assertEquals(0f, released.wallpaper, 0f)
+        assertTrue(settle.animating)
+        assertEquals(.5f, settle.resolve(bottom, false, false, 3175L).wallpaper, .001f)
+        val full = settle.resolve(bottom, false, false, 3250L)
+        assertEquals(1f, full.wallpaper, 0f)
+        assertEquals(0f, full.glass, 0f)
+        assertTrue(full.interactive)
+        assertFalse(settle.animating)
+    }
+
+    @Test fun flingAndCancellationNeverShowWallpaperOnTheWayDown() {
+        val settle = Motion.Settle()
+        for (i in 1..99) {
+            val f = Motion.frame(i / 100f, 0, 0f, false)
+            assertEquals(0f, settle.resolve(f, false, false, i * 20L).wallpaper, 0f)
+        }
+        val end = Motion.frame(1f, 0, 0f, false)
+        for (i in 100..120) assertEquals(0f, settle.resolve(end, false, true, i * 20L).wallpaper, 0f)
+        assertFalse(settle.animating)
+    }
+
+    @Test fun reversingTheLastBeatDoesNotFlash() {
+        val settle = Motion.Settle()
+        val end = Motion.frame(1f, 0, 0f, false)
+        val pulling = Motion.frame(.92f, 0, 0f, false)
+        settle.resolve(end, false, false, 0L)
+        val interrupted = settle.resolve(pulling, true, false, 75L)
+        assertEquals(.5f, interrupted.wallpaper, .001f)
+        assertEquals(.25f, settle.resolve(pulling, true, false, 120L).wallpaper, .001f)
+        assertEquals(0f, settle.resolve(pulling, true, false, 165L).wallpaper, 0f)
+        assertFalse(settle.animating)
     }
 
     @Test fun reservesSeparateRowsForControlsAndMedia() {

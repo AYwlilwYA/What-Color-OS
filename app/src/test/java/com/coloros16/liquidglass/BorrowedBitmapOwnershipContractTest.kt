@@ -87,12 +87,21 @@ class BorrowedBitmapOwnershipContractTest {
 
     @Test
     fun pluginIconCacheHoldsOwningCopy() {
-        val text = src("SeedlingDataHook.kt")
-        val puts = text.indexOf("icons.put(")
-        assertTrue("图标缓存写入必须在", puts >= 0)
-        val around = text.substring(maxOf(0, puts - 700), minOf(text.length, puts + 200))
-        assertTrue("图标缓存必须先复制", around.contains("icon.copy(android.graphics.Bitmap.Config.ARGB_8888, false)"))
-        assertTrue("只能写入自有副本", around.contains("icons.put(id, owned)"))
-        assertFalse("不得缓存借来的图标", around.contains("icons.put(id, icon)"))
+        assertTrue(src("SeedlingDataHook.kt").contains("SeedlingIconAssets.update("))
+        val text = src("SeedlingIconAssets.kt")
+        val update = block(text, "    fun update(", 1400)
+        assertTrue(update.contains("image(null, icon, previous?.left)"))
+        assertTrue(update.contains("image(left, compact.left, previous?.left)"))
+        assertTrue(update.contains("image(right, compact.right, previous?.right)"))
+        assertTrue(update.contains("cache.put(id, assets)"))
+        val image = block(text, "private fun image(", 900)
+        assertTrue(image.contains("bitmap.isRecycled"))
+        assertTrue(image.contains("return cached(previous, source) { copy(bitmap) }"))
+        val own = block(text, "private fun copy(bitmap:", 1100)
+        assertTrue(own.contains("return bitmap.copy(Bitmap.Config.ARGB_8888, false)"))
+        assertTrue(own.contains("return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)"))
+        assertTrue(own.contains("Canvas(it).drawBitmap(source,"))
+        assertFalse(own.contains("return bitmap\n"))
+        assertFalse(text.contains(".recycle("))
     }
 }

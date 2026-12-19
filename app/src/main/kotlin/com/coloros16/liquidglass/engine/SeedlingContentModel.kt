@@ -202,8 +202,16 @@ class SeedlingScheduler {
             compareByDescending<SeedlingActivity> { score(it, nowElapsedMs, staleMs) }
                 .thenByDescending { it.updatedAtElapsedMs },
         )
-        val selectedIndex = candidates.indexOfFirst { it.id == (expandedId ?: compactSelectedId) }
-        val ordered = if (selectedIndex > 0) candidates.drop(selectedIndex) + candidates.take(selectedIndex) else candidates
+        // 同一充电状态只留一张，优先展示系统提供的活动。
+        val charge = candidates.firstOrNull {
+            it.id.startsWith("seedling:") && SeedlingCapsuleStyle.isCharging(it)
+        } ?: candidates.firstOrNull { it.id == SeedlingStatusPolicy.CHARGING_ID }
+        val visible = if (charge == null) candidates else candidates.filter {
+            it === charge || !(it.id == SeedlingStatusPolicy.CHARGING_ID ||
+                (it.id.startsWith("seedling:") || it.id.startsWith("notif:")) && SeedlingCapsuleStyle.isCharging(it))
+        }
+        val selectedIndex = visible.indexOfFirst { it.id == (expandedId ?: compactSelectedId) }
+        val ordered = if (selectedIndex > 0) visible.drop(selectedIndex) + visible.take(selectedIndex) else visible
         val main = ordered.firstOrNull()
         val rest = ordered.drop(1)
         return SeedlingLayout(

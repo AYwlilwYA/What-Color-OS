@@ -167,6 +167,8 @@ object IosNotificationCenterHook {
             handles.add { hook.unhook() }
         }.onFailure { Lg.w(TAG, "depth unavailable ${it.javaClass.simpleName}") }
         val panel = type("shade.NotificationPanelViewController")
+        val tracking = panel.getMethod("isTracking")
+        var collapsing = false
         val view = panel.getDeclaredField("mView").apply { isAccessible = true }
         val state = panel.getDeclaredField("mBarState").apply { isAccessible = true }
         val fraction = panel.getDeclaredField("mExpandedFraction").apply { isAccessible = true }
@@ -200,6 +202,7 @@ object IosNotificationCenterHook {
             if (!frame.visible || host == null || !host.isAttachedToWindow || host.width >= host.height) {
                 if (value <= 0.001f) {
                     lastBlock = ""
+                    collapsing = false
                     release()
                 } else blocked(when {
                     barState != 0 -> "bar=$barState"
@@ -225,7 +228,9 @@ object IosNotificationCenterHook {
                 created.open()
                 Lg.i(TAG, "opened ${host.width}x${host.height} stack=${stack.width}x${stack.height}")
             }
-            scene?.applyFrame(frame)
+            val held = tracking.invoke(owner) == true
+            if (held) collapsing = false
+            scene?.update(frame, held, collapsing)
         }
         val bar = type("statusbar.StatusBarStateControllerImpl")
         val current = bar.getMethod("getState")
@@ -252,6 +257,23 @@ object IosNotificationCenterHook {
                 else if (wasOpen) controller.get()?.let { render?.invoke(it) }
             }
         }.onFailure { Lg.i(TAG, "separate controls unavailable ${it.javaClass.simpleName}") }
+        // 到底松手可能不再触发高度回调。
+        val stopped = panel.getMethod("onTrackingStopped", String::class.java, java.lang.Boolean.TYPE)
+        val stopHook = api.hook(stopped).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+            .intercept { chain ->
+                val result = chain.proceed()
+                val owner = chain.thisObject
+                if (active && owner != null && owner === controller.get() && scene != null &&
+                    Looper.myLooper() == Looper.getMainLooper()) {
+                    collapsing = chain.getArg(1) == false
+                    runCatching { render?.invoke(owner) }.onFailure {
+                        release()
+                        Lg.w(TAG, "settle failed ${it.javaClass.simpleName}")
+                    }
+                }
+                result
+            }
+        handles.add { stopHook.unhook() }
         after(height) { owner, _ ->
             if (controller.get() !== owner) controller = WeakReference(owner)
             render?.invoke(owner)

@@ -162,6 +162,7 @@ object SeedlingStatusBarAvoid {
 
     /** 岛几何目标变化或候选池变化时主动推一次；无实例时记录原因（等原生事件补位）。 */
     fun pushOccupy() {
+        if (SeedlingIslandWindow.systemOwnsIsland) return
         if (!mounted) return logSkip("not-mounted")
         if (!SeedlingTakeoverHook.takeoverEnabled()) return logSkip("takeover-off")
         val d = dispatcher ?: return logSkip("no-dispatcher")

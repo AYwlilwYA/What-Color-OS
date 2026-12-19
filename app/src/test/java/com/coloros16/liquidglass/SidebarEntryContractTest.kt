@@ -41,20 +41,20 @@ class SidebarEntryContractTest {
             text.attributes.getNamedItem("name").nodeValue to text.textContent
         }
         val keywords = labels.getValue("settings_func_sidebar") + labels.getValue("settings_func_sidebar_desc") + entry
-        for (query in listOf("侧边栏", "左边缘", "右边缘", "返回手势", "返回箭头", "停留两秒", "最近任务")) {
+        for (query in listOf("侧边栏", "左边缘", "右边缘", "返回手势", "返回箭头", "停留半秒", "最近任务")) {
             assertTrue(query, keywords.contains(query))
         }
         val instructions = labels.getValue("settings_right_back_sidebar_desc")
         assertTrue(instructions.contains("左边缘或右边缘"))
         assertTrue(labels.getValue("settings_func_sidebar_desc").contains("变成四格后松手"))
         val slide = instructions.indexOf("再往里拉一段")
-        val hold = instructions.indexOf("停留 2 秒")
+        val hold = instructions.indexOf("停留半秒")
         val icon = instructions.indexOf("四个小方块")
         val release = instructions.indexOf("松手打开侧边栏")
         assertTrue(slide >= 0 && slide < hold && hold < icon && icon < release)
         val retract = instructions.indexOf("往回滑可恢复箭头")
         val retry = instructions.indexOf("再向内滑一段")
-        val secondHold = instructions.lastIndexOf("停留 2 秒")
+        val secondHold = instructions.lastIndexOf("停留半秒")
         assertTrue(retract > release && instructions.indexOf("手指不松开") in (retract + 1) until retry)
         assertTrue(retry < secondHold && secondHold < instructions.indexOf("四格才会再次出现"))
     }

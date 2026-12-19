@@ -58,7 +58,7 @@
     <string name="settings_func_panel">下拉中心</string>
     <string name="settings_func_panel_desc">通知中心时钟 · 控制中心 · 音量面板</string>
     <string name="settings_func_sidebar">侧边栏</string>
-    <string name="settings_func_sidebar_desc">左右任一侧滑出返回箭头，停留 2 秒，变成四格后松手</string>
+    <string name="settings_func_sidebar_desc">左右任一侧滑出返回箭头，停留半秒，变成四格后松手</string>
     <string name="settings_func_launcher">桌面 Launcher</string>
     <string name="settings_func_launcher_desc">图标旋转聚散 · 重力图标 · 列表折叠 · 应用动画</string>
     <string name="settings_func_seedling">流体云</string>
@@ -522,7 +522,7 @@
     <string name="settings_calculator_glass">计算器</string>
     <string name="settings_calculator_glass_desc">对话框与弹出菜单背景接管</string>
     <string name="settings_right_back_sidebar">用返回手势打开侧边栏</string>
-    <string name="settings_right_back_sidebar_desc">从左边缘或右边缘向内滑出返回箭头，再往里拉一段，停留 2 秒。箭头变成四个小方块后，松手打开侧边栏。\n往回滑可恢复箭头。手指不松开，需再向内滑一段并停留 2 秒，四格才会再次出现。</string>
+    <string name="settings_right_back_sidebar_desc">从左边缘或右边缘向内滑出返回箭头，再往里拉一段，停留半秒。箭头变成四个小方块后，松手打开侧边栏。\n往回滑可恢复箭头。手指不松开，需再向内滑一段并停留半秒，四格才会再次出现。</string>
     <string name="settings_smart_sidebar_glass">智能侧边栏</string>
     <string name="settings_smart_sidebar_glass_desc">面板与卡片背景接管</string>
     <string name="settings_calendar_glass">日历</string>

@@ -250,7 +250,8 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         ) {
             val lead = capsulePainter.leadingWidth(primary, SystemClock.elapsedRealtime(), layoutParams, density)
             val anchor = SeedlingCutoutGeometry.capsuleLeft(
-                previewHole(), width.toFloat(), w, layoutParams.holeGapPx(density), layoutParams.padEndPx(density), lead,
+                previewHole(), width.toFloat(), w, layoutParams.holeGapPx(density),
+                capsulePainter.anchorPad(primary, layoutParams, density), lead,
             )
             val reserve = if (orderedPool().size > 1) 32f * density else 0f
             SeedlingCutoutGeometry.compactGroupLeft(anchor, width.toFloat(), w, reserve, 0f)
@@ -720,8 +721,12 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val exp = act.expanded
         val pad = 16f * d
         val iconSize = 42f * d
-        val iconRect = RectF(bounds.left + pad, bounds.top + pad, bounds.left + pad + iconSize, bounds.top + pad + iconSize)
-        drawActivityBadgeSquare(canvas, act, iconRect, 12f * d, alpha)
+        val charging = SeedlingCapsuleStyle.isCharging(act)
+        val iconY = if (charging && exp.actions.isEmpty()) bounds.centerY() - iconSize / 2f else bounds.top + pad
+        val iconRect = RectF(bounds.left + pad, iconY, bounds.left + pad + iconSize, iconY + iconSize)
+        if (!charging || !capsulePainter.drawBattery(canvas, act, iconRect.centerX(), iconRect.centerY(), iconSize, alpha)) {
+            drawActivityBadgeSquare(canvas, act, iconRect, 12f * d, alpha)
+        }
 
         val textLeft = iconRect.right + 12f * d
         val textAvail = (bounds.right - pad - textLeft).coerceAtLeast(40f * d)
@@ -742,7 +747,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         canvas.drawText(sub, 0, sub.length, textLeft, iconRect.top + 36f * d, subPaint)
 
         // 进度条（外卖/导航等）
-        val progFrac = exp.progress?.fraction ?: exp.progressFraction
+        val progFrac = if (charging) null else (exp.progress?.fraction ?: exp.progressFraction)
         if (progFrac != null) {
             val barY = bounds.bottom - 20f * d
             val barL = bounds.left + pad
@@ -890,6 +895,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
 
     /** 绘制活动对应的简洁矢量图标。 */
     private fun drawActivityIcon(canvas: Canvas, act: SeedlingActivity, cx: Float, cy: Float, r: Float, alpha: Float) {
+        if (capsulePainter.drawBattery(canvas, act, cx, cy, r * 2f, alpha)) return
         val color = withAlpha(Color.WHITE, alpha)
         when (act.kind) {
             SeedlingKind.MEDIA -> drawMusicNoteGlyph(canvas, cx, cy, r, color)
@@ -1015,7 +1021,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
     }
 
     /** 根据活动类型返回强调色。 */
-    private fun accentColorOf(act: SeedlingActivity?): Int = when (act?.kind) {
+    private fun accentColorOf(act: SeedlingActivity?): Int = act?.let(SeedlingCapsuleStyle::chargingColor) ?: when (act?.kind) {
         SeedlingKind.MEDIA -> 0xFF7A8CFF.toInt()
         SeedlingKind.CALL -> 0xFF2EC973.toInt()
         SeedlingKind.TIMER -> 0xFFFF9F2E.toInt()
@@ -1026,7 +1032,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         else -> 0xFF7E8FA8.toInt()
     }
 
-    private fun accentTextColorOf(act: SeedlingActivity): Int = when (act.kind) {
+    private fun accentTextColorOf(act: SeedlingActivity): Int = SeedlingCapsuleStyle.chargingColor(act) ?: when (act.kind) {
         SeedlingKind.TIMER -> 0xFFFFB85C.toInt()
         SeedlingKind.RECORDING -> 0xFFFF7A7A.toInt()
         SeedlingKind.CALL, SeedlingKind.STATUS -> 0xFF69E69B.toInt()

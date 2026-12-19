@@ -24,14 +24,19 @@ def sample(offset, blend, kind=1):
     for name in ("appImageMap", "wallImageMap"):
         builder.setUniform(name, skia.V3(1, 0, 0))
     builder.setUniform("movement", skia.V3(offset, blend, 1))
-    builder.setUniform("box", skia.V4(100, 120, 90, 30))
+    builder.setUniform("box", skia.V4(100, 80, 100, 80) if kind == 2 else skia.V4(100, 120, 90, 30))
     builder.setUniform("lens", skia.V2(20, kind))
     surface = skia.Surface(200, 160)
     canvas = surface.getCanvas()
     canvas.clear(skia.ColorTRANSPARENT)
-    canvas.drawRoundRect(skia.Rect.MakeXYWH(10, 90, 180, 60), 20, 20,
-                         skia.Paint(Shader=builder.makeShader()))
+    paint = skia.Paint(Shader=builder.makeShader())
+    if kind == 2:
+        canvas.drawRect(skia.Rect.MakeWH(200, 160), paint)
+    else:
+        canvas.drawRoundRect(skia.Rect.MakeXYWH(10, 90, 180, 60), 20, 20, paint)
     pixels = surface.makeImageSnapshot().toarray(colorType=skia.ColorType.kRGBA_8888_ColorType)
+    if kind == 2:
+        return pixels
     return tuple(map(int, pixels[120, 100])), tuple(map(int, pixels[149, 100])), int(pixels[80, 100, 3])
 
 
@@ -46,9 +51,17 @@ def check():
         assert all(x[2] == 0 for x in (start, moved, half, wall))
         assert sample(-90, 0, kind) == start
         print("kind", kind, "centers", start[0], moved[0], half[0], wall[0])
-    rim = sample(-30, 0, 2)
-    assert rim[0][3] == 0 and rim[1][3] > 0 and rim[2] == 0
-    print("PASS", skia.__version__, "rim", rim)
+    first = sample(-90, 0, 2)
+    second = sample(-30, 0, 2)
+    for pixels in (first, second):
+        assert pixels[:, :, 3].min() > 0
+        assert pixels[100, 1, 3] > pixels[100, 100, 3]
+        assert pixels[30, 100, 2] > pixels[30, 100, 0]
+        assert pixels[145, 100, 2] < pixels[145, 100, 0]
+    assert first[70, 100, 3] > second[70, 100, 3]
+    assert first[130, 100, 3] < second[130, 100, 3]
+    assert (sample(-90, 0, 2) == first).all()
+    print("PASS", skia.__version__, "sheet alpha", first[:, :, 3].min(), first[:, :, 3].max())
 
 
 if __name__ == "__main__":

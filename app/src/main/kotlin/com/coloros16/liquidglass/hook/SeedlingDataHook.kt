@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.hook
 
+import android.graphics.Bitmap
 import android.os.SystemClock
 import com.coloros16.liquidglass.engine.SeedlingActivity
 import com.coloros16.liquidglass.engine.SeedlingCodeExtractor
@@ -23,21 +24,40 @@ object SeedlingDataHook {
     private const val TAG = "LiquidGlass"
 
     private const val CLASS_UI_DATA = "com.oplus.seedling.sdk.seedling.SeedlingUIData"
-    private val icons = android.util.LruCache<String, android.graphics.Bitmap>(12)
     private val emptyLogAt = android.util.LruCache<String, Long>(32)
 
-    fun iconOf(activityId: String): android.graphics.Bitmap? = icons.get(activityId)?.takeUnless { it.isRecycled }
+    fun iconOf(activityId: String): Bitmap? =
+        SeedlingIconAssets.get(activityId)?.left?.bitmap?.takeUnless { it.isRecycled }
 
-    /** 数据入口档：管理器类 / 载体类 / 方法名 / key 字段 / pkg 字段。 */
+    fun trailingIconOf(activityId: String): Bitmap? =
+        SeedlingIconAssets.get(activityId)?.right?.bitmap?.takeUnless { it.isRecycled }
+
+    fun progressIconOf(activityId: String): Bitmap? =
+        SeedlingIconAssets.get(activityId)?.progress?.bitmap?.takeUnless { it.isRecycled }
+
+    fun progressBackgroundColorOf(activityId: String): Int? = SeedlingIconAssets.get(activityId)?.track
+
+    fun releaseAssets(activityId: String) {
+        SeedlingIconAssets.release(activityId)
+        emptyLogAt.remove(activityId)
+    }
+
+    fun clearAssets() {
+        SeedlingIconAssets.clear()
+        emptyLogAt.evictAll()
+    }
+
+    // 按插件入口选取业务键、包名和状态栏视图提供者。
     private enum class DataPath(
         val mgr: String,
         val info: String,
         val method: String,
         val keyField: String,
-        val pkgField: String,
+        val pkgField: String?,
+        val providerField: String,
     ) {
-        C16("z3.h0", "z3.w", "e", "A", "G"),
-        C15("i4.t", "i4.o", "f", "x", "x"),
+        C16("z3.h0", "z3.w", "e", "A", "G", "D"),
+        C15("i4.t", "i4.o", "f", "x", null, "f"),
     }
 
     @Volatile
@@ -45,6 +65,7 @@ object SeedlingDataHook {
 
     @Volatile
     private var activePath: DataPath? = null
+    internal val connected: Boolean get() = activePath != null
 
     @Volatile
     var onActivity: ((SeedlingActivity?, String) -> Unit)? = null
@@ -112,10 +133,18 @@ object SeedlingDataHook {
         null
     }
 
+    private fun statusProvider(info: Any, path: DataPath): Any? = runCatching {
+        val status = when (path) {
+            DataPath.C15 -> info.javaClass.name == "i4.x"
+            DataPath.C16 -> (info.javaClass.getField("e").get(info) as? Enum<*>)?.name == "ENTRY_STATUS_BAR"
+        }
+        if (status) info.javaClass.getField(path.providerField).get(info) else null
+    }.getOrNull()
+
     private fun progressCell(remote: Any?): Any? {
         if (remote == null) return null
         val map = readGetter(remote, "getProgressDataMap") as? Map<*, *> ?: return null
-        return map["progress"] ?: map.values.singleOrNull()
+        return map["progress"] ?: map["t_progress"] ?: map.values.singleOrNull()
     }
 
     private fun progressFraction(progress: Any?): Float? {
@@ -149,11 +178,13 @@ object SeedlingDataHook {
     private fun onData(info: Any, data: Any, path: DataPath) {
         // key/pkg 字段名两档可能漂移：先按档取，回落扫 info 的 String 字段 + UIData.dataSourcePkgName
         val key = str(info, path.keyField) ?: firstStringField(info) ?: return
+        val provider = statusProvider(info, path)
         val pkg = (readGetter(data, "getDataSourcePkgName") as? String)?.takeIf { it.isNotBlank() }
             ?: str(data, "dataSourcePkgName")?.takeIf { it.isNotBlank() }
-            ?: str(info, path.pkgField)?.takeIf { it.isNotBlank() }
+            ?: (provider?.let { readGetter(it, "getBusinessPkgName") } as? String)?.takeIf { it.isNotBlank() }
+            ?: path.pkgField?.let { str(info, it) }?.takeIf { it.isNotBlank() }
             ?: "unknown"
-        val remote = readGetter(data, "getRemoteViewUIData")
+        val remote = if (path == DataPath.C16) readGetter(data, "getRemoteViewUIData") else null
         val textMap = remote?.let { readGetter(it, "getTextDataMap") as? Map<*, *> }
         val primary = templateText(textMap, "title")
         val secondary = templateText(textMap, "content")
@@ -171,8 +202,8 @@ object SeedlingDataHook {
         if (!shouldShow) {
             Lg.i(TAG, "seedling-data: shouldShow=false key=$key")
             val id = "seedling:$key"
+            releaseAssets(id)
             onRemove?.invoke(id)
-            icons.remove(id)
             return
         }
         val kind0 = kindOf(pkg, category)
@@ -182,15 +213,26 @@ object SeedlingDataHook {
             "验证码 $code"
         } else if (des.isNotEmpty() && title.isNotEmpty()) "$title · $des" else title.ifEmpty { des }
         val id = "seedling:$key"
-        val icon = readGetter(data, "getIcon") as? android.graphics.Bitmap
         val cell = progressCell(remote)
-        val progress = progressFraction(cell)
+        val images = SeedlingIconPolicy.imageCells(remote?.let { readGetter(it, "getImageDataMap") as? Map<*, *> })
+        val assets = SeedlingIconAssets.update(
+            id, provider, readGetter(data, "getIcon") as? Bitmap,
+            images.left?.let { readGetter(it, "getData") as? ByteArray },
+            images.right?.let { readGetter(it, "getData") as? ByteArray },
+            cell?.let { readGetter(it, "getProgressIcon") as? ByteArray },
+            templateColor(cell, "getProgressBackgroundColor"),
+        )
+        val icon = assets.left?.bitmap
+        val nativeTrailing = assets.right?.bitmap != null
+        val progress = progressFraction(cell) ?: assets.fraction
         val split = primary != null && secondary != null && primary != secondary &&
             (kind == SeedlingKind.UNKNOWN || kind == SeedlingKind.LIVE_UPDATE || kind == SeedlingKind.STATUS)
         val compactLabel = if (split) "$primary · $secondary" else label
+        SeedlingIslandWindow.updateOwnership { update(id, category, compactLabel) }
         val directOpen = label.isBlank() && progress == null &&
             com.coloros16.liquidglass.engine.SeedlingOpenSourcePolicy.launchablePackage(pkg)
-        if (label.isBlank() && (icon == null || icon.isRecycled) && progress == null) {
+        if (label.isBlank() && icon == null && !nativeTrailing && progress == null) {
+            SeedlingIconAssets.release(id)
             val now = SystemClock.uptimeMillis()
             val previous = emptyLogAt.get(id)
             if (previous == null || now - previous >= 5_000L) {
@@ -198,16 +240,6 @@ object SeedlingDataHook {
                 Lg.i(TAG, "seedling-data: empty payload id=$id pkg=$pkg")
             }
             return
-        }
-        if (icon != null && !icon.isRecycled && icon.config != android.graphics.Bitmap.Config.HARDWARE) {
-            // 插件借出的图标会被上游回收，缓存自有副本（同 SeedlingMediaSource 封面）
-            val owned = try {
-                icon.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-            } catch (t: Throwable) {
-                Lg.w(TAG, "seedling-data: icon copy failed ${t.javaClass.simpleName}")
-                null
-            }
-            if (owned != null) icons.put(id, owned) else icons.remove(id)
         }
         val activity = SeedlingActivity(
             id = id,
@@ -223,6 +255,7 @@ object SeedlingDataHook {
                 label = compactLabel,
                 trailing = when {
                     split -> SeedlingElement.Text(secondary.orEmpty())
+                    nativeTrailing -> SeedlingElement.Symbol("NATIVE_ICON")
                     directOpen -> SeedlingElement.Symbol("ARROW")
                     else -> null
                 },
@@ -242,7 +275,7 @@ object SeedlingDataHook {
                 milestone = milestone || remindLevel >= 11,
             ),
         )
-        Lg.i(TAG, "seedling-data: kind=$kind split=$split direct=$directOpen milestone=$milestone remind=$remindLevel icon=${icon != null} progress=${progress != null} code=${code != null}")
+        Lg.i(TAG, "seedling-data: kind=$kind split=$split direct=$directOpen milestone=$milestone remind=$remindLevel icon=${icon != null} rightIcon=$nativeTrailing progressIcon=${assets.progress?.bitmap != null} progress=${progress != null} code=${code != null}")
         onActivity?.invoke(activity, "data")
     }
 

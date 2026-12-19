@@ -12,7 +12,7 @@ object IosNotificationMotion {
         val buttons: Float,
         val notifications: Float,
         val interactive: Boolean,
-        val rim: Float,
+        val glass: Float,
     )
 
     private val hidden = Frame(false, -1f, 0f, 0f, 0f, 0f, false, 0f)
@@ -22,8 +22,51 @@ object IosNotificationMotion {
             qs > 0.001f || fraction <= 0.001f) return hidden
         val t = fraction.coerceAtMost(1f)
         val buttons = smooth(t, .015f, .085f)
-        return Frame(true, t - 1f, smooth(t, .68f, .985f), smooth(t, .76f, .98f),
-            buttons, smooth(t, .08f, .25f), t >= .995f, buttons * (1f - smooth(t, .85f, .995f)))
+        return Frame(true, t - 1f, 0f, smooth(t, .76f, .98f),
+            buttons, smooth(t, .08f, .25f), false, smooth(t, 0f, .07f))
+    }
+
+    // 手指松开且面板落位后才开始壁纸过渡。
+    class Settle {
+        private var started = -1L
+        private var from = 0f
+        private var target = 0f
+        var animating = false
+            private set
+
+        private fun blend(now: Long): Float {
+            if (!animating) return target
+            val duration = if (target == 1f) 150f else 90f
+            val u = ((now - started) / duration).coerceIn(0f, 1f)
+            if (u >= 1f) {
+                animating = false
+                return target
+            }
+            return from + (target - from) * smooth(u, 0f, 1f)
+        }
+
+        fun resolve(input: Frame, tracking: Boolean, collapsing: Boolean, now: Long): Frame {
+            if (!input.visible) {
+                target = 0f
+                animating = false
+                return input
+            }
+            val progress = blend(now)
+            val atRest = input.offset >= -.005f && !tracking && !collapsing
+            val next = when {
+                collapsing || input.offset < -.025f -> 0f
+                atRest -> 1f
+                else -> target
+            }
+            if (next != target) {
+                started = now
+                from = progress
+                target = next
+                animating = from != target
+            }
+            return input.copy(wallpaper = progress, glass = input.glass * (1f - progress),
+                interactive = atRest && progress >= 1f)
+        }
     }
 
     data class Layout(val buttonTop: Int, val mediaTop: Int, val mediaHeight: Int, val listEnd: Int)

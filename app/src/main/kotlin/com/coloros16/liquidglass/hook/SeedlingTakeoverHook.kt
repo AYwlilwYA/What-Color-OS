@@ -368,6 +368,20 @@ object SeedlingTakeoverHook {
             Lg.e(TAG, "seedling-takeover: mount FAILED", t)
         }
         mountOriginalIslandSuppression(api, classLoader)
+        installSafely("native-capsule") {
+            val host = hostForName(CLASS_SEEDLING_PLUGIN_MANAGER + "\$SeedlingHost", classLoader)
+            api.hook(host.getDeclaredMethod("call", Bundle::class.java))
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    val state = chain.getArg(0) as? Bundle
+                    if (state?.getString("state") == "hasCapsule" && state.containsKey("has_system")) {
+                        val showing = state.getBoolean("has_system")
+                        SeedlingIslandWindow.updateOwnership { setSystem(showing) }
+                    }
+                    result
+                }
+        }
         mountTestCommandReceiver()
         mountMediaSource()
         installSafely("headsup") { SeedlingHeadsUpHook.install(api, classLoader) }
@@ -573,6 +587,19 @@ object SeedlingTakeoverHook {
         }
     }
 
+    private var originalRoot = java.lang.ref.WeakReference<View>(null)
+
+    internal fun redrawOriginal() {
+        originalRoot.get()?.postInvalidateOnAnimation()
+    }
+
+    private fun shouldSuppress(view: View): Boolean {
+        if (!isOriginalIslandClass(view.javaClass)) return false
+        if (view.javaClass.name == CLASS_CAPSULE_PLUGIN_CONTAINER && originalRoot.get() !== view)
+            originalRoot = java.lang.ref.WeakReference(view)
+        return !SeedlingIslandWindow.systemOwnsIsland
+    }
+
     /** 判断视图类是否属于需要压制的原生流体云容器。 */
     private fun isOriginalIslandClass(cls: Class<*>): Boolean {
         suppressedClassCache[cls]?.let { return it }
@@ -601,7 +628,7 @@ object SeedlingTakeoverHook {
                     try {
                         if (takeoverEnabled()) {
                             val thisView = chain.getThisObject() as? View
-                            if (thisView != null && isOriginalIslandClass(thisView.javaClass)) {
+                            if (thisView != null && shouldSuppress(thisView)) {
                                 logThrottled(
                                     "lg-seedling-suppress",
                                     "seedling-takeover: suppress original island dispatchDraw ${thisView.javaClass.simpleName}",
@@ -627,7 +654,7 @@ object SeedlingTakeoverHook {
                     try {
                         if (takeoverEnabled()) {
                             val thisView = chain.getThisObject() as? View
-                            if (thisView != null && isOriginalIslandClass(thisView.javaClass)) {
+                            if (thisView != null && shouldSuppress(thisView)) {
                                 logThrottled(
                                     "lg-seedling-suppress",
                                     "seedling-takeover: suppress original island draw ${thisView.javaClass.simpleName}",
@@ -715,6 +742,7 @@ object SeedlingTakeoverHook {
         }
         registeredListener = null
         registeredPlugin = null
+        SeedlingIslandWindow.updateOwnership { clear() }
     }
 
     /** 解 Bundle 事件 → engine 求值器输入；锁屏事件忽略；节流诊断日志。 */
@@ -727,6 +755,9 @@ object SeedlingTakeoverHook {
         }
         // placeholder_width 事件（onPreChange 携带，岛目标宽真值）
         val placeholderWidth = bundle.getInt("placeholder_width", 0)
+        if (!SeedlingDataHook.connected && bundle.containsKey("placeholder_width")) {
+            SeedlingIslandWindow.updateOwnership { unknownVisible(placeholderWidth > 0) }
+        }
         if (placeholderWidth > 0) {
             lastPlaceholderWidthPx = placeholderWidth
             logThrottled("seedling-takeover-placeholder", "seedling-takeover: placeholder_width=$placeholderWidth")
@@ -746,6 +777,7 @@ object SeedlingTakeoverHook {
             )
         }
         // 接管开时同步独立窗口，仅 start/pre 阶段派发过渡动画
+        if (SeedlingIslandWindow.systemOwnsIsland) return
         val dispatchTransition = phase == "start" || phase == "pre"
         if (takeoverEnabled() && (placeholderWidth > 0 || !isPurePlaceholder)) {
             val ctx = BlurDrawHook.resolveSystemUiContext()
@@ -766,6 +798,7 @@ object SeedlingTakeoverHook {
         SeedlingMediaSource.shutdown()
         SeedlingRecordingSource.shutdown()
         SeedlingStatusSource.shutdown()
+        SeedlingDataHook.clearAssets()
         SeedlingNotifSource.shutdown()
         SeedlingForegroundSource.shutdown()
         SeedlingSceneGate.shutdown()

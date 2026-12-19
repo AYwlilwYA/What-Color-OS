@@ -5,6 +5,7 @@ import com.coloros16.liquidglass.engine.SeedlingStatusPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /** 常驻状态岛（充电/耳机）求值契约，含阳性对照。 */
@@ -88,6 +89,22 @@ class SeedlingStatusContractTest {
         val a = SeedlingStatusPolicy.chargingActivity(100, 2, 1000L)
         assertEquals("已充满", a.compact.label)
         assertEquals("已充满", a.expanded.title)
+    }
+
+    @Test
+    fun chargingModesNeverEmitLargeCardProgressBars() {
+        val normal = SeedlingStatusPolicy.chargingActivity(68, 2, 1000L)
+        val fast = SeedlingStatusPolicy.chargingActivity(45, 1, 1000L, fast = true)
+        val full = SeedlingStatusPolicy.chargingActivity(98, 4, 1000L, fast = true, full = true)
+        assertEquals("超级闪充 45%", fast.compact.label)
+        assertEquals("超级闪充", fast.expanded.title)
+        assertEquals("交流电源 · 45%", fast.expanded.subtitle)
+        assertEquals("已充满", full.compact.label)
+        assertEquals("无线充电 · 100%", full.expanded.subtitle)
+        for (act in listOf(normal, fast, full)) {
+            assertNull(act.expanded.progress)
+            assertNull(act.expanded.progressFraction)
+        }
     }
 
     @Test

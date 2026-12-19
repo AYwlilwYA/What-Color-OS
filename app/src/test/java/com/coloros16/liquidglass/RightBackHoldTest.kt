@@ -16,13 +16,20 @@ class RightBackHoldTest {
     @Test fun bothEdgesAllowDiagonalAndJitter() = both { x ->
         assertEquals(none, move(0, x(12), 700f, false))
         for ((i, distance) in listOf(47, 70, 109, 128, 121, 132, 122, 120).withIndex()) {
-            assertEquals(2080L, move(80L + i * 240L, x(distance), 740f + i * 32f, true))
+            assertEquals(580L, move(80L + i * 60L, x(distance), 740f + i * 32f, true))
         }
-        assertFalse(ready(2079, cycle))
-        assertTrue(ready(2080, cycle))
+        assertFalse(ready(579, cycle))
+        assertTrue(ready(580, cycle))
         assertTrue(displayed(2100, cycle))
         assertTrue(release(x(116), true))
         assertFalse(release(x(116), true))
+    }
+
+    @Test fun halfSecondAndGridAnimationAreBounded() {
+        assertEquals(500L, RightBackHold.HOLD_MS)
+        assertTrue(RightBackHold.gridScale(0) < .7f)
+        assertEquals(1f, RightBackHold.gridScale(RightBackHold.gridStep(90)), .001f)
+        assertEquals(RightBackHold.GRID_STEPS, RightBackHold.gridStep(5000))
     }
 
     @Test fun shallowPullAndWrongDirectionStayNative() = both { x ->
@@ -40,7 +47,7 @@ class RightBackHoldTest {
 
     @Test fun earlyReleaseKeepsBack() = both { x ->
         move(0, x(80), 800f, true)
-        assertFalse(displayed(1999, cycle))
+        assertFalse(displayed(499, cycle))
         assertFalse(release(x(80), true))
     }
 
@@ -51,10 +58,10 @@ class RightBackHoldTest {
         assertEquals(none, move(2300, x(63), 1110f, false))
         assertEquals(none, move(5100, x(64), 1110f, true))
         assertEquals(none, move(6100, x(70), 1110f, true))
-        assertEquals(8400L, move(6400, x(99), 1200f, true))
+        assertEquals(6900L, move(6400, x(99), 1200f, true))
         assertFalse(ready(12000, first))
         assertFalse(displayed(12000, first))
-        assertFalse(ready(8399, cycle))
+        assertFalse(ready(6899, cycle))
         assertTrue(displayed(8420, cycle))
         assertTrue(release(x(99), true))
     }
@@ -82,7 +89,7 @@ class RightBackHoldTest {
 
     @Test fun delayedArrowStartsWhenDrawn() = both { x ->
         assertEquals(none, move(80, x(72), 950f, false))
-        assertEquals(2110L, move(110, x(72), 950f, true))
+        assertEquals(610L, move(110, x(72), 950f, true))
         assertTrue(displayed(2125, cycle))
         assertTrue(release(x(72), true))
     }

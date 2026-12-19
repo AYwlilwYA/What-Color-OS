@@ -165,11 +165,36 @@ internal class IosShadeScene(
         }
     }
 
-    fun applyFrame(frame: IosNotificationMotion.Frame) {
+    private val settle = IosNotificationMotion.Settle()
+    private var raw: IosNotificationMotion.Frame? = null
+    private var tracking = false
+    private var collapsing = false
+    private var posted = false
+    private val tick = Runnable {
+        posted = false
+        if (!closed) raw?.let { update(it, tracking, collapsing) }
+    }
+
+    fun update(frame: IosNotificationMotion.Frame, held: Boolean, closing: Boolean) {
+        if (closed) return
+        raw = frame
+        tracking = held
+        collapsing = closing
+        val moving = settle.animating
+        val next = settle.resolve(frame, held, closing, android.os.SystemClock.uptimeMillis())
+        if (!moving && settle.animating)
+            Lg.i(IosNotificationCenterHook.TAG, "wall transition offset=${frame.offset} held=$held closing=$closing")
+        applyFrame(next)
+        if (settle.animating && !posted) {
+            posted = true
+            host.postOnAnimation(tick)
+        }
+    }
+
+    private fun applyFrame(frame: IosNotificationMotion.Frame) {
         if (closed) return
         last = frame
         val dy = host.height * frame.offset
-        backdrop.translationY = dy
         backdrop.frame = frame
         backdrop.needsFrame = frame.wallpaper < 1f
         if (frame.wallpaper < 1f) backdrop.wallpaper = null
@@ -220,6 +245,7 @@ internal class IosShadeScene(
     fun close() {
         if (closed) return
         closed = true
+        host.removeCallbacks(tick)
         backdrop.needsFrame = false
         host.removeOnAttachStateChangeListener(this)
         stack.removeOnLayoutChangeListener(layout)
@@ -310,7 +336,7 @@ internal class IosShadeScene(
                     paint.alpha = (255 * f.wallpaper).toInt()
                     canvas.drawBitmap(image, null, rect, paint)
                 }
-                canvas.drawARGB(((if (image == null) 96 else 40) * f.wallpaper).toInt(), 0, 0, 0)
+                if (f.wallpaper > 0f) canvas.drawARGB(((if (image == null) 96 else 40) * f.wallpaper).toInt(), 0, 0, 0)
                 val source = if (f.wallpaper < 1f || image == null) IosNotificationCenterHook.background(width, height, opened) else null
                 if (!loggedSource && source != null) {
                     loggedSource = true
@@ -322,6 +348,7 @@ internal class IosShadeScene(
                 wallpaper = settled
                 if (entering) BlurDrawHook.refreshShadeText()
                 if (f.clock <= 0f || clockLimit <= 0f) return
+                canvas.translate(0f, h * f.offset)
                 val top = maxOf(minOf(h * .112f, clockLimit * .26f), 34f * resources.displayMetrics.density)
                 val limit = minOf(clockLimit - 12f * resources.displayMetrics.density, 0.48f * h)
                 val space = limit - top

@@ -3,7 +3,15 @@ package com.coloros16.liquidglass.engine
 // 在一次触摸内跟踪内拉、停留、图标绘制和回缩。
 internal class RightBackHold(val left: Boolean, private val edgeX: Float, private val density: Float) {
     companion object {
-        const val HOLD_MS = 2000L
+        const val HOLD_MS = 500L
+        const val GRID_STEPS = 6
+
+        fun gridStep(elapsed: Long): Int = (elapsed.coerceIn(0L, 90L) * GRID_STEPS / 90L).toInt()
+
+        fun gridScale(step: Int): Float {
+            val t = step.coerceIn(0, GRID_STEPS).toFloat() / GRID_STEPS - 1f
+            return 1f + .46f * t * t * (2.7f * t + 1.7f)
+        }
         const val NONE = -1L
     }
 

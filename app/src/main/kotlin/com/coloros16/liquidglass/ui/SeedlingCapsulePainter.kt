@@ -47,6 +47,16 @@ class SeedlingCapsulePainter {
     fun leadingWidth(act: SeedlingActivity, nowElapsedMs: Long, params: SeedlingLayoutParams, d: Float): Float =
         metrics(content(act, nowElapsedMs), params, d).lead
 
+    private fun batteryContent(act: SeedlingActivity?): Content? {
+        if (act == null) return null
+        if (lastAct === act) return lastContent.takeIf { it.tail == Tail.BATTERY }
+        if (!SeedlingCapsuleStyle.isCharging(act)) return null
+        return content(act, 0L).takeIf { it.tail == Tail.BATTERY }
+    }
+
+    fun anchorPad(act: SeedlingActivity?, params: SeedlingLayoutParams, d: Float): Float =
+        batteryContent(act)?.let { SeedlingCapsuleStyle.inset(it, params, d) } ?: params.padEndPx(d)
+
     fun naturalWidth(
         act: SeedlingActivity, nowElapsedMs: Long, params: SeedlingLayoutParams, d: Float, hole: Hole?,
     ): Float = kotlin.math.ceil(metrics(content(act, nowElapsedMs), params, d).width(hole)).coerceAtLeast(params.capsuleFloorPx(d))
@@ -56,6 +66,7 @@ class SeedlingCapsulePainter {
         hole: Hole?, left: Float, top: Float, w: Float, h: Float, alpha: Float = 1f,
         drawIcon: (Float, Float, Float, Int) -> Unit,
         drawWave: (Float, Float, Float, Boolean) -> Unit,
+        drawTailIcon: ((Float, Float, Float) -> Boolean)? = null,
     ) {
         if (w <= 0f || h <= 0f || alpha <= 0f) return
         val c = content(act, nowElapsedMs)
@@ -80,12 +91,33 @@ class SeedlingCapsulePainter {
             val dim = minOf(h, s.tailRight - s.tailLeft)
             if (dim > 0f) {
                 val cx = (s.tailLeft + s.tailRight) * 0.5f
+                if (c.tail == Tail.BATTERY && dim < 12f * d) return
+                if (c.tail != Tail.BATTERY && drawTailIcon?.invoke(cx, cy, dim) == true) return
                 if (c.tail == Tail.WAVE) drawWave(cx, cy, dim / 2f, c.active)
                 else drawTail(canvas, c, cx, cy, dim)
             }
         } finally {
             canvas.restoreToCount(save)
         }
+    }
+
+    fun drawBattery(
+        canvas: Canvas, act: SeedlingActivity, cx: Float, cy: Float, width: Float, alpha: Float = 1f,
+    ): Boolean {
+        val c = batteryContent(act) ?: return false
+        if (width <= 0f || alpha <= 0f) return true
+        if (alpha >= 1f) {
+            drawTail(canvas, c, cx, cy, width)
+        } else {
+            val r = width * 0.5f
+            val save = canvas.saveLayerAlpha(cx - r, cy - r, cx + r, cy + r, (255f * alpha).toInt())
+            try {
+                drawTail(canvas, c, cx, cy, width)
+            } finally {
+                canvas.restoreToCount(save)
+            }
+        }
+        return true
     }
 
     private fun label(
@@ -158,11 +190,36 @@ class SeedlingCapsulePainter {
         when (c.tail) {
             Tail.BATTERY -> {
                 ink.style = Paint.Style.FILL
-                ink.color = 0x55FFFFFF
-                canvas.drawRoundRect(-10f, -5.5f, 8.5f, 5.5f, 2.6f, 2.6f, ink)
-                canvas.drawRoundRect(9f, -2f, 10f, 2f, 1f, 1f, ink)
+                ink.color = 0x24FFFFFF
+                canvas.drawRoundRect(-9.3f, -5.1f, 7.35f, 5.1f, 2.75f, 2.75f, ink)
+                ink.style = Paint.Style.STROKE
+                ink.strokeWidth = 1.05f
                 ink.color = c.tailColor
-                canvas.drawRoundRect(-9.4f, -4.9f, -9.4f + 17.3f * c.fraction, 4.9f, 2f, 2f, ink)
+                ink.alpha = 190
+                canvas.drawRoundRect(-9.3f, -5.1f, 7.35f, 5.1f, 2.75f, 2.75f, ink)
+                ink.style = Paint.Style.FILL
+                canvas.drawRoundRect(8.6f, -1.95f, 9.95f, 1.95f, 0.65f, 0.65f, ink)
+                ink.color = c.tailColor
+                if (c.fraction > 0f) {
+                    val fill = (13.85f * c.fraction).coerceIn(1.45f, 13.85f)
+                    val radius = minOf(fill * 0.5f, 1.5f)
+                    canvas.drawRoundRect(-7.9f, -3.65f, -7.9f + fill, 3.65f, radius, radius, ink)
+                }
+                if (c.fastCharge) {
+                    path.moveTo(0.2f, -3.85f)
+                    path.lineTo(-3.8f, 0.65f)
+                    path.lineTo(-1.4f, 0.65f)
+                    path.lineTo(-2.2f, 3.85f)
+                    path.lineTo(1.8f, -0.65f)
+                    path.lineTo(-0.6f, -0.65f)
+                    path.close()
+                    ink.color = 0x9C301100.toInt()
+                    ink.strokeWidth = 0.85f
+                    ink.style = Paint.Style.STROKE
+                    canvas.drawPath(path, ink)
+                    ink.style = Paint.Style.FILL
+                    ink.color = 0xFFFFFFFF.toInt()
+                }
             }
             Tail.RING -> {
                 ink.color = 0x40FFFFFF

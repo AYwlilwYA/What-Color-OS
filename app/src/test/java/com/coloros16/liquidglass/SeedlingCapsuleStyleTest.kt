@@ -36,6 +36,62 @@ class SeedlingCapsuleStyleTest {
     }
 
     @Test
+    fun batteryReadsSplitFieldsAndAppliesChargingColors() {
+        val titleOnly = sample("").copy(
+            expanded = SeedlingExpanded(title = "超级闪充", subtitle = "40%", progressFraction = 0.17f),
+        )
+        val split = sample("").copy(compact = SeedlingCompact(
+            leading = SeedlingElement.Text("闪充"), trailing = SeedlingElement.Text("45％"),
+            leftColorArgb = 123, rightColorArgb = 456, progressColorArgb = 789,
+        ))
+        for ((act, value) in listOf(titleOnly to "40%", split to "45%")) {
+            val c = style.resolve(act, 0)
+            assertTrue(style.isCharging(act))
+            assertTrue(c.fastCharge)
+            assertEquals(Tail.BATTERY, c.tail)
+            assertEquals(value, c.right)
+            assertEquals(style.orange, c.leftColor)
+            assertEquals(style.orange, c.rightColor)
+            assertEquals(style.orange, c.tailColor)
+        }
+        val normal = style.resolve(sample("充电中 88%"), 0)
+        assertFalse(normal.fastCharge)
+        assertEquals(style.green, normal.tailColor)
+        assertFalse(style.isCharging(sample("充电中 88%", SeedlingKind.MESSAGE)))
+        assertFalse(style.isCharging(sample("充电宝 · 配送中")))
+    }
+
+    @Test
+    fun nativeIconReservesSpaceWithoutDisplacingBatteryOrChangingTextColor() {
+        val icon = SeedlingElement.Symbol("NATIVE_ICON")
+        val native = sample("").copy(compact = SeedlingCompact(
+            leading = SeedlingElement.Text("翻译"), trailing = icon, leftColorArgb = 123,
+        ))
+        val c = style.resolve(native, 0)
+        assertEquals("翻译", c.left)
+        assertEquals("", c.right)
+        assertEquals(123, c.leftColor)
+        assertEquals(Tail.ARROW, c.tail)
+        assertTrue(style.metrics(c, SeedlingLayoutParams(), 1f) { _, _ -> 12f }.tail > 0f)
+        val battery = native.copy(compact = SeedlingCompact(label = "超级闪充 45%", trailing = icon))
+        assertEquals(Tail.BATTERY, style.resolve(battery, 0).tail)
+    }
+
+    @Test
+    fun batteryLeavesSpaceOnBothRoundedEnds() {
+        val c = style.resolve(sample("充电中 88%"), 0)
+        for (d in listOf(1f, 2.75f, 4f)) {
+            val m = style.metrics(c, SeedlingLayoutParams(), d) { text, _ -> text.length * 10f * d }
+            assertTrue(m.pad >= 9f * d)
+            assertTrue(m.tail in (20f * d)..(25f * d))
+            val width = m.width(null)
+            val slots = m.place(0f, width, null)
+            assertEquals(m.pad, slots.leadLeft, 0.001f)
+            assertEquals(m.pad, width - slots.tailRight, 0.001f)
+        }
+    }
+
+    @Test
     fun retainsStatusAndTimeOrAmountInSeparateSlots() {
         for ((status, data) in listOf("配送中" to "11:17送达", "备餐中" to "12:29",
             "已接单" to "7月11日 00:47", "登机口" to "B203", "待支付" to "28.56元")) {
@@ -91,6 +147,20 @@ class SeedlingCapsuleStyleTest {
         assertFalse(style.shouldUse(sample("消息", SeedlingKind.MESSAGE)))
         assertFalse(style.shouldUse(sample("验证码", SeedlingKind.CODE)))
         assertFalse(style.shouldUse(sample("音乐", SeedlingKind.MEDIA)))
+    }
+
+    @Test
+    fun compactStatusRowsRetainOriginalText() {
+        for (label in listOf("静音", "1 台", "已断开", "已记住", "已开启", "门禁卡", "导航中", "手势识别",
+            "开启 WLAN", "振动", "2件待取", "3件待取", "已接单", "行驶到地下停")) {
+            assertEquals(label, label, style.resolve(sample(label), 0).right)
+        }
+        for ((state, value) in listOf("召唤骑手" to "19:19", "送货中" to "50分钟",
+            "备货中" to "12:45送达", "行程中" to "17:20到", "待支付" to "28.56元")) {
+            val content = style.resolve(sample("$state · $value"), 0)
+            assertEquals(state, content.left)
+            assertEquals(value, content.right)
+        }
     }
 
     @Test

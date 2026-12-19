@@ -8,6 +8,7 @@ object SeedlingCapsuleStyle {
     enum class Icon { SOURCE, DOT, RUN, LEFT, RIGHT, STRAIGHT, TURN_BACK }
     val white = 0xE6FFFFFF.toInt()
     val green = 0xFF68D881.toInt()
+    val orange = 0xFFFF9E37.toInt()
     val red = 0xFFFF7376.toInt()
     val blue = 0xFF8EBBFF.toInt()
     val amber = 0xFFFFCB61.toInt()
@@ -24,9 +25,11 @@ object SeedlingCapsuleStyle {
         val fraction: Float = 0f,
         val mono: Boolean = false,
         val active: Boolean = false,
+        val fastCharge: Boolean = false,
     )
 
-    private val statusPrefix = Regex("^(超级闪充|极速闪充|闪充中|充电中|已充满|配送中|送货中|行程中|备餐中|备货中|召唤骑手|已接单|待支付|登机口|已进站|待取货)")
+    private val chargePrefix = Regex("""^(?:无线|有线)?(?:超级闪充中?|极速闪充中?|闪充中?|超级快充中?|快充中?|快速充电中?|充电完成|已充满|电量已满|正在充电|充电中|充电(?=$|[ ·：:0-9]))""")
+    private val statusPrefix = Regex("^(配送中|送货中|行程中|备餐中|备货中|召唤骑手|已接单|待支付|登机口|已进站|待取货)")
     private val percent = Regex("""(?<![\d.])(100|[1-9]?\d)\s*[%％]""")
     private val distance = Regex("""\d+(?:\.\d+)?\s*(?:公里|千米|米|km|m)(?![a-z])""", RegexOption.IGNORE_CASE)
     private val directions = listOf("左转", "右转", "直行", "掉头")
@@ -34,6 +37,7 @@ object SeedlingCapsuleStyle {
     fun shouldUse(activity: SeedlingActivity): Boolean {
         val compact = activity.compact
         if (activity.kind == SeedlingKind.CODE || activity.kind == SeedlingKind.MEDIA) return false
+        if (activity.kind == SeedlingKind.UNKNOWN && isCharging(activity)) return true
         return activity.kind != SeedlingKind.UNKNOWN && activity.kind != SeedlingKind.MESSAGE ||
             activity.navigation || compact.leading is SeedlingElement.Text || compact.trailing != null ||
             activity.expanded.progressFraction != null || activity.expanded.progress != null ||
@@ -48,9 +52,45 @@ object SeedlingCapsuleStyle {
         else -> amber
     }
 
-    fun resolve(act: SeedlingActivity, nowElapsedMs: Long): Content {
-        val base = resolveContent(act, nowElapsedMs)
+    private fun chargeTitle(act: SeedlingActivity): String? {
         val c = act.compact
+        val explicit = act.id == SeedlingStatusPolicy.CHARGING_ID ||
+            (c.leading as? SeedlingElement.Symbol)?.name == "BATTERY"
+        if (!explicit && act.kind != SeedlingKind.STATUS && act.kind != SeedlingKind.LIVE_UPDATE &&
+            act.kind != SeedlingKind.UNKNOWN) return null
+        var mode: String? = null
+        for (index in 0..4) {
+            val source = when (index) {
+                0 -> c.label
+                1 -> (c.leading as? SeedlingElement.Text)?.text
+                2 -> act.expanded.title
+                3 -> act.expanded.subtitle
+                else -> (c.trailing as? SeedlingElement.Text)?.text
+            } ?: continue
+            if ('充' !in source && '满' !in source) continue
+            val status = chargePrefix.find(source.trim())?.value ?: continue
+            if ("充满" in status || "已满" in status || "完成" in status) return "已充满"
+            if (mode == null || fast(status)) mode = status
+        }
+        return mode ?: if (explicit) "充电中" else null
+    }
+
+    private fun fast(value: String) = "闪充" in value || "快充" in value || "快速充电" in value
+
+    fun isCharging(act: SeedlingActivity): Boolean = chargeTitle(act) != null
+
+    fun chargingColor(act: SeedlingActivity): Int? =
+        chargeTitle(act)?.let { if (fast(it)) orange else green }
+
+    private fun percentOf(text: String): Float? =
+        percent.find(text)?.groupValues?.get(1)?.toIntOrNull()?.div(100f)
+
+    fun resolve(act: SeedlingActivity, nowElapsedMs: Long): Content {
+        val c = act.compact
+        val content = resolveContent(act, nowElapsedMs)
+        if (content.tail == Tail.BATTERY) return content
+        val base = if ((c.trailing as? SeedlingElement.Symbol)?.name == "NATIVE_ICON")
+            content.copy(tail = Tail.ARROW, tailColor = white) else content
         if (c.leftColorArgb == null && c.rightColorArgb == null && c.progressColorArgb == null) return base
         return base.copy(
             leftColor = c.leftColorArgb ?: base.leftColor,
@@ -70,14 +110,19 @@ object SeedlingCapsuleStyle {
         val fraction = ((c.trailing as? SeedlingElement.Ring)?.fraction ?: e.progressFraction
             ?: e.progress?.takeUnless { it.indeterminate }?.fraction)?.takeIf { it in 0f..1f }
         val prefix = statusPrefix.find(label)?.value
-        val charging = symbol == "BATTERY" || prefix?.contains("充") == true
-        if (charging) {
-            val battery = fraction ?: percent.find(label)?.groupValues?.get(1)?.toInt()?.div(100f)
+        val charge = chargeTitle(act)
+        if (charge != null) {
+            val battery = if (charge == "已充满") 1f else percentOf(right) ?: percentOf(label) ?:
+                percentOf(e.subtitle) ?: percentOf(left) ?: percentOf(e.title) ?: fraction
+            val rapid = fast(charge)
+            val tint = if (rapid) orange else green
             if (battery != null) return Content(
-                left = prefix ?: e.title.ifBlank { label.substringBefore(' ') },
+                left = charge,
                 right = "${kotlin.math.round(battery * 100f).toInt()}%",
-                leftColor = green, rightColor = green, tail = Tail.BATTERY, fraction = battery, mono = true,
+                leftColor = tint, rightColor = tint, tail = Tail.BATTERY, tailColor = tint,
+                fraction = battery, mono = true, fastCharge = rapid,
             )
+            return Content(left = charge, leftColor = tint, fastCharge = rapid)
         }
         if (act.kind == SeedlingKind.TIMER || act.kind == SeedlingKind.RECORDING) {
             val recording = act.kind == SeedlingKind.RECORDING
@@ -124,6 +169,9 @@ object SeedlingCapsuleStyle {
             return content.copy(left = prefix, right = value, leftColor = statusColor(prefix))
         }
         if (left.isNotBlank() && right.isNotBlank()) return content.copy(left = left, right = right)
+        if (left.isNotBlank() && (c.trailing as? SeedlingElement.Symbol)?.name == "NATIVE_ICON") {
+            return content.copy(left = left, right = c.label.trim().takeUnless { it == left }.orEmpty())
+        }
         if (act.kind == SeedlingKind.LIVE_UPDATE && e.title.isNotBlank() && e.subtitle.isNotBlank() &&
             e.title != act.source && e.title != e.subtitle) {
             val status = e.title.takeLast(3)
@@ -164,6 +212,9 @@ object SeedlingCapsuleStyle {
         val tailLeft: Float, val tailRight: Float,
     )
 
+    fun inset(content: Content, params: SeedlingLayoutParams, d: Float): Float =
+        if (content.tail == Tail.BATTERY) maxOf(params.padEndPx(d), 9f * d) else params.padEndPx(d)
+
     fun metrics(
         content: Content, params: SeedlingLayoutParams, d: Float,
         measure: (String, Boolean) -> Float,
@@ -172,9 +223,9 @@ object SeedlingCapsuleStyle {
         val text = if (content.right.isNotEmpty()) measure(content.right, content.mono) else 0f
         val tail = when (content.tail) {
             Tail.NONE -> 0f
-            Tail.BATTERY -> params.capsuleTrailingPx(d) * 1.18f
+            Tail.BATTERY -> (params.capsuleTrailingPx(d) * 1.22f).coerceIn(20f * d, 25f * d)
             else -> params.capsuleTrailingPx(d)
         }
-        return Metrics(lead, text, tail, if (tail > 0f && text > 0f) 4f * d else 0f, params.padEndPx(d), params.holeGapPx(d))
+        return Metrics(lead, text, tail, if (tail > 0f && text > 0f) 4f * d else 0f, inset(content, params, d), params.holeGapPx(d))
     }
 }

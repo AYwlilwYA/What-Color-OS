@@ -33,6 +33,19 @@ object SeedlingStatusSource {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var receiver: android.content.BroadcastReceiver? = null
     private var appCtx: Context? = null
+    private const val EXTRA_BATTERY = "android.intent.action.ADDITIONAL_BATTERY_CHANGED"
+    private var fast = false
+    private var battery: Intent? = null
+    private val technology = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!installed || intent?.action != EXTRA_BATTERY) return
+            val current = intent.getIntExtra("chargeplugged", 0) != 0 &&
+                intent.getIntExtra("chargertechnology", 0) == 3
+            if (current == fast) return
+            fast = current
+            battery?.let { onBattery(it) }
+        }
+    }
 
     @Volatile
     private var chargingShown = false
@@ -81,6 +94,11 @@ object SeedlingStatusSource {
                 ctx.registerReceiver(r, filter)
             }
             installed = true
+            runCatching {
+                val extra = IntentFilter(EXTRA_BATTERY)
+                ctx.registerReceiver(technology, extra, "oplus.permission.OPLUS_COMPONENT_SAFE", null, Context.RECEIVER_EXPORTED)
+                ctx.registerReceiver(null, extra)?.let { technology.onReceive(ctx, it) }
+            }.onFailure { Lg.w(TAG, "seedling-status: technology unavailable ${it.javaClass.simpleName}") }
             Lg.i(TAG, "seedling-status: installed (battery/headset/bluetooth events)")
         } catch (t: Throwable) {
             Lg.e(TAG, "seedling-status: install failed", t)
@@ -92,6 +110,9 @@ object SeedlingStatusSource {
             receiver?.let { appCtx?.unregisterReceiver(it) }
         } catch (_: Throwable) {
         }
+        runCatching { appCtx?.unregisterReceiver(technology) }
+        battery = null
+        fast = false
         receiver = null
         appCtx = null
         installed = false
@@ -102,6 +123,8 @@ object SeedlingStatusSource {
     }
 
     private fun onBattery(intent: Intent) {
+        if (!installed) return
+        battery = intent
         val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
         val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
         val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
@@ -110,6 +133,7 @@ object SeedlingStatusSource {
         val charging = plugged != 0 &&
             (status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL)
         if (!SeedlingStatusPolicy.chargingActive(charging)) {
+            if (plugged == 0) fast = false
             if (chargingShown) {
                 chargingShown = false
                 lastChargingLabel = ""
@@ -119,13 +143,13 @@ object SeedlingStatusSource {
             return
         }
         val full = status == BatteryManager.BATTERY_STATUS_FULL
-        val label = SeedlingStatusPolicy.chargingLabel(pct, full)
+        val label = "$pct/$full/$plugged/$fast"
         if (chargingShown && label == lastChargingLabel) return
         chargingShown = true
         lastChargingLabel = label
         val now = SystemClock.elapsedRealtime()
-        Lg.i(TAG, "seedling-status: charging pct=$pct plugged=$plugged full=$full")
-        onActivity?.invoke(SeedlingStatusPolicy.chargingActivity(pct, plugged, now), "status")
+        Lg.i(TAG, "seedling-status: charging pct=$pct plugged=$plugged full=$full fast=$fast")
+        onActivity?.invoke(SeedlingStatusPolicy.chargingActivity(pct, plugged, now, fast, full), "status")
     }
 
     private fun onHeadsetPlug(intent: Intent) {

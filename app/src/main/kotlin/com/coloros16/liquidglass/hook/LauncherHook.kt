@@ -4,6 +4,7 @@ import android.app.WallpaperManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
@@ -93,6 +94,7 @@ object LauncherHook {
     private const val METHOD_GET_BLUR_SHADER_PAINT = "getBlurShaderPaint"
     private const val METHOD_GET_PAINT = "getPaint"
     private const val METHOD_GET_BOUNDS = "getBounds"
+    private const val DIRECT_BLUR_DRAWABLE = "com.oplus.posteffect.BlurDrawable"
 
     // ---- [spec/117] 17.3.12 玻璃渲染链指纹（BaseDrawable→b、drawBlurShader 内联进 static a(d)） ----
     /** 指纹/17.x 兼容日志 tag（logcat `-s lg-hook`） */
@@ -284,6 +286,7 @@ object LauncherHook {
     private const val MOTION_IDLE_FRAMES = 6
     /** 宿主登记几何的最小可见面积比：低于它视为动画期裁剪/屏外，保留上一次完整映射。 */
     private const val REGION_MIN_VISIBLE_AREA_RATIO = 0.2f
+    private val folderMatrix = ThreadLocal.withInitial { Matrix() }
     /** 页面滚动信号的最小重绘间隔（ms）：每个 vsync 最多一次，offset 高频回调不叠加重绘。 */
     private const val SCROLL_INVALIDATE_MIN_INTERVAL_MS = 16L
     /** 文件夹开合动画结束后补一次重录的延迟（ms）：盖住壁纸缩放结束后的工作区落位。 */
@@ -963,6 +966,7 @@ object LauncherHook {
         }
         // ② 指纹探针仅在 ≥17.3.12 启用（版本未知/-1 不探，防误判）
         if (!isLauncher17Plus()) {
+            resolveDirectBlurDrawable(classLoader)?.let { return it }
             Lg.w(
                 TAG_FINGERPRINT,
                 "launcher-glass: BaseDrawable unresolved and host <17.3.12 (or version unknown), skip fingerprint probe",
@@ -1027,8 +1031,31 @@ object LauncherHook {
         return hasDrawableShader && hasPaint
     }
 
+    // 校验直接继承 Drawable 的模糊绘制方法和实例画笔。
+    private fun resolveDirectBlurDrawable(loader: ClassLoader): Class<*>? {
+        try {
+            val owner = Class.forName(DIRECT_BLUR_DRAWABLE, false, loader)
+            if (owner.superclass != Drawable::class.java) return null
+            val draw = owner.getDeclaredMethod(METHOD_DRAW_BLUR_SHADER, Canvas::class.java)
+            if (Modifier.isStatic(draw.modifiers) || draw.returnType != Void.TYPE) return null
+            val paint = Cos17Contract.checkedField(owner, "blurShaderPaint", Paint::class.java)
+            if (Modifier.isStatic(paint.modifiers)) return null
+            mGetBounds = owner.getMethod(METHOD_GET_BOUNDS)
+            mBlurShaderPaintField = paint
+            mBaseDrawableCls = owner
+            mBaseDrawableFp = "direct-blur"
+            VersionPool.notePatch(VersionPool.PKG_LAUNCHER, "launcherBlurDrawable", owner.name)
+            Lg.i(TAG_FINGERPRINT, "launcher-glass: resolved @ direct-blur (${owner.name})")
+            return owner
+        } catch (t: Throwable) {
+            Lg.w(TAG_FINGERPRINT, "launcher-glass: direct-blur unavailable", t)
+            return null
+        }
+    }
+
     /** [spec/117 A2] 对已解析 BaseDrawable 逐项解析方法/字段：旧名优先，17.3.12 名/字段兜底。 */
     private fun resolveBaseDrawableMembers(base: Class<*>, classLoader: ClassLoader) {
+        if (mBaseDrawableFp == "direct-blur") return
         // getBlurShaderPaint：旧方法 → 17.x 字段 M
         try {
             mGetBlurShaderPaint = base.getMethod(METHOD_GET_BLUR_SHADER_PAINT)
@@ -1392,7 +1419,7 @@ object LauncherHook {
     private fun mountDrawBlurShader(api: XposedInterface, classLoader: ClassLoader) {
         // ① 16.x 旧路径：drawBlurShader(Canvas)（旧名命中时恒走此分支，指纹路径不执行）
         val oldMethod = try {
-            mBaseDrawableCls?.getDeclaredMethod(METHOD_DRAW_BLUR_SHADER, Canvas::class.java)
+            mBaseDrawableCls?.getDeclaredMethod(METHOD_DRAW_BLUR_SHADER, Canvas::class.java)?.apply { isAccessible = true }
         } catch (_: NoSuchMethodException) {
             null
         } catch (t: Throwable) {
@@ -1424,6 +1451,7 @@ object LauncherHook {
                     }
                 Lg.i(TAG, "LauncherHook mounted: ${oldMethod.declaringClass.name}#$METHOD_DRAW_BLUR_SHADER(Canvas)")
                 GlassRegistry.registerClass(oldMethod.declaringClass.name)
+                if (mBaseDrawableFp == "direct-blur") mountDirectBitmapBlur(api, oldMethod.declaringClass)
             } catch (t: Throwable) {
                 Lg.e(TAG, "LauncherHook mount FAILED: $CLASS_BASE_DRAWABLE#$METHOD_DRAW_BLUR_SHADER", t)
             }
@@ -1431,6 +1459,55 @@ object LauncherHook {
         }
         // ② 17.3.12 路径 A：内联 static a(d)，before 自录玻璃路径并 skip proceed；失败回退 proceed
         mountInlineRecordPathA(api)
+    }
+
+    // 系统未生成着色器时沿用原始路径和透明度绘制已登记的桌面玻璃。
+    private fun mountDirectBitmapBlur(api: XposedInterface, owner: Class<*>) {
+        try {
+            val method = owner.getDeclaredMethod(
+                "drawBlur", Canvas::class.java, Paint::class.java,
+                Class.forName("com.oplus.posteffect.image.BlurImage", false, owner.classLoader),
+                Class.forName("com.oplus.posteffect.ForegroundBlurParam", false, owner.classLoader),
+            )
+            if (Modifier.isStatic(method.modifiers) || method.returnType != Void.TYPE) return
+            val pathField = Cos17Contract.checkedField(owner, "drawablePath", Path::class.java)
+            val alphaField = Cos17Contract.checkedField(owner, "alpha", Integer.TYPE)
+            method.isAccessible = true
+            api.hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept { chain ->
+                val drawn = try {
+                    val drawable = chain.getThisObject()
+                    val canvas = chain.getArg(0) as? Canvas
+                    if (drawable == null || canvas == null || !canvas.isHardwareAccelerated ||
+                        !screenRegionMap.containsKey(System.identityHashCode(drawable))) {
+                        false
+                    } else {
+                        val path = pathField.get(drawable) as? Path
+                        val paint = getBlurShaderPaintOf(drawable)
+                        if (path == null || path.isEmpty || paint == null || paint.shader != null ||
+                            !replaceShaderIfPossible(drawable)) {
+                            false
+                        } else {
+                            val alpha = paint.alpha
+                            try {
+                                paint.alpha = alphaField.getInt(drawable)
+                                canvas.drawPath(path, paint)
+                                true
+                            } finally {
+                                paint.shader = null
+                                paint.alpha = alpha
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logOncePerSecond("direct-blur-draw") { Lg.w(TAG, "launcher direct-blur fallback", t) }
+                    false
+                }
+                if (drawn) null else chain.proceed()
+            }
+            Lg.i(TAG_FINGERPRINT, "launcher-glass: mounted direct-blur drawBlur")
+        } catch (t: Throwable) {
+            Lg.w(TAG_FINGERPRINT, "launcher-glass: direct bitmap path unavailable", t)
+        }
     }
 
     /**
@@ -2489,24 +2566,44 @@ object LauncherHook {
             logCardDiag("$hostName-zero-size", "coord: $hostName 跳过 —— 宿主尺寸 ${bw}x${bh}（通常= 布局尚未完成）")
             return
         }
-        // 登记区域用变换后可见矩形（getGlobalVisibleRect：祖先缩放/平移后的真实屏幕占地，
-        // scale=1 全可见时与 loc+布局尺寸一致）；不可见/读失败回退 loc+布局尺寸
-        val globalRect = Rect()
-        val hasGlobal = try {
-            hostView.getGlobalVisibleRect(globalRect)
-        } catch (t: Throwable) {
-            false
-        }
-        val region = if (hasGlobal && !globalRect.isEmpty) {
-            RectF(globalRect)
-        } else {
-            val loc = IntArray(2)
-            try {
-                hostView.getLocationOnScreen(loc)
-            } catch (t: Throwable) {
-                Lg.e(TAG, "launcher preview: getLocationOnScreen failed", t); return
+        val region = RectF(0f, 0f, bw.toFloat(), bh.toFloat())
+        if (hostName == "FolderIcon") {
+            // 用完整投影保留祖先缩放和滑动偏移，裁剪仅决定是否可见。
+            val matrix = folderMatrix.get() ?: return
+            matrix.reset()
+            hostView.transformMatrixToGlobal(matrix)
+            matrix.mapRect(region)
+            val dm = hostView.resources.displayMetrics
+            val width = dm.widthPixels.toFloat()
+            val height = dm.heightPixels.toFloat()
+            if (!GlassFirstFrame.overlapsSource(region.left, region.top, region.right, region.bottom, width, height)) {
+                // 首次绘制已离屏的宿主仍需监听滚动，进入屏幕时重录。
+                registerHostView(hostView)
+                return
             }
-            RectF(loc[0].toFloat(), loc[1].toFloat(), (loc[0] + bw).toFloat(), (loc[1] + bh).toFloat())
+            if (region.left < 0f || region.top < 0f || region.right > width || region.bottom > height) {
+                logOncePerSecond("folder-partial") {
+                    Lg.d(TAG, "coord: FolderIcon partial full=$region raw=${bw}x$bh")
+                }
+            }
+        } else {
+            val globalRect = Rect()
+            val hasGlobal = try {
+                hostView.getGlobalVisibleRect(globalRect)
+            } catch (t: Throwable) {
+                false
+            }
+            if (hasGlobal && !globalRect.isEmpty) {
+                region.set(globalRect)
+            } else {
+                val loc = IntArray(2)
+                try {
+                    hostView.getLocationOnScreen(loc)
+                } catch (t: Throwable) {
+                    Lg.e(TAG, "launcher preview: getLocationOnScreen failed", t); return
+                }
+                region.offsetTo(loc[0].toFloat(), loc[1].toFloat())
+            }
         }
         val key = System.identityHashCode(inner)
         GlassRegistry.bind(key, inner, cardClass)
@@ -2514,16 +2611,10 @@ object LauncherHook {
         applyLauncherCornerWrite(blurLayerForCorner, key, resolvedCorner, bw.toFloat(), bh.toFloat(), "$hostName")
         registerHostView(hostView)
         val previous = screenRegionMap[key]
-        // 动画/跨页期间 getGlobalVisibleRect 会给出被裁掉的窄条或屏外矩形；
-        // 用它覆盖完整映射会让玻璃按错误采样窗录制，之后没有重绘就一直错下去。
-        if (isDegenerateRegion(region, bw, bh)) {
-            if (previous == null || previous.hostViewRef.get() !== hostView) {
-                if (hostName != "FolderIcon") return
-                // 新画笔首次出现在裁剪边缘时，用同一宿主的完整几何。
-                val loc = IntArray(2)
-                hostView.getLocationOnScreen(loc)
-                region.set(loc[0].toFloat(), loc[1].toFloat(), loc[0] + bw.toFloat(), loc[1] + bh.toFloat())
-            } else {
+        // 其余宿主仍使用可见矩形，退化时保留原映射。
+        if (hostName != "FolderIcon") {
+            if (isDegenerateRegion(region, bw, bh)) {
+                if (previous == null || previous.hostViewRef.get() !== hostView) return
                 if (!frameCallbackPosted) {
                     motionIdleFrames = 0
                     kickMotionTracker()
@@ -3316,7 +3407,8 @@ object LauncherHook {
         val entry = screenRegionMap[id] ?: return null
         val region = entry.region
         if (region.width() <= 0f || region.height() <= 0f) return null
-        val renderSource = resolveRenderSource(id, region) ?: return null
+        val folder = entry.hostViewName == "FolderIcon"
+        val renderSource = resolveRenderSource(id, region, folder) ?: return null
         val srcRect = renderSource.srcRect
         val source = renderSource.source
         val shader = shaderCache.getOrPut(id) { ShaderInstancePool.pollOrCreate() }
@@ -3331,6 +3423,8 @@ object LauncherHook {
         LiquidGlassShader.setUniforms(
             shader, params, sourceShader, tier?.shader ?: sourceShader,
             sourceRect = srcRect, lowResSourceRect = tier?.lowResSrcRect ?: srcRect,
+            sourceSizeX = if (folder) source.width.toFloat() else 0f,
+            sourceSizeY = if (folder) source.height.toFloat() else 0f,
         )
         appliedUniformsMap[id] = AppliedKey(
             System.identityHashCode(source),
@@ -3356,7 +3450,8 @@ object LauncherHook {
             val entry = screenRegionMap[id] ?: return true
             val region = entry.region
             if (region.width() <= 0f || region.height() <= 0f) return true
-            val renderSource = resolveRenderSource(id, region) ?: return true
+            val folder = entry.hostViewName == "FolderIcon"
+            val renderSource = resolveRenderSource(id, region, folder) ?: return true
             val srcRect = renderSource.srcRect
             val viewport = RectF(0f, 0f, bounds.width().toFloat(), bounds.height().toFloat())
         val sourceBitmapId = System.identityHashCode(renderSource.source)
@@ -3382,6 +3477,8 @@ object LauncherHook {
             applyPressGlowUniforms(shader, id, bounds.width(), bounds.height())
             return true
         }
+            val sourceWidth = if (folder) renderSource.source.width.toFloat() else 0f
+            val sourceHeight = if (folder) renderSource.source.height.toFloat() else 0f
             var boundDiv = applied?.lowResDiv ?: 4
             if (applied == null || applied.sourceBitmapId != sourceBitmapId || lowResTierChanged) {
                 // 源或档位变：重建 source shader 并按 σ 档重绑 lowRes（miss → 回退现状源记实际档 4）
@@ -3390,6 +3487,7 @@ object LauncherHook {
                 LiquidGlassShader.setUniforms(
                     shader, params, sourceShader, tier?.shader ?: sourceShader,
                     sourceRect = srcRect, lowResSourceRect = tier?.lowResSrcRect ?: srcRect,
+                    sourceSizeX = sourceWidth, sourceSizeY = sourceHeight,
                 )
                 boundDiv = if (tier != null) wantDiv else 4
             } else {
@@ -3402,6 +3500,7 @@ object LauncherHook {
                         shader, params, null, null,
                         sourceRect = srcRect,
                         lowResSourceRect = divRect,
+                        sourceSizeX = sourceWidth, sourceSizeY = sourceHeight,
                     )
                 } else {
                     val fullSourceShader = LiquidGlassShader.createSourceBitmapShader(renderSource.source)
@@ -3409,6 +3508,7 @@ object LauncherHook {
                         shader, params, fullSourceShader, fullSourceShader,
                         sourceRect = srcRect,
                         lowResSourceRect = srcRect,
+                        sourceSizeX = sourceWidth, sourceSizeY = sourceHeight,
                     )
                     boundDiv = 4
                 }
@@ -3427,14 +3527,14 @@ object LauncherHook {
      * [整屏快照 doc/spec/07 + 2026-08-13] 解析渲染背景源：共享整屏快照，srcRect = 元素当前 region
      * 折算到快照坐标（移动实时跟手，不重抓）。快照缺失 → 异步请求后台 worker 抓屏，本帧 null 回退系统模糊。
      */
-    private fun resolveRenderSource(id: Int, screenRegion: RectF): RenderSource? {
+    private fun resolveRenderSource(id: Int, screenRegion: RectF, keepExtent: Boolean = false): RenderSource? {
         val snap = requestScreenSnapshotAsync()
         if (snap != null && snap.bitmap.width > 0 && snap.bitmap.height > 0 && snap.region.width() > 0f) {
             val scaleX = snap.bitmap.width.toFloat() / snap.region.width()
             val scaleY = snap.bitmap.height.toFloat() / snap.region.height()
             // [doc/spec/83] 开/关/文件夹动画期间壁纸服务按中心放大渲染 → 采样窗先反向折算；
             // 折算系数用相对变化（当前缩放 ÷ 位图烘焙时的缩放），抓屏源/壁纸文件源都正确
-            val region = zoomedRegionForWallpaper(screenRegion, snap.screenRect, snap.wallpaperZoomAtCapture)
+            val region = zoomedRegionForWallpaper(screenRegion, snap.screenRect, snap.wallpaperZoomAtCapture, keepExtent)
             val srcRect = RectF(
                 (region.left - snap.region.left) * scaleX,
                 (region.top - snap.region.top) * scaleY,
@@ -3455,9 +3555,9 @@ object LauncherHook {
      * 只用相对变化 `s = wallpaperZoomScale / baseScale` —— 抓屏若在缩放中进行，位图内容
      * 本身已含缩放，必须除掉，否则会折算两次；壁纸文件源 baseScale=1，退化为直接用当前缩放。
      *
-     * 外扩越界部分夹回快照覆盖区（快照没有屏外内容）；结果退化为空时回退原窗口。
+     * 文件夹保留外扩范围并由着色器处理越界，其余宿主限制在屏幕范围。
      */
-    private fun zoomedRegionForWallpaper(r: RectF, screen: RectF, baseScale: Float): RectF {
+    private fun zoomedRegionForWallpaper(r: RectF, screen: RectF, baseScale: Float, keepExtent: Boolean): RectF {
         val s = if (baseScale > 0f) wallpaperZoomScale / baseScale else wallpaperZoomScale
         if (abs(s - 1f) < WP_SCALE_EPS) return r
         val cx = screen.centerX()
@@ -3469,6 +3569,7 @@ object LauncherHook {
             cy + (r.bottom - cy) / s,
         )
         if (out.width() <= 0f || out.height() <= 0f) return r
+        if (keepExtent) return out
         out.left = out.left.coerceIn(screen.left, screen.right)
         out.right = out.right.coerceIn(out.left, screen.right)
         out.top = out.top.coerceIn(screen.top, screen.bottom)

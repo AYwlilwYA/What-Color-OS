@@ -96,4 +96,25 @@ class LauncherIconMotionTest {
         repeat(360) { world.advance(1f / 60f) }
         assertEquals(10f, b.y, 1f)
     }
+
+    @Test fun diagonalShakeSurvivesFilteringAndSmallAxisChanges() {
+        val detector = Shake()
+        assertFalse(detector.sample(1000, 11.2f, 1f, 2f))
+        assertTrue(detector.accepted)
+        assertFalse(detector.sample(1020, -12f, 1f, 0f))
+        assertFalse(detector.accepted)
+        assertFalse(detector.sample(1180, -8f, 8f, -2f))
+        assertTrue(detector.sample(1340, 10f, 1f, 5f))
+        assertFalse(detector.sample(1450, -13f, 1f, 0f))
+    }
+
+    @Test fun gravityAndBriefOrientationChangesCannotTriggerAlone() {
+        val detector = Shake()
+        repeat(15) { i ->
+            assertFalse(detector.sample(100L * i, 0f, if (i % 2 == 0) 9.81f else -9.81f, 0f))
+        }
+        assertFalse(detector.sample(1800L, 12f, 0f, 0f))
+        assertFalse(detector.sample(2000L, 0f, 12f, 0f))
+        assertFalse(detector.sample(2200L, 0f, 0f, 12f))
+    }
 }

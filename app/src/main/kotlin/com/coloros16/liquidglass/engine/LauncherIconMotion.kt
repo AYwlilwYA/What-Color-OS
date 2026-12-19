@@ -15,22 +15,26 @@ object LauncherIconMotion {
         private var y = 0f
         private var z = 0f
         private var cooldown = 0L
+        var accepted = false
+            private set
 
         // 连续三次方向相反的强加速度脉冲触发一次。
         fun sample(ms: Long, ax: Float, ay: Float, az: Float): Boolean {
+            accepted = false
             val power = ax * ax + ay * ay + az * az
-            if (!power.isFinite() || power < 14f * 14f || ms < cooldown) return false
-            if (count == 0 || ms - start > 680L || ms - last > 360L) {
+            if (!power.isFinite() || power < 10.5f * 10.5f || ms < cooldown) return false
+            if (count == 0 || ms - start > 760L || ms - last > 410L) {
                 start = ms
                 count = 0
             } else {
                 val dot = x * ax + y * ay + z * az
-                if (ms - last < 55L || dot >= 0f || dot * dot < power * (x*x + y*y + z*z) * 0.25f) return false
+                if (ms - last < 50L || dot >= 0f || dot * dot < power * (x*x + y*y + z*z) * 0.12f) return false
             }
             x = ax
             y = ay
             z = az
             last = ms
+            accepted = true
             if (++count < 3) return false
             count = 0
             cooldown = ms + 1200L

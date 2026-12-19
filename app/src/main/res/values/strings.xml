@@ -1068,8 +1068,12 @@
     <string name="wp_effect_aurora">极光</string>
     <string name="wp_effect_starfield">星尘</string>
     <string name="wp_effect_flow">流光</string>
-    <string name="wp_picker_failed">没有找到可用的壁纸选择器</string>
-    <string name="wp_picker_hint">在系统壁纸选择器里选中本服务并应用，返回桌面即可看到效果；改参数后无需重选。</string>
+    <string name="wp_picker_failed">系统无法打开这款动态壁纸的确认页</string>
+    <string name="wp_picker_hint">请在系统预览中确认应用。要联动息屏，请同时应用到锁屏和桌面，息屏显示取决于系统支持。</string>
+    <string name="wp_live_both">桌面和锁屏正在使用这款动态壁纸</string>
+    <string name="wp_live_home">桌面正在使用这款动态壁纸</string>
+    <string name="wp_live_lock">锁屏正在使用这款动态壁纸</string>
+    <string name="wp_live_unconfirmed">未确认这款动态壁纸已生效</string>
 
     <!-- 息屏/锁屏/桌面 设置页 -->
     <string name="settings_aod_group_aod">息屏时</string>

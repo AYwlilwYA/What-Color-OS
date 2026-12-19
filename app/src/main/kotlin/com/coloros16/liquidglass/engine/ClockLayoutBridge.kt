@@ -26,26 +26,47 @@ object ClockLayoutBridge {
     @Volatile
     private var generation = 0L
 
+    private val defaultOwner = Any()
+    private var owner: Any? = null
+    private var consumed = false
+
     /** 布局 hook 是否已装上：没装时安全线不能退场。 */
     fun setConsumerAvailable(available: Boolean) {
         consumer = available
+        if (!available) consumed = false
     }
 
-    /** 发布当前帧自绘钟的屏幕矩形（像素）；非法值按交回处理。 */
-    fun publish(topPx: Float, bottomPx: Float, onLockFace: Boolean) {
+    // 返回是否需要重排通知，按系统最终接收的整数像素去重
+    fun publish(topPx: Float, bottomPx: Float, onLockFace: Boolean, source: Any = defaultOwner): Boolean {
+        if (!onLockFace && lockFace && source !== owner) return false
         if (!topPx.isFinite() || !bottomPx.isFinite() || bottomPx <= topPx || bottomPx <= 0f) {
-            clear()
-            return
+            return clear(source)
         }
+        val changed = lockFace != onLockFace || (onLockFace && bottom.toInt() != bottomPx.toInt())
+        owner = source
         top = topPx
         bottom = bottomPx
         lockFace = onLockFace
         active = true
-        generation++
+        if (changed) {
+            consumed = false
+            generation++
+        }
+        return changed
+    }
+
+    // 只有发布该几何的层可以撤回
+    fun clear(source: Any): Boolean {
+        if (source !== owner) return false
+        val changed = lockFace
+        clear()
+        return changed
     }
 
     /** 交回系统时钟：布局 hook 立即回落到原生几何。 */
     fun clear() {
+        owner = null
+        consumed = false
         active = false
         top = 0f
         bottom = 0f
@@ -59,8 +80,12 @@ object ClockLayoutBridge {
     /** 当前帧画在锁屏面：息屏面的几何不得参与锁屏通知布局。 */
     fun isLockFace(): Boolean = lockFace
 
-    /** 自绘钟在画且布局 hook 已装：此时才允许撤掉旧安全线。 */
-    fun isLayoutFollowing(): Boolean = active && consumer
+    // 系统布局实际采用本次底边后才撤销安全线
+    fun markConsumed() {
+        consumed = consumer && active && lockFace
+    }
+
+    fun isLayoutFollowing(): Boolean = active && lockFace && consumer && consumed
 
     fun topPx(): Float = top
 

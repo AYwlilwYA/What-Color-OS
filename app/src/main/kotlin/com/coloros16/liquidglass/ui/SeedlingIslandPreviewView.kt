@@ -19,6 +19,9 @@ import android.view.ViewConfiguration
 import com.coloros16.liquidglass.engine.SeedlingActivity
 import com.coloros16.liquidglass.engine.SeedlingCardModePolicy
 import com.coloros16.liquidglass.engine.SeedlingCardReveal
+import com.coloros16.liquidglass.engine.SeedlingCardSwitch
+import com.coloros16.liquidglass.engine.SeedlingCapsuleStyle
+import com.coloros16.liquidglass.engine.SeedlingCutoutGeometry
 import com.coloros16.liquidglass.engine.SeedlingDemoCards
 import com.coloros16.liquidglass.engine.SeedlingElement
 import com.coloros16.liquidglass.engine.SeedlingKind
@@ -41,6 +44,13 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
 
     private val density = resources.displayMetrics.density
     private val layoutParams = SeedlingLayoutParams()
+    private val capsulePainter = SeedlingCapsulePainter()
+    private fun previewHole(): SeedlingCutoutGeometry.Hole {
+        val r = 7.2f * density
+        return SeedlingCutoutGeometry.Hole(
+            holeCenterX() - r, holeCenterY() - r, holeCenterX() + r, holeCenterY() + r, width.toFloat(),
+        )
+    }
     private val rect = SeedlingRectSpring(0f, 0f, 114f * density, 30f * density, stiffness = 380f, dampingRatio = 0.62f)
     private val morphSpring = SeedlingSpring(0f, 0f, stiffness = 900f, dampingRatio = 1f)
     private var lastFrameMs = 0L
@@ -84,6 +94,18 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         }
 
     private var expandedId: String? = null
+    private var outgoing: SeedlingActivity? = null
+    private var switchedAt = 0L
+    private var switchDirection = 1
+
+    private fun selectCard(target: SeedlingActivity, direction: Int) {
+        val previous = shownActivity()
+        if (target.id == previous?.id) return
+        outgoing = previous
+        switchedAt = SystemClock.uptimeMillis()
+        switchDirection = direction
+        activity = target
+    }
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -120,7 +142,8 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
     private fun orderedPool(): List<SeedlingActivity> {
         val pool = candidatePool()
         val primary = pool.firstOrNull { it.id == expandedId } ?: return pool
-        return listOf(primary) + pool.filterNot { it.id == primary.id }
+        val index = pool.indexOf(primary)
+        return pool.drop(index) + pool.take(index)
     }
 
     /** 返回展开态要显示的主活动。 */
@@ -158,8 +181,13 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val leftZone = 32f * d
         if (act == null) return 108f * d
         val isMedia = act.expanded.template == SeedlingTemplate.MEDIA || act.kind == SeedlingKind.MEDIA
-        if (isMedia || act.compact.trailing is SeedlingElement.Waveform) {
+        if (isMedia) {
             return (leftZone + holeClearance + 34f * d).coerceIn(104f * d, 122f * d)
+        }
+        if (SeedlingCapsuleStyle.shouldUse(act)) {
+            val hole = previewHole()
+            val natural = capsulePainter.naturalWidth(act, SystemClock.elapsedRealtime(), layoutParams, d, hole)
+            return layoutParams.fitCapsule(natural, width, d, hole, if (orderedPool().size > 1) 32f * d else 0f)
         }
         val rightText = compactRightStatus(act)
         badgePaint.textSize = 11f * d
@@ -212,7 +240,16 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
             }
             else -> (112f * density).coerceAtMost(avail)
         }
-        val left = (width - w) / 2f
+        val left = if (!expand && primary != null && primary.kind != SeedlingKind.MEDIA &&
+            SeedlingCapsuleStyle.shouldUse(primary)
+        ) {
+            val lead = capsulePainter.leadingWidth(primary, SystemClock.elapsedRealtime(), layoutParams, density)
+            val anchor = SeedlingCutoutGeometry.capsuleLeft(
+                previewHole(), width.toFloat(), w, layoutParams.holeGapPx(density), layoutParams.padEndPx(density), lead,
+            )
+            val reserve = if (orderedPool().size > 1) 32f * density else 0f
+            SeedlingCutoutGeometry.compactGroupLeft(anchor, width.toFloat(), w, reserve, 0f)
+        } else (width - w) / 2f
         rect.setTarget(left, top, w, h)
         startFrames()
     }
@@ -232,6 +269,20 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         running = false
+    }
+
+    private val switchClip = Path()
+
+    private fun drawPrimary(canvas: Canvas, act: SeedlingActivity, now: Long, morph: Float, op: Boolean, alpha: Float) {
+        val a = SeedlingTakeoverMotion.contentAlpha(morph)
+        if (a.capsule > 0f) drawCompactContent(canvas, act, regionRect, now, a.capsule * alpha)
+        if (a.card <= 0f) return
+        when {
+            op -> drawOpCardContent(canvas, act, regionRect, a.card * alpha, isPrimary = true)
+            act.expanded.template == SeedlingTemplate.MEDIA || act.kind == SeedlingKind.MEDIA ->
+                drawExpandedMediaCard(canvas, act, regionRect, a.card * alpha)
+            else -> drawExpandedGenericCard(canvas, act, regionRect, a.card * alpha)
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -316,15 +367,28 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         // 绘制胶囊或展开卡片内容，透明度与真机同一交叠曲线
         mediaBtnRects.clear()
         val contentA = SeedlingTakeoverMotion.contentAlpha(morph)
-        if (contentA.capsule > 0f) {
-            if (primary != null) {
-                drawCompactContent(canvas, primary, regionRect, now, contentA.capsule)
+        val old = outgoing
+        val switching = old != null && primary != null && old.id != primary.id &&
+            now - switchedAt < SeedlingCardSwitch.DURATION_MS
+        if (switching) {
+            val frame = SeedlingCardSwitch.sample(now - switchedAt, w, switchDirection)
+            val save = canvas.save()
+            val clip = switchClip.apply {
+                rewind()
+                addRoundRect(regionRect, radius, radius, Path.Direction.CW)
             }
+            canvas.clipPath(clip)
+            canvas.translate(frame.outgoingX, 0f)
+            drawPrimary(canvas, old, now, morph, op, 1f - frame.incomingAlpha)
+            canvas.translate(frame.incomingX - frame.outgoingX, 0f)
+            drawPrimary(canvas, primary, now, morph, op, frame.incomingAlpha)
+            canvas.restoreToCount(save)
+            mediaBtnRects.clear()
+        } else {
+            outgoing = null
+            if (primary != null) drawPrimary(canvas, primary, now, morph, op, 1f)
         }
-        val cardAct = shownActivity() ?: primary
-        if (contentA.card > 0f) {
-            if (op) {
-                if (cardAct != null) drawOpCardContent(canvas, cardAct, regionRect, contentA.card, isPrimary = true)
+        if (contentA.card > 0f && op) {
                 opExtras.forEachIndexed { idx, candidate ->
                     val reveal = SeedlingCardReveal.progress(morph, idx + 1)
                     val cardA = contentA.card * reveal
@@ -334,13 +398,6 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
                         drawOpCardContent(canvas, candidate, cardRect, cardA, isPrimary = false)
                     }
                 }
-            } else if (cardAct != null) {
-                if (cardAct.expanded.template == SeedlingTemplate.MEDIA || cardAct.kind == SeedlingKind.MEDIA) {
-                    drawExpandedMediaCard(canvas, cardAct, regionRect, contentA.card)
-                } else {
-                    drawExpandedGenericCard(canvas, cardAct, regionRect, contentA.card)
-                }
-            }
         }
 
         // 顶部居中前置挖孔指示点始终清晰可见
@@ -349,7 +406,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val needWaveformFrame = morph < 0.5f && primary != null &&
             (primary.expanded.template == SeedlingTemplate.MEDIA || primary.compact.trailing is SeedlingElement.Waveform) &&
             primary.expanded.playing
-        if (activeRect || activeMorph || needWaveformFrame) {
+        if (activeRect || activeMorph || needWaveformFrame || switching) {
             postInvalidateOnAnimation()
         } else {
             running = false
@@ -459,6 +516,19 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
         val leftPad = 6f * d
         val iconSize = 19f * d
         val isMedia = act.expanded.template == SeedlingTemplate.MEDIA || act.kind == SeedlingKind.MEDIA
+
+        if (!isMedia && SeedlingCapsuleStyle.shouldUse(act)) {
+            capsulePainter.draw(
+                canvas, act, SystemClock.elapsedRealtime(), layoutParams, d, previewHole(),
+                bounds.left, bounds.top, bounds.width(), bounds.height(), alpha = alpha,
+                drawIcon = { x, y, size, _ ->
+                    val r = size / 2f
+                    drawActivityBadgeSquare(canvas, act, RectF(x - r, y - r, x + r, y + r), r, 1f)
+                },
+                drawWave = { x, y, r, playing -> drawCompactWaveform(canvas, x + r, y, nowMs, playing, 1f) },
+            )
+            return
+        }
 
         // 左侧贴边圆角封面或渐变图标
         val iconRect = RectF(bounds.left + leftPad, cy - iconSize / 2f, bounds.left + leftPad + iconSize, cy + iconSize / 2f)
@@ -993,9 +1063,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
                     val pool = orderedPool()
                     if (pool.size >= 2) {
                         val nextId = if (dx < 0) pool[1].id else pool.last().id
-                        expandedId = nextId
-                        activity = pool.firstOrNull { it.id == nextId }
-                        retarget()
+                        selectCard(pool.first { it.id == nextId }, if (dx < 0) 1 else -1)
                         invalidate()
                         return true
                     }
@@ -1005,9 +1073,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
                 if (!expanded && hasSatellite && satelliteRect.contains(event.x, event.y)) {
                     val sat = orderedPool().getOrNull(1)
                     if (sat != null) {
-                        expandedId = sat.id
-                        activity = sat
-                        retarget()
+                        selectCard(sat, 1)
                         invalidate()
                         return true
                     }
@@ -1018,9 +1084,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
                     val pool = candidatePool()
                     val newId = SeedlingCardModePolicy.cycleExpanded(cardMode, pool, expandedId ?: shownActivity()?.id, if (dx < 0) 1 else -1)
                     if (newId != null) {
-                        expandedId = newId
-                        activity = pool.firstOrNull { it.id == newId }
-                        retarget()
+                        selectCard(pool.first { it.id == newId }, if (dx < 0) 1 else -1)
                         invalidate()
                     }
                     return true
@@ -1041,9 +1105,7 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
                         event.y >= ct && event.y <= ct + h && event.x >= rect.x.value && event.x <= rect.x.value + rect.w.value
                     }?.value
                     if (hit != null) {
-                        expandedId = hit.id
-                        activity = hit
-                        retarget()
+                        selectCard(hit, 1)
                         invalidate()
                         return true
                     }

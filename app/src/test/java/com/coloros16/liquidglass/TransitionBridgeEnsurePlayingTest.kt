@@ -174,4 +174,84 @@ class TransitionBridgeEnsurePlayingTest {
         b.onSystemProgress(TransitionEdge.LOCK_TO_HOME, 0.0f)
         assertTrue("只宣告 t=0 还没推进，自播必须照起", b.ensurePlaying(TransitionEdge.LOCK_TO_HOME, 800L))
     }
+
+    @Test
+    fun endpointJumpNeverPublishesDestinationBeforeSelfTiming() {
+        for (edge in TransitionEdge.values()) {
+            fakeNow = 0L
+            val b = bridge()
+            val values = mutableListOf<Float>()
+            b.clock.subscribe { _, _, progress, _, _ -> values.add(progress) }
+            b.onSystemProgress(edge, 0f)
+            assertTrue(b.onSystemProgress(edge, 1f))
+            assertEquals(0f, b.evaluateNow().t, 0f)
+            assertTrue(b.ensurePlaying(edge, 1000L))
+            fakeNow = 400L
+            assertTrue(b.advance())
+            assertFalse(b.onSystemProgress(edge, 1f))
+            assertTrue(values.all { it < 1f })
+            assertTrue(b.clock.state().t > 0f)
+            fakeNow = 1400L
+            assertFalse(b.advance())
+            assertEquals(1f, b.clock.state().t, 0f)
+            assertFalse(b.onSystemProgress(edge, 0.98f))
+            assertFalse(b.ensurePlaying(edge, 1000L))
+            assertEquals(1f, b.clock.state().t, 0f)
+        }
+    }
+
+    @Test
+    fun stallResumesEveryUnfinishedPositionAndSettlesOnce() {
+        for (edge in TransitionEdge.values()) {
+            for (step in 0..99) {
+                fakeNow = 0L
+                val b = bridge()
+                val progress = step / 100f
+                b.onSystemProgress(edge, 0f)
+                b.onSystemProgress(edge, progress)
+                fakeNow = 79L
+                assertFalse(b.clock.pumpStalled())
+                fakeNow = 80L
+                assertTrue(b.clock.pumpStalled())
+                assertTrue(b.ensurePlaying(edge, 1000L))
+                assertEquals(progress, b.clock.state().t, 0f)
+                fakeNow = 1080L
+                assertFalse(b.advance())
+                assertEquals(1f, b.clock.state().t, 0f)
+                assertFalse(b.clock.pumpStalled())
+                assertFalse(b.ensurePlaying(edge, 1000L))
+            }
+        }
+    }
+
+    @Test
+    fun staleTailDoesNotRewindRecoveryAndReverseCanInterrupt() {
+        val b = bridge()
+        val edge = TransitionEdge.AOD_TO_HOME
+        b.onSystemProgress(edge, 0f)
+        b.onSystemProgress(edge, 0.95f)
+        fakeNow += 80L
+        assertTrue(b.ensurePlaying(edge, 1000L))
+        fakeNow += 25L
+        assertTrue(b.advance())
+        b.onSystemProgress(edge, 0.96f)
+        assertEquals(0.975f, b.clock.state().t, 0.0001f)
+        b.onSystemProgress(TransitionEdge.HOME_TO_AOD, 0.03f)
+        assertEquals(TransitionEdge.HOME_TO_AOD, b.clock.state().edge)
+        assertEquals(0.03f, b.clock.state().t, 0f)
+        assertEquals(ClockSource.SYSTEM_PUMP, b.clock.state().source)
+    }
+
+    @Test
+    fun canceledPumpCannotResumeLater() {
+        val b = bridge()
+        b.onSystemProgress(TransitionEdge.AOD_TO_HOME, 0.998f)
+        b.clock.reset()
+        fakeNow += 1000L
+        assertFalse(b.clock.pumpStalled())
+        assertFalse(b.advance())
+        assertFalse(b.evaluateNow().active)
+        assertTrue(b.onSystemProgress(TransitionEdge.AOD_TO_HOME, 1f))
+        assertEquals(0f, b.clock.state().t, 0f)
+    }
 }

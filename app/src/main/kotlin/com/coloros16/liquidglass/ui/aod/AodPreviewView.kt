@@ -3378,7 +3378,7 @@ class AodPreviewView @JvmOverloads constructor(
         val effT = if (scrubP >= 0f) scrubT else t
         SailLensMotion.fade(effEdge, effT, sailFade)
         val aodWeight = AodClockEntry.weightOf(effEdge, effT, scene)
-        val a = 1f - (1f - sailFade.aodClockAlpha) * aodWeight
+        val a = AodClockVisibility.lensFactor(sailFade.aodClockAlpha, aodWeight)
         logClockFade(effEdge, effT, a)
         return a
     }

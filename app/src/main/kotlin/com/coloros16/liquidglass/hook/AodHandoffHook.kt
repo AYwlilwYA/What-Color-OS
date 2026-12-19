@@ -25,6 +25,7 @@ import com.coloros16.liquidglass.engine.StyleCapabilities
 import com.coloros16.liquidglass.engine.TransitionBridge
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.TransitionEvaluator
+import com.coloros16.liquidglass.engine.TransitionInstanceGuard
 import com.coloros16.liquidglass.engine.TransitionProfile
 import com.coloros16.liquidglass.engine.to
 import com.coloros16.liquidglass.engine.effect.HomeMotion
@@ -117,6 +118,7 @@ object AodHandoffHook {
     private val selfTimeSerial = AtomicLong()
 
     @Volatile private var installed = false
+    @Volatile private var emitMounted = false
     @Volatile private var gateEnabled = false
     @Volatile private var gateReadAt = 0L
     @Volatile private var revealByFrame = false
@@ -188,7 +190,9 @@ object AodHandoffHook {
             } catch (t: Throwable) {
                 Lg.e(TAG, "aod-install $METHOD_START 失败 ${t.javaClass.simpleName}: ${t.message}", t)
             }
-            hook += mountEmit(api, repo, loader)
+            val emitCount = mountEmit(api, repo, loader)
+            emitMounted = emitCount > 0
+            hook += emitCount
             val update = resolveUpdateMethod(repo, state, cont)
             if (update == null) {
                 Lg.e(TAG, "aod-install $METHOD_UPDATE 两种签名都取不到，进度泵不可用")
@@ -253,6 +257,7 @@ object AodHandoffHook {
     fun shutdownForHotReload() {
         unregisterScreenReceiver()
         installed = false
+        emitMounted = false
         bridge = null
         currentEdge = null
         lastRealScene = null
@@ -338,6 +343,10 @@ object AodHandoffHook {
         }
         val from = stepFromGetter?.let { safeEnumName(it, step) }
         val to = stepToGetter?.let { safeEnumName(it, step) }
+        if (stateName == TransitionInstanceGuard.CANCELED && !v2Active()) {
+            if (from == lastFrom && to == lastTo) cancelSystemEdge()
+            return
+        }
         if (from != null) lastFrom = from
         if (to != null) lastTo = to
         lastProgress = normalizeProgress(stepValueGetter?.invoke(step) as? Float ?: Float.NaN)
@@ -382,7 +391,7 @@ object AodHandoffHook {
      *
      * 单次延迟、边变了就作废，不是固定间隔轮询。
      */
-    private fun armSelfTimedWatch() {
+    private fun armSelfTimedWatch(delayMs: Long = SELFTIME_WATCH_MS) {
         val edge = currentEdge ?: return
         val b = bridge ?: return
         if (!refreshGate()) return
@@ -404,7 +413,7 @@ object AodHandoffHook {
                     logThrottled("aod-selftime-edge-moved", "边已换 edge=$edge now=$currentEdge 本次不判")
                     return@postDelayed
                 }
-                if (!refreshGate()) {
+                if (!refreshGate() || v2Active()) {
                     logThrottled("aod-selftime-gate", "门控关闭，不补播 edge=$edge")
                     return@postDelayed
                 }
@@ -432,7 +441,7 @@ object AodHandoffHook {
                     )
                 }
             },
-            SELFTIME_WATCH_MS,
+            delayMs,
         )
     }
 
@@ -611,6 +620,8 @@ object AodHandoffHook {
 
     private fun recordUpdate(id: Any?, raw: Any?, st: Any?) {
         updateHits.incrementAndGet()
+        // 汇聚点在系统核对转场编号后触发，未挂上时才由原始进度补位。
+        if (emitMounted && !v2Active()) return
         val stateName = st?.toString() ?: "?"
         // 实例已收尾：迟到进度不得改写状态或喂桥，否则旧边会把已落位画面重新拉回中途
         if (instanceGuard.shouldDrop(stateName)) {
@@ -619,6 +630,10 @@ object AodHandoffHook {
             return
         }
         lastUuid = (id as? UUID)?.toString()?.take(8) ?: "?"
+        if (stateName == TransitionInstanceGuard.CANCELED && !v2Active()) {
+            cancelSystemEdge()
+            return
+        }
         lastProgress = normalizeProgress(raw as? Float ?: Float.NaN)
         lastState = stateName
         if (!guard.stillCurrent(lastStartToken)) {
@@ -627,6 +642,23 @@ object AodHandoffHook {
         }
         feedBridge()
         instanceGuard.onState(stateName)
+    }
+
+    private fun v2Active() = com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.gateOpen()
+
+    // 清除已取消边的补播任务、进度和舞台占用。
+    private fun cancelSystemEdge() {
+        instanceGuard.onState(TransitionInstanceGuard.CANCELED)
+        selfTimeSerial.incrementAndGet()
+        val edge = currentEdge ?: return
+        currentEdge = null
+        lastState = TransitionInstanceGuard.CANCELED
+        lastProgress = Float.NaN
+        bridge?.clock?.reset()
+        if (refreshGate()) {
+            notifyStageEdge(null)
+            logThrottled("aod-edge-cancel", "edge=$edge")
+        }
     }
 
     private fun resolveEdge(): TransitionEdge? {
@@ -666,7 +698,10 @@ object AodHandoffHook {
         if (progress.isNaN()) return
         noteSupersede(bridge, edge)
         val before = bridge.clock.state()
-        bridge.onSystemProgress(edge, progress)
+        if (bridge.onSystemProgress(edge, progress)) {
+            logThrottled("aod-endpoint-hold", "edge=$edge")
+            armSelfTimedWatch(delayMs = 0L)
+        }
         val after = bridge.clock.state()
         if (before.t != after.t || before.source != after.source || before.playing != after.playing) {
             logThrottled(

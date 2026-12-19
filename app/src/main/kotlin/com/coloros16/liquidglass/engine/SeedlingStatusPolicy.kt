@@ -60,6 +60,7 @@ object SeedlingStatusPolicy {
                 template = SeedlingTemplate.STATUS,
                 title = if (full) "已充满" else "充电中",
                 subtitle = chargingSubtitle(level, plugType),
+                progressFraction = clampLevel(level) / 100f,
             ),
             expandable = false,
             hideWhenSourceForeground = false,

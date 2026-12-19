@@ -109,7 +109,7 @@ object SeedlingHeadsUpHook {
         val fed = SeedlingNotifSource.onHeadsUp(key)
         val main = SeedlingIslandWindow.isCurrentMain(SeedlingNotifSource.activityIdOf(key))
         val suppressWanted = interrupt && fed && main && SeedlingTakeoverHook.headsUpSuppress() &&
-            SeedlingTakeoverHook.takeoverEnabled() && SeedlingSceneGate.visibleNow()
+            SeedlingTakeoverHook.takeoverEnabled() && SeedlingSceneGate.visibleNow() && SeedlingIslandWindow.isIslandVisible()
         logThrottled(
             "seedling-headsup-$key",
             "seedling-headsup: decide=$method pkg=$pkg key=$key interrupt=$interrupt reason=${decisionReason(original)} fed=$fed main=$main suppress=$suppressWanted",

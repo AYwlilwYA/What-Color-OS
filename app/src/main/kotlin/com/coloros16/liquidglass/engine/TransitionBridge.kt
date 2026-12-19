@@ -26,10 +26,9 @@ class TransitionBridge(
         dstCapabilities = dst
     }
 
-    /** 系统进度泵写入（息屏↔锁屏等有原生进度的边）。 */
-    fun onSystemProgress(edge: TransitionEdge, t: Float) {
-        clock.setT(edge, t, ClockSource.SYSTEM_PUMP)
-    }
+    // 写入系统进度并报告是否需要为端点直跳补播。
+    fun onSystemProgress(edge: TransitionEdge, t: Float): Boolean =
+        clock.acceptSystemProgress(edge, t)
 
     /** 宿主只给分段进度时：把直连边的总进度拆成两段，供只认识分段边的渲染方使用。 */
     fun onSegmentedProgress(edge: TransitionEdge, t: Float): SegmentSample =
@@ -83,7 +82,7 @@ class TransitionBridge(
         // 系统把息屏边从半程带到端点（如灭屏途中反向唤醒）⇒ 这条边已由系统走完；
         // 随后到达的状态回调不得再从 0 重播，否则会闪一帧目标态再整段重演。
         if (sameEdge && !state.playing && state.t >= 1f &&
-            PumpSourcePolicy.systemDriven(edge) && clock.pumpSawMid()
+            clock.pumpSawMid()
         ) {
             return false
         }

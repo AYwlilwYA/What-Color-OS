@@ -16,6 +16,23 @@ class AodWallpaperTakeoverContractTest {
         File("src/main/kotlin/com/coloros16/liquidglass/$path").readText()
 
     @Test
+    fun liveWallpaperConfirmsTheRequestedComponentOnly() {
+        val activity = src("ui/SettingsActivity.kt")
+        for (service in listOf("Lg2DWallpaperService", "Lg3DWallpaperService")) {
+            assertTrue(activity.contains("wallpaperConfirmation($service::class.java)"))
+        }
+        val confirm = activity.substringAfter("private fun wallpaperConfirmation(")
+            .substringBefore("private fun refreshWallpaperSourceText(")
+        assertTrue(confirm.contains("WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER"))
+        assertTrue(confirm.contains("WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, ComponentName(this, service)"))
+        assertFalse(confirm.contains("FLAG_ACTIVITY_NEW_TASK"))
+        assertFalse(confirm.contains("ACTION_LIVE_WALLPAPER_CHOOSER"))
+        assertTrue(confirm.contains("manager.wallpaperInfo?.component == target"))
+        assertTrue(confirm.contains("manager.getWallpaperInfo(WallpaperManager.FLAG_LOCK)?.component == target"))
+        assertTrue(confirm.contains("else -> R.string.wp_live_unconfirmed"))
+    }
+
+    @Test
     fun eachStateCarriesItsOwnWallpaperTarget() {
         val ui = src("ui/aod/AodSettingsUi.kt")
         for (state in listOf("AOD", "LOCK", "HOME")) {

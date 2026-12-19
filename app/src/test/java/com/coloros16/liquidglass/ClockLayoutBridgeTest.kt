@@ -1,6 +1,9 @@
 package com.coloros16.liquidglass
 
 import com.coloros16.liquidglass.engine.ClockLayoutBridge
+import com.coloros16.liquidglass.engine.ClockNotificationBounds
+import com.coloros16.liquidglass.engine.ClockPerspective
+import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,6 +11,12 @@ import org.junit.Test
 
 /** 自绘钟几何桥：发布 / 失效 / 消费方门控。 */
 class ClockLayoutBridgeTest {
+
+    @Before
+    fun reset() {
+        ClockLayoutBridge.clear()
+        ClockLayoutBridge.setConsumerAvailable(false)
+    }
 
     @Test
     fun freshBridgeIsInactiveAndNotFollowing() {
@@ -24,10 +33,42 @@ class ClockLayoutBridgeTest {
         val before = ClockLayoutBridge.generation()
         ClockLayoutBridge.publish(100f, 260f, true)
         assertTrue(ClockLayoutBridge.isActive())
+        assertFalse(ClockLayoutBridge.isLayoutFollowing())
+        ClockLayoutBridge.markConsumed()
         assertTrue(ClockLayoutBridge.isLayoutFollowing())
         assertEquals(100f, ClockLayoutBridge.topPx(), 0f)
         assertEquals(260f, ClockLayoutBridge.bottomPx(), 0f)
-        assertTrue("每次发布必须换代号", ClockLayoutBridge.generation() > before)
+        assertTrue("首次发布必须换代号", ClockLayoutBridge.generation() > before)
+    }
+
+    @Test
+    fun oldOwnerCannotRemoveReplacementOrOverwriteItWithAod() {
+        val old = Any()
+        val current = Any()
+        ClockLayoutBridge.setConsumerAvailable(true)
+        assertTrue(ClockLayoutBridge.publish(100f, 260f, true, old))
+        ClockLayoutBridge.markConsumed()
+        val generation = ClockLayoutBridge.generation()
+        assertFalse(ClockLayoutBridge.publish(110f, 260.9f, true, current))
+        assertFalse(ClockLayoutBridge.clear(old))
+        assertFalse(ClockLayoutBridge.publish(120f, 900f, false, old))
+        assertTrue(ClockLayoutBridge.isLayoutFollowing())
+        assertEquals(generation, ClockLayoutBridge.generation())
+        assertTrue(ClockLayoutBridge.publish(100f, 261f, true, current))
+        assertFalse(ClockLayoutBridge.isLayoutFollowing())
+        assertTrue(ClockLayoutBridge.clear(current))
+        assertFalse(ClockLayoutBridge.clear(current))
+    }
+
+    @Test
+    fun infoAndStretchAndRotationAffectClockBottom() {
+        val flat = ClockPerspective.FLAT
+        assertEquals(150f, ClockNotificationBounds.halfHeight(200f, 480f, 136f, 1f, 0f, flat), 0.001f)
+        assertEquals(360f, ClockNotificationBounds.halfHeight(200f, 480f, 180f, 2f, 0f, flat), 0.001f)
+        assertEquals(240f, ClockNotificationBounds.halfHeight(200f, 480f, 180f, 2f, 90f, flat), 0.001f)
+        val tilt = ClockPerspective.Tilt(30f, 15f)
+        val expected = ClockPerspective.bounds(0f, 0f, 240f, 180f, 480f, 400f, tilt)[3]
+        assertEquals(expected, ClockNotificationBounds.halfHeight(200f, 480f, 180f, 1f, 0f, tilt), 0.001f)
     }
 
     @Test

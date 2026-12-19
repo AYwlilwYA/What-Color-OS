@@ -19,6 +19,9 @@ data class SeedlingCompact(
     val label: String = "",
     val trailing: SeedlingElement? = null,
     val contentId: String = "",
+    val leftColorArgb: Int? = null,
+    val rightColorArgb: Int? = null,
+    val progressColorArgb: Int? = null,
 )
 
 data class SeedlingAction(
@@ -107,7 +110,7 @@ data class SeedlingLayout(
 
 /**
  * 活动调度器：upsert/remove → 优先级择优主岛，其余排队。
- * 评分：被隐藏 -1；展开中 1000；过期降 1000；消息超时降级 demotedPriority；导航类保底 62；同分新者优先。
+ * 评分：被隐藏 -1；展开或手选后按基础排序循环；过期降 1000；消息超时降级 demotedPriority；导航类保底 62；同分新者优先。
  * 划掉=进隐藏集（活动保留可召回），remove=活动彻底消失；TIMER 响铃中（priority 85）不可划掉。
  * 同来源消息去重：同 source 的 MESSAGE 只留最新一条。
  */
@@ -199,7 +202,7 @@ class SeedlingScheduler {
             compareByDescending<SeedlingActivity> { score(it, nowElapsedMs, staleMs) }
                 .thenByDescending { it.updatedAtElapsedMs },
         )
-        val selectedIndex = if (expandedId == null) candidates.indexOfFirst { it.id == compactSelectedId } else -1
+        val selectedIndex = candidates.indexOfFirst { it.id == (expandedId ?: compactSelectedId) }
         val ordered = if (selectedIndex > 0) candidates.drop(selectedIndex) + candidates.take(selectedIndex) else candidates
         val main = ordered.firstOrNull()
         val rest = ordered.drop(1)
@@ -213,7 +216,6 @@ class SeedlingScheduler {
 
     private fun score(a: SeedlingActivity, now: Long, staleMs: Long): Int {
         if (a.id in hiddenIds) return -1
-        if (a.id == expandedId) return 1000
         var s = a.priority
         val demote = a.demoteAfterMs
         if (demote != null && a.updatedAtElapsedMs > 0 && now - a.updatedAtElapsedMs >= demote) {
@@ -221,7 +223,9 @@ class SeedlingScheduler {
         }
         if (a.navigation) s = maxOf(s, 62)
         if (a.exclusive) s += 500
-        if (staleMs > 0 && a.updatedAtElapsedMs > 0 && now - a.updatedAtElapsedMs > staleMs) s -= 1000
+        if ((a.staleAtElapsedMs > 0 && now >= a.staleAtElapsedMs) ||
+            (staleMs > 0 && a.updatedAtElapsedMs > 0 && now - a.updatedAtElapsedMs > staleMs)
+        ) s -= 1000
         return s
     }
 }

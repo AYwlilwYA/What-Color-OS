@@ -24,8 +24,8 @@ class ClockLayoutEdgeAnchorContractTest {
 
     @Test
     fun layerKeepsLockTargetAnchor() {
-        assertTrue("锚点字段", layer.contains("private var lockLayoutCenterY = Float.NaN"))
-        assertTrue("绑定入口", layer.contains("fun bindLockLayoutAnchor(centerY: Float, scale: Float)"))
+        assertTrue("锚点字段", layer.contains("private var lockLayoutAnchor: ClockAnchor? = null"))
+        assertTrue("绑定入口", layer.contains("fun bindLockLayoutAnchor(anchor: ClockAnchor?, offsetY: Float, transition: Boolean)"))
         assertTrue("NaN 视为未启用", layer.contains("private fun sameFloat(a: Float, b: Float)"))
     }
 
@@ -33,12 +33,13 @@ class ClockLayoutEdgeAnchorContractTest {
     fun edgePublishesLockTargetNotPose() {
         assertTrue(
             "只在锁屏面边内替换",
-            layer.contains("surface == SceneState.LOCK && worldEdge != null && !lockAnchorY.isNaN()"),
+            layer.contains("if (surface == SceneState.LOCK)") &&
+                layer.contains("if (lockLayoutTransition) lockLayoutAnchor else null"),
         )
-        assertTrue("按锚点字号换算", layer.contains("ClockLayout.fontPx(w, h, lockLayoutScale)"))
+        assertTrue("按锚点字号换算", layer.contains("ClockLayout.fontPx(w, h, target.scale)"))
         assertTrue(
             "发布锁屏底边",
-            layer.contains("ClockLayoutBridge.publish(lockCy - lockHalf, lockCy + lockHalf, true)"),
+            layer.contains("ClockLayoutBridge.publish(lockCy - lockHalf, lockCy + lockHalf, true, layoutOwner)"),
         )
     }
 
@@ -46,14 +47,15 @@ class ClockLayoutEdgeAnchorContractTest {
     fun settledStillPublishesRealPose() {
         assertTrue(
             "静止帧仍发布真实姿态",
-            layer.contains("ClockLayoutBridge.publish(cy - halfBlock, cy + halfBlock, surface == SceneState.LOCK)"),
+            layer.contains("val lockCy = if (target != null) (target.centerY + lockLayoutOffset) * h else cy") &&
+                layer.contains("anchor?.stretchY ?: clock.stretchY"),
         )
     }
 
     @Test
     fun handbackClearsAnchor() {
-        assertTrue("交回清锚点", layer.contains("lockLayoutScale = Float.NaN"))
-        assertTrue("释放清锚点", layer.contains("greeting = false\n        lockLayoutCenterY = Float.NaN"))
+        assertTrue("交回清锚点", layer.substringAfter("if (clock == null) {").trimStart().startsWith("lockLayoutAnchor = null"))
+        assertTrue("释放清锚点", layer.substringAfter("selfClock = null").substringBefore("releaseLockLayout()").contains("lockLayoutAnchor = null"))
     }
 
     @Test
@@ -64,7 +66,8 @@ class ClockLayoutEdgeAnchorContractTest {
             stage.split("bindEdgeAnchors(layer, surface, edge)").size,
         )
         assertTrue("按锁屏锚点取值", stage.contains("machine.anchorOf(SceneState.LOCK)"))
-        assertTrue("只在锁屏面绑", stage.contains("surface == EditSurface.LOCK && machine.hasAnchor(SceneState.LOCK)"))
+        assertTrue("锁屏面与到达锁屏的幕布都绑定", stage.contains("surface == EditSurface.LOCK || edge?.to == SceneState.LOCK"))
+        assertTrue("边末计入静态编辑偏移", stage.contains("layer.bindLockLayoutAnchor(lock, clockElementOffset(EditSurface.LOCK).dy, edge != null)"))
     }
 
     @Test

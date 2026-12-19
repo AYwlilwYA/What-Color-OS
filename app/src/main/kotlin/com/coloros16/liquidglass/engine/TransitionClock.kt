@@ -61,7 +61,24 @@ class TransitionClock(
     @Synchronized
     fun pumpStalled(now: Long = nowMs(), thresholdMs: Long = 80L): Boolean =
         edge != null && source == ClockSource.SYSTEM_PUMP && !playing &&
-            t < 0.95f && pumpLastWriteMs > 0L && (now - pumpLastWriteMs) >= thresholdMs
+            t < 1f && (now - pumpLastWriteMs) >= thresholdMs
+
+    // 无中间帧的终值只宣告起播，返回是否需要内部时间轴。
+    @Synchronized
+    fun acceptSystemProgress(edge: TransitionEdge, value: Float): Boolean {
+        if (!value.isFinite()) return false
+        val same = this.edge == edge
+        if (same && source == ClockSource.INTERNAL_TIMELINE) {
+            if (!playing && t >= 1f && value > 0f) return false
+            if (playing && value < t && playFromT > 0f) return false
+        }
+        if (value >= 1f && (!same || !pumpSawMid)) {
+            if (!same) setT(edge, 0f, ClockSource.SYSTEM_PUMP)
+            return !playing && t == 0f
+        }
+        setT(edge, value, ClockSource.SYSTEM_PUMP)
+        return false
+    }
 
     @Synchronized
     fun state(): ClockState = ClockState(edge, source, t, playing, revision)
@@ -77,7 +94,7 @@ class TransitionClock(
     fun setT(edge: TransitionEdge, value: Float, source: ClockSource) {
         val clamped = clamp01(value)
         if (source == ClockSource.SYSTEM_PUMP) {
-            if (pumpEdge != edge) {
+            if (pumpEdge != edge || this.edge != edge || (clamped == 0f && pumpT != 0f)) {
                 pumpEdge = edge
                 pumpSawMovement = false
                 pumpSawMid = clamped > 0f && clamped < 1f

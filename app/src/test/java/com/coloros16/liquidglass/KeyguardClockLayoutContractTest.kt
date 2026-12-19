@@ -40,13 +40,16 @@ class KeyguardClockLayoutContractTest {
         val bind = body(src, "bindSelfClock")
         assertTrue(
             "交回系统钟必须清桥",
-            bind.contains("if (clock == null) {") && bind.contains("ClockLayoutBridge.clear()"),
+            bind.contains("if (clock == null) {") && bind.contains("releaseLockLayout()"),
         )
         val release = body(src, "release")
-        assertTrue("撤层必须清桥", release.contains("ClockLayoutBridge.clear()"))
+        assertTrue("撤层必须清桥", release.contains("releaseLockLayout()"))
+        assertTrue("只清本层", body(src, "releaseLockLayout").contains("ClockLayoutBridge.clear(layoutOwner)"))
+        assertTrue("脱离窗口清桥", body(src, "onDetachedFromWindow").contains("releaseLockLayout()"))
         val draw = body(src, "drawSelfClock")
         assertTrue("发布必须在绘制入口", draw.contains("ClockLayoutBridge.publish("))
         assertTrue("只有锁屏面才允许参与锁屏布局", draw.contains("surface == SceneState.LOCK"))
+        assertTrue("通知区底边变化请求重排", draw.contains("KeyguardClockLayoutHook.requestLayout(this)"))
     }
 
     @Test
@@ -73,6 +76,9 @@ class KeyguardClockLayoutContractTest {
         assertTrue("C15 通知 padding 用绝对底边（与原生同分支）", src.contains("return bottom"))
         assertTrue("日志必须带原生原值", src.contains("original="))
         assertTrue("装成后登记消费方", src.contains("ClockLayoutBridge.setConsumerAvailable(true)"))
+        assertTrue("系统实际消费后确认", src.contains("ClockLayoutBridge.markConsumed()"))
+        assertTrue("原生通知面板口径", src.contains("positionClockAndNotifications"))
+        assertTrue("主线程合并请求", src.contains("if (pending ||") && src.contains("main.post {"))
         assertTrue("不得轮询", !src.contains("while (") && !src.contains("Thread.sleep"))
     }
 

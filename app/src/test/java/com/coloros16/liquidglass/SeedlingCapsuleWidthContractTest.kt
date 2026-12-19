@@ -43,26 +43,26 @@ class SeedlingCapsuleWidthContractTest {
 
     @Test
     fun shortLabelHugsTextExactly() {
-        // 内边距 28 + 图标 16 + 间隙 8 + 文字 20 = 72（不再被固定下限撑宽）
-        assertEquals(72f, compute(label = "Hi", textPx = 20f), 0.01f)
+        // 内边距 10 + 图标 20 + 间隙 8 + 文字 20 = 58（不再被固定下限撑宽）
+        assertEquals(58f, compute(label = "Hi", textPx = 20f), 0.01f)
     }
 
     @Test
     fun longLabelGrowsWithMeasuredText() {
-        // 上限文本预算 648-28-16=604；28+16+8+604=656
+        // 上限文本预算 648-10-20=618，10+20+8+618=656
         assertEquals(656f, compute(label = "long", textPx = 1000f), 0.01f)
     }
 
     @Test
     fun emptyLabelKeepsOnlyIconAndPadding() {
-        // 28+16+8 = 52，不补空文字位
-        assertEquals(52f, compute(label = "", textPx = 500f), 0.01f)
+        // 10+20+8 = 38，不补空文字位
+        assertEquals(38f, compute(label = "", textPx = 500f), 0.01f)
     }
 
     @Test
     fun timerUsesDigitsNotLabel() {
-        // 数字 200px + 4dp → 28+16+8+204=256
-        assertEquals(256f, compute(timerDigits = "00:05", isTimer = true, label = "ignored", textPx = 200f), 0.01f)
+        // 数字 200px + 4dp → 10+20+8+204=242
+        assertEquals(242f, compute(timerDigits = "00:05", isTimer = true, label = "ignored", textPx = 200f), 0.01f)
     }
 
     @Test
@@ -90,8 +90,8 @@ class SeedlingCapsuleWidthContractTest {
     fun wrapAroundCenteredHoleAddsOnlyHoleAndGaps() {
         val hole = SeedlingCutoutGeometry.Hole(420f, 0f, 540f, 120f, 1080f)
         val w = compute(label = "Hi", hole = hole, wrap = true, textPx = 20f)
-        // 纯内容 72 + 孔 120 + 多出的一侧间隙 8 = 200；孔站位固定但不再多留空位
-        assertEquals(200f, w, 0.01f)
+        // 纯内容 58 + 孔 120 + 多出的一侧间隙 8 = 186；孔站位固定但不再多留空位
+        assertEquals(186f, w, 0.01f)
         assertTrue("包孔宽度须覆盖孔加两侧间隙", w >= 120f + 8f * 2f)
     }
 

@@ -875,7 +875,7 @@ object Prefs {
 
     /** 接管岛摆放：胶囊端部内边距 dp（4~32）。 */
     const val KEY_SEEDLING_PAD_END_DP = "seedling_pad_end_dp"
-    const val DEFAULT_SEEDLING_PAD_END_DP = 14f
+    const val DEFAULT_SEEDLING_PAD_END_DP = 5f
 
     /** 接管岛摆放：副岛与主岛间距 dp（0~16）。 */
     const val KEY_SEEDLING_SATELLITE_GAP_DP = "seedling_satellite_gap_dp"

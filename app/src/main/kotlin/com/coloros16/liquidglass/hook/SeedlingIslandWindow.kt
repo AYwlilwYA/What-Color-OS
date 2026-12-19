@@ -35,8 +35,12 @@ import com.coloros16.liquidglass.engine.SeedlingAlertPolicy
 import com.coloros16.liquidglass.engine.SeedlingAnimType
 import com.coloros16.liquidglass.engine.SeedlingAutoCollapse
 import com.coloros16.liquidglass.engine.SeedlingCapsuleWidth
+import com.coloros16.liquidglass.ui.SeedlingCapsulePainter
+import com.coloros16.liquidglass.sf.SfGlassChannel
 import com.coloros16.liquidglass.engine.SeedlingCardModePolicy
 import com.coloros16.liquidglass.engine.SeedlingCardReveal
+import com.coloros16.liquidglass.engine.SeedlingCardSwitch
+import com.coloros16.liquidglass.engine.SeedlingCapsuleStyle
 import com.coloros16.liquidglass.engine.SeedlingCardTransform
 import com.coloros16.liquidglass.engine.SeedlingCrossfade
 import com.coloros16.liquidglass.engine.SeedlingCutoutGeometry
@@ -78,7 +82,7 @@ object SeedlingIslandWindow {
     private const val WINDOW_TITLE = "LgIsland"
     private const val TICK_INTERVAL_MS = 250L
     private const val MILESTONE_SWEEP_MS = 1200L
-    private const val CARD_SWITCH_MS = 220L
+    private const val CARD_SWITCH_MS = SeedlingCardSwitch.DURATION_MS
     private const val POP_IN_DAMPING = 0.62f
 
     private val throttleAt = ConcurrentHashMap<String, Long>()
@@ -349,7 +353,9 @@ object SeedlingIslandWindow {
             if (dragActiveX || dragActiveY) anyActive = true
 
             val alphaActive = bodyAlphaSpring.advance(dtSec)
+            val wasVisible = v.bodyAlpha > 0.01f
             v.bodyAlpha = bodyAlphaSpring.value.coerceIn(0f, 1f)
+            if (!wasVisible && v.bodyAlpha > 0.01f) scheduleTickIfNeeded()
             if (alphaActive) {
                 anyActive = true
             } else if (bodyAlphaSpring.target <= 0.01f && activity == null) {
@@ -527,8 +533,10 @@ object SeedlingIslandWindow {
                 laneEpochMs = SystemClock.uptimeMillis()
             } else if (newMain.id != prevId) {
                 laneEpochMs = SystemClock.uptimeMillis()
-                startContentCrossfade(prevLabel ?: "")
-            } else if (newMain.kind != SeedlingKind.TIMER && newMain.compact.label != prevLabel) {
+                previousActivity?.let { islandView?.beginCardSwitch(it, 1) }
+            } else if (newMain.kind != SeedlingKind.TIMER && newMain.compact.label != prevLabel &&
+                !SeedlingCapsuleStyle.shouldUse(newMain)
+            ) {
                 laneEpochMs = SystemClock.uptimeMillis()
                 startContentCrossfade(prevLabel ?: "")
             }
@@ -607,6 +615,7 @@ object SeedlingIslandWindow {
                     removeInternal()
                 }
             } else if (activity != null) {
+                activity = relayout().main ?: return@post
                 val ctx = BlurDrawHook.resolveSystemUiContext() ?: Lg.processContext()
                 if (ctx != null) showInternal(ctx, popFromCutout = true)
             }
@@ -614,6 +623,7 @@ object SeedlingIslandWindow {
     }
 
     private fun showInternal(ctx: Context, popFromCutout: Boolean) {
+        if (activity == null || !SeedlingSceneGate.allowAttach()) return
         try {
             val appCtx = ctx.applicationContext ?: ctx
             val wmgr = windowManager
@@ -715,6 +725,11 @@ object SeedlingIslandWindow {
         val centered = holeKind == SeedlingCutoutGeometry.CutoutKind.CENTER ||
             holeKind == SeedlingCutoutGeometry.CutoutKind.WATERDROP
         val wrap = hole != null && (follow || centered)
+        if (act != null && !isCompactMediaActivity(act) && SeedlingCapsuleStyle.shouldUse(act)) {
+            val cutout = hole.takeIf { wrap }
+            val natural = capsulePainter.naturalWidth(act, SystemClock.elapsedRealtime(), params, d, cutout)
+            return params.fitCapsule(natural, screenW, d, cutout, compactAccessoryWidth() + 2f * compactBracketEdge())
+        }
         val timerAct = act?.takeIf { it.kind == SeedlingKind.TIMER }
         val timerDigits = timerAct?.let {
             SeedlingTimerText.display(it, SystemClock.elapsedRealtime()).digits
@@ -741,6 +756,7 @@ object SeedlingIslandWindow {
         )
     }
 
+    private val capsulePainter = SeedlingCapsulePainter()
     private val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private fun compactAccessoryWidth(): Float =
@@ -782,8 +798,11 @@ object SeedlingIslandWindow {
         val media = isCompactMediaActivity(activity)
         val anchorGap = if (media) params.mediaGapPx(density) else params.holeGapPx(density)
         val anchorPad = if (media) params.mediaPadPx(density) else params.padEndPx(density)
+        val current = activity
         val anchorLead = if (media) {
             (capH - 6f * density).coerceIn(params.capsuleCoverMinPx(density), params.capsuleCoverMaxPx(density))
+        } else if (current != null && SeedlingCapsuleStyle.shouldUse(current)) {
+            capsulePainter.leadingWidth(current, SystemClock.elapsedRealtime(), params, density)
         } else {
             params.capsuleIconPx(density)
         }
@@ -997,20 +1016,25 @@ object SeedlingIslandWindow {
 
     /** 精确移除单条活动并更新视图。 */
     fun removeActivityById(id: String) {
-        mainHandler.post {
-            val previous = activity
-            scheduler.remove(id)
-            val layout = relayout()
-            activity = layout.main
-            recallArmed = scheduler.hiddenCount() > 0
-            Lg.i(TAG, "seedling-island: activity removed id=$id main=${layout.main?.id}")
-            if (layout.isEmpty) {
-                handleEmptyLayout(previous)
-            } else {
-                animateToCurrentTarget()
-                scheduleTickIfNeeded()
-                islandView?.requestLayout()
-            }
+        if (android.os.Looper.myLooper() != mainHandler.looper) {
+            mainHandler.post { removeActivityById(id) }
+            return
+        }
+        val previous = activity
+        scheduler.remove(id)
+        val layout = relayout()
+        activity = layout.main
+        if (previous != null && activity != null && previous.id != activity?.id) {
+            islandView?.beginCardSwitch(previous, 1)
+        }
+        recallArmed = scheduler.hiddenCount() > 0
+        Lg.i(TAG, "seedling-island: activity removed id=$id main=${layout.main?.id}")
+        if (layout.isEmpty) {
+            handleEmptyLayout(previous)
+        } else {
+            animateToCurrentTarget()
+            scheduleTickIfNeeded()
+            islandView?.requestLayout()
         }
     }
 
@@ -1074,8 +1098,9 @@ object SeedlingIslandWindow {
             if (layout.isEmpty) {
                 handleEmptyLayout(previous)
             } else {
-                startContentCrossfade(previous.compact.label.ifEmpty { previous.expanded.title })
+                islandView?.beginCardSwitch(previous, 1)
                 animateToCurrentTarget()
+                scheduleTickIfNeeded()
                 islandView?.requestLayout()
             }
         }
@@ -1112,10 +1137,10 @@ object SeedlingIslandWindow {
         val target = SeedlingCardModePolicy.cycleExpanded(
             SeedlingCardModePolicy.Mode.APPLE, stackCandidates, current, direction,
         ) ?: return
-        promoteSatellite(target)
+        promoteSatellite(target, direction)
     }
 
-    private fun promoteSatellite(id: String) {
+    private fun promoteSatellite(id: String, direction: Int? = null) {
         val previous = activity ?: return
         if (previous.id == id || stackCandidates.none { it.id == id }) return
         val prevIndex = stackCandidates.indexOfFirst { it.id == previous.id }
@@ -1124,10 +1149,9 @@ object SeedlingIslandWindow {
         val layout = relayout()
         activity = layout.main
         if (activity?.id != previous.id) {
-            islandView?.beginCardSwitch(previous, if (nextIndex >= prevIndex) 1 else -1)
+            islandView?.beginCardSwitch(previous, direction ?: if (nextIndex >= prevIndex) 1 else -1)
         }
         laneEpochMs = SystemClock.uptimeMillis()
-        startContentCrossfade(previous.compact.label.ifEmpty { previous.expanded.title })
         animateToCurrentTarget()
         scheduleTickIfNeeded()
         islandView?.requestLayout()
@@ -1165,6 +1189,7 @@ object SeedlingIslandWindow {
             activity = layout.main
             recallArmed = scheduler.hiddenCount() > 0
             if (layout.main?.id != prevMain) {
+                if (previous != null && layout.main != null) islandView?.beginCardSwitch(previous, 1)
                 Lg.i(TAG, "seedling-island: expiry relayout main=${layout.main?.id}")
                 if (morphU > 0.5f && layout.main == null) collapseToCapsule()
             }
@@ -1286,6 +1311,7 @@ object SeedlingIslandWindow {
 
             val newMain = layout.main
             if (newMain?.id != prevMain) {
+                if (previous != null && newMain != null && attached) islandView?.beginCardSwitch(previous, 1)
                 Lg.i(TAG, "seedling-island: foreground=$pkg main=${newMain?.id}")
                 if (morphU > 0.5f && newMain == null) collapseToCapsule()
             }
@@ -1596,6 +1622,7 @@ object SeedlingIslandWindow {
         private val clipPath = Path()
         private val tmpRectF = RectF()
         private val regionRectF = RectF()
+        private val switchClip = Path()
         private val tmpRect = Rect()
 
         private val cardPress = mutableMapOf<String, CardPress>()
@@ -1747,8 +1774,8 @@ object SeedlingIslandWindow {
             val act = activity ?: return false
             if (morphU < 0.3f) {
                 val trailing = act.compact.trailing
-                if (trailing is SeedlingElement.Waveform && trailing.active) return true
-                if (!isCompactMediaActivity(act) && act.kind != SeedlingKind.TIMER && crossfade == null) {
+                if (act.kind != SeedlingKind.RECORDING && trailing is SeedlingElement.Waveform && trailing.active) return true
+                if (!isCompactMediaActivity(act) && !SeedlingCapsuleStyle.shouldUse(act) && act.kind != SeedlingKind.TIMER && crossfade == null) {
                     val label = act.compact.label.ifEmpty { act.expanded.title }
                     if (label.length > 10) return true
                 }
@@ -1764,6 +1791,7 @@ object SeedlingIslandWindow {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            SfGlassChannel.beginHostFrame(this)
             if (bodyAlpha <= 0.01f || recallOnlyMode) return
             if (morphU > 0.5f) {
                 // 锁屏态 NotificationShade 常驻可见，不能当「面板被拉下」把用户刚展开的卡收掉
@@ -1853,19 +1881,20 @@ object SeedlingIslandWindow {
                 val act = activity ?: exitActivity
                 if (act != null) {
                     val from = cardSwitchFrom
-                    val switchT = if (from != null && from.id != act.id) {
-                        ((SystemClock.uptimeMillis() - cardSwitchStartMs).toFloat() / CARD_SWITCH_MS).coerceIn(0f, 1f)
-                    } else {
-                        1f
-                    }
-                    if (from != null && from.id != act.id && switchT < 1f) {
-                        val ease = switchT * switchT * (3f - 2f * switchT)
-                        val off = 18f * d * (1f - ease) * cardSwitchDir
-                        val clipSave = canvas.save()
-                        if (cutPath != null) canvas.clipPath(cutPath) else canvas.clipRect(regionRectF)
-                        drawContent(canvas, from, left - off, top, w.toFloat(), h.toFloat(), 1f - ease, recordHits = false)
-                        canvas.restoreToCount(clipSave)
-                        drawContent(canvas, act, left + off, top, w.toFloat(), h.toFloat(), ease)
+                    if (from != null && from.id != act.id) {
+                        val frame = SeedlingCardSwitch.sample(
+                            SystemClock.uptimeMillis() - cardSwitchStartMs, w.toFloat(), cardSwitchDir,
+                        )
+                        val saved = canvas.save()
+                        switchClip.rewind()
+                        switchClip.addRoundRect(regionRectF, cornerR, cornerR, Path.Direction.CW)
+                        canvas.clipPath(cutPath ?: switchClip)
+                        canvas.translate(frame.outgoingX, 0f)
+                        drawContent(canvas, from, left, top, w.toFloat(), h.toFloat(), 1f - frame.incomingAlpha, recordHits = false)
+                        canvas.translate(frame.incomingX - frame.outgoingX, 0f)
+                        drawContent(canvas, act, left, top, w.toFloat(), h.toFloat(), frame.incomingAlpha, recordHits = false)
+                        canvas.restoreToCount(saved)
+                        seekBarRect.setEmpty()
                     } else {
                         cardSwitchFrom = null
                         drawContent(canvas, act, left, top, w.toFloat(), h.toFloat())
@@ -1919,7 +1948,7 @@ object SeedlingIslandWindow {
                 )
                 BlurDrawHook.drawSeedlingGlassOnCanvas(
                     canvas, this, regionId, w, h, region,
-                    offsetX = offsetX, offsetY = offsetY,
+                    offsetX = offsetX, offsetY = offsetY, sfClip = cutPath,
                 )
                 canvas.restoreToCount(layerCount)
 
@@ -1948,9 +1977,25 @@ object SeedlingIslandWindow {
 
         /** 开始一次换卡过渡：旧卡内容横移淡出，新卡反向横移淡入。 */
         fun beginCardSwitch(from: SeedlingActivity, dir: Int) {
+            crossfade = null
+            crossfadeFromAlpha = 0f
+            crossfadeToAlpha = 1f
+            actionRects.clear()
+            seekBarRect.setEmpty()
+            ignoreUntilDown = true
+            seekDragActive = false
+            longPressTarget = null
+            mainHandler.removeCallbacks(longPressRunnable)
+            mainHandler.removeCallbacks(collapseAfterPress)
+            setPressedCard(null)
+            dragSpringX.setTarget(0f)
+            dragSpringY.setTarget(0f)
+            resumeAutoCollapse()
             cardSwitchFrom = from
             cardSwitchStartMs = SystemClock.uptimeMillis()
             cardSwitchDir = if (dir >= 0) 1 else -1
+            logThrottled("island-switch", "seedling-island: switch from=${from.kind} to=${activity?.kind} dir=$cardSwitchDir count=${stackCandidates.size}")
+            ensureAnimRunning()
             invalidate()
         }
 
@@ -1995,6 +2040,15 @@ object SeedlingIslandWindow {
             val cy = top + h / 2f
             if (isCompactMediaActivity(act)) {
                 drawCompactMediaCapsule(canvas, act, left, cy, w, h, d)
+                return
+            }
+            if (SeedlingCapsuleStyle.shouldUse(act)) {
+                capsulePainter.draw(
+                    canvas, act, SystemClock.elapsedRealtime(), params, d, capsuleHole, left, top, w, h,
+                    alpha = 1f,
+                    drawIcon = { x, y, size, tint -> drawActivityIcon(canvas, act, x, y, size, tint) },
+                    drawWave = { x, y, r, playing -> drawWaveform(canvas, x, y, r, cachedWaveColors, playing) },
+                )
                 return
             }
 
@@ -2949,6 +3003,7 @@ object SeedlingIslandWindow {
         private var downAtMs = 0L
         private val velocityTracker = VelocityTracker.obtain()
         private var longPressFired = false
+        private var ignoreUntilDown = false
         private var longPressTarget: SeedlingActivity? = null
         private val releaseCardPress = Runnable { setPressedCard(null) }
         private val collapseAfterPress = Runnable {
@@ -2967,8 +3022,9 @@ object SeedlingIslandWindow {
             val d = resources.displayMetrics.density
             val slop = ViewConfiguration.get(context).scaledTouchSlop
             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                ignoreUntilDown = false
                 velocityTracker.clear()
-            }
+            } else if (ignoreUntilDown) return true
             velocityTracker.addMovement(event)
 
             if (recallOnlyMode) {
@@ -3146,6 +3202,7 @@ object SeedlingIslandWindow {
                         SeedlingGesturePolicy.Gesture.NONE -> {}
                     }
 
+                    if (cardSwitchFrom != null) return true
                     val (upLx, upLy) = toBodyLocal(event.x, event.y)
                     val hit = actionRects.firstOrNull { it.rect.contains(upLx, upLy) }
                     if (tap && hit != null && morphU > 0.5f) {
@@ -3161,7 +3218,7 @@ object SeedlingIslandWindow {
                         }
                         return true
                     }
-                    val stackHit = cardStackHits.firstOrNull { it.rect.contains(upLx, upLy) }
+                    val stackHit = if (!tap) null else cardStackHits.firstOrNull { it.rect.contains(upLx, upLy) }
                     if (stackHit == null && morphU > 0.5f && cardStackHits.isNotEmpty()) {
                         logThrottled(
                             "island-stack-miss",
@@ -3186,7 +3243,7 @@ object SeedlingIslandWindow {
                         return true
                     }
                     val satHit = satelliteRects.firstOrNull { it.rect.contains(upLx, upLy) }
-                    if (satHit != null && morphU < 0.3f) {
+                    if (tap && satHit != null && morphU < 0.3f) {
                         logThrottled("island-satellite", "seedling-island: satellite promoted id=${satHit.id}")
                         promoteSatellite(satHit.id)
                         return true
@@ -3199,6 +3256,15 @@ object SeedlingIslandWindow {
                     if (tap) {
                         logThrottled("island-touch", "seedling-island: island tapped at (${event.x.toInt()},${event.y.toInt()})")
                         performClick()
+                        val current = activity
+                        if (current != null && morphSpring.target < 0.5f &&
+                            SeedlingOpenSourcePolicy.tapAction(current.kind, current.expandable,
+                                BlurDrawHook.isKeyguardLockedForIsland()) == SeedlingOpenSourcePolicy.TapAction.OPEN_SOURCE
+                        ) {
+                            val opened = SeedlingOpenSourcePolicy.launchablePackage(current.source) &&
+                                openSourceForActivity(current)
+                            if (opened || !SeedlingOpenSourcePolicy.fallbackExpandOnOpenFail(current.expandable)) return true
+                        }
                         if (pressDelay > 0L) {
                             mainHandler.postDelayed(collapseAfterPress, pressDelay)
                         } else toggleMorph()
@@ -3227,6 +3293,7 @@ object SeedlingIslandWindow {
         }
 
         override fun onDetachedFromWindow() {
+            SfGlassChannel.beginHostFrame(this)
             mainHandler.removeCallbacks(longPressRunnable)
             mainHandler.removeCallbacks(releaseCardPress)
             mainHandler.removeCallbacks(collapseAfterPress)

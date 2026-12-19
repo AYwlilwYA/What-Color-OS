@@ -39,6 +39,9 @@ import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.ExitFadeState
 import com.coloros16.liquidglass.engine.FeatherPainter
 import com.coloros16.liquidglass.engine.ClockLayoutBridge
+import com.coloros16.liquidglass.engine.ClockAnchor
+import com.coloros16.liquidglass.engine.ClockNotificationBounds
+import com.coloros16.liquidglass.hook.KeyguardClockLayoutHook
 import com.coloros16.liquidglass.engine.ClockPerspective
 import com.coloros16.liquidglass.engine.MaskGeometry
 import com.coloros16.liquidglass.engine.MaskShape
@@ -226,6 +229,10 @@ class AodTransitionLayer(context: Context) : View(context) {
     /** 由挂载方逐帧写入；数值全部来自引擎，本层不自算。 */
     /** 本层挂在哪一面（息屏根=AOD，窗口根=LOCK）；静止期是否画世界层由它决定。 */
     var surface: SceneState = SceneState.AOD
+        set(value) {
+            if (field == SceneState.LOCK && value != field) releaseLockLayout()
+            field = value
+        }
 
     /**
      * 覆盖窗承载息屏→桌面：本层自铺黑底并随整层淡出。
@@ -409,12 +416,11 @@ class AodTransitionLayer(context: Context) : View(context) {
         veilOverHome = false
         selfClock = null
         greeting = false
-        lockLayoutCenterY = Float.NaN
-        lockLayoutScale = Float.NaN
+        lockLayoutAnchor = null
         aodStartX = Float.NaN
         aodStartY = Float.NaN
         aodStartScale = Float.NaN
-        ClockLayoutBridge.clear()
+        releaseLockLayout()
         if (had) invalidate()
     }
 
@@ -427,12 +433,11 @@ class AodTransitionLayer(context: Context) : View(context) {
         val changed = clock == null && selfClock != null || clock != null && clock.differs(selfClock)
         selfClock = clock
         if (clock == null) {
-            lockLayoutCenterY = Float.NaN
-            lockLayoutScale = Float.NaN
+            lockLayoutAnchor = null
             aodStartX = Float.NaN
             aodStartY = Float.NaN
             aodStartScale = Float.NaN
-            ClockLayoutBridge.clear()
+            releaseLockLayout()
         }
         if (changed) invalidate()
     }
@@ -463,20 +468,28 @@ class AodTransitionLayer(context: Context) : View(context) {
         invalidate()
     }
 
-    /** 锁屏终态锚点（屏幕归一化 y 与字号比例）：边内按它发布底边，静止帧仍用真实姿态。 */
-    private var lockLayoutCenterY = Float.NaN
-    private var lockLayoutScale = Float.NaN
+    private val layoutOwner = Any()
+    private var lockLayoutAnchor: ClockAnchor? = null
+    private var lockLayoutOffset = 0f
+    private var lockLayoutTransition = false
+    private val layoutPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    // 只撤本层写入的锁屏几何
+    private fun releaseLockLayout() {
+        if (ClockLayoutBridge.clear(layoutOwner)) KeyguardClockLayoutHook.requestLayout(null)
+    }
 
     /** 边起点锚点（人像款息屏官方位）：边内从静止位起跑，首帧不得横跳。 */
     private var aodStartX = Float.NaN
     private var aodStartY = Float.NaN
     private var aodStartScale = Float.NaN
 
-    /** 绑定锁屏终态几何；NaN 表示不启用（交回逐帧姿态）。 */
-    fun bindLockLayoutAnchor(centerY: Float, scale: Float) {
-        if (sameFloat(centerY, lockLayoutCenterY) && sameFloat(scale, lockLayoutScale)) return
-        lockLayoutCenterY = centerY
-        lockLayoutScale = scale
+    // 边内锁定通知区终态，避免跟随时钟插值漂移
+    fun bindLockLayoutAnchor(anchor: ClockAnchor?, offsetY: Float, transition: Boolean) {
+        if (anchor == lockLayoutAnchor && offsetY == lockLayoutOffset && transition == lockLayoutTransition) return
+        lockLayoutAnchor = anchor
+        lockLayoutOffset = offsetY
+        lockLayoutTransition = transition
         invalidate()
     }
 
@@ -505,11 +518,34 @@ class AodTransitionLayer(context: Context) : View(context) {
         selfClockDate = ClockText.date(now)
     }
 
+    // 在锁屏终态计入附加行、拉伸、旋转和透视
+    private fun lockHalfHeight(clock: SelfDrawnClock, anchor: ClockAnchor?, font: Float, hasInfo: Boolean): Float {
+        val rotation = anchor?.rotationDeg ?: clock.rotationDeg
+        val tilt = ClockPerspective.Tilt(
+            anchor?.tiltX ?: clock.tiltX, anchor?.tiltY ?: clock.tiltY, anchor?.perspective ?: clock.perspective,
+        )
+        val width = if (rotation == 0f && tilt.identity) 0f else ClockGlyphPainter.measureTime(
+            layoutPaint, font, selfClockTime, clock.timeTypeface, clock.letterSpacing,
+            anchor?.stretchX ?: clock.stretchX,
+        )[0]
+        layoutPaint.typeface = clock.dateTypeface
+        layoutPaint.textSize = font * ClockGlyphPainter.DATE_SIZE_RATIO
+        val lastBaseline = font * ClockGlyphPainter.DATE_BASELINE_RATIO +
+            if (hasInfo) layoutPaint.textSize * ClockGlyphPainter.INFO_LINE_RATIO else 0f
+        val descent = maxOf(layoutPaint.descent(), layoutPaint.textSize * (1f - ClockGlyphPainter.INFO_ICON_BASELINE_RATIO))
+        return ClockNotificationBounds.halfHeight(
+            font, width, lastBaseline + descent, anchor?.stretchY ?: clock.stretchY, rotation, tilt,
+        )
+    }
+
     /** 时钟画在本层最上：世界层与压暗都已画完，系统时钟由挂载方置零。 */
     private fun drawSelfClock(canvas: Canvas, w: Float, h: Float) {
         val clock = selfClock ?: return
         val a = clock.alpha.coerceIn(0f, 1f)
-        if (a <= 0.002f) return
+        if (a <= 0.002f) {
+            if (!lockLayoutTransition) releaseLockLayout()
+            return
+        }
         tickClockText()
         val fontPx = ClockLayout.fontPx(w, h, clock.scale)
         if (fontPx <= 0f) return
@@ -538,26 +574,24 @@ class AodTransitionLayer(context: Context) : View(context) {
                 cy += (start[1] - aodStartY * h) * keep
             }
         }
-        // 锁屏静止帧：时钟块底边压到通知区顶部以上，避免自绘钟盖住通知。
-        if (surface == SceneState.LOCK && worldEdge == null && notifSafeTopPx > 0f) {
-            val blockBottom = cy + fontPx * CLOCK_BLOCK_HALF_RATIO
-            if (blockBottom > notifSafeTopPx) cy -= blockBottom - notifSafeTopPx
-        }
-        // 发布本帧真实几何：锁屏布局 hook 用它替换系统时钟底边，通知/小组件/岛按原生规则跟随。
-        val halfBlock = fontPx * CLOCK_BLOCK_HALF_RATIO
-        val lockAnchorY = lockLayoutCenterY
-        val lockAnchorFont = if (surface == SceneState.LOCK && worldEdge != null && !lockAnchorY.isNaN()) {
-            ClockLayout.fontPx(w, h, lockLayoutScale)
-        } else {
-            0f
-        }
-        if (lockAnchorFont > 0f) {
-            // 边内按锁屏终态几何发布：唤醒首个布局不再拿到息屏底边，通知排布不随逐帧姿态漂移
-            val lockHalf = lockAnchorFont * CLOCK_BLOCK_HALF_RATIO
-            val lockCy = lockAnchorY * h
-            ClockLayoutBridge.publish(lockCy - lockHalf, lockCy + lockHalf, true)
-        } else {
-            ClockLayoutBridge.publish(cy - halfBlock, cy + halfBlock, surface == SceneState.LOCK)
+        val infoExtra = AodInfoFeed.text(clock.info)
+        val infoLine = if (infoBattery) AodInfoRow.text(AodBatteryState.percent, infoExtra) else infoExtra
+        val infoIcon = if (infoNotificationIcon) AodInfoIconState.icon else null
+        if (surface == SceneState.LOCK) {
+            val target = if (lockLayoutTransition) lockLayoutAnchor else null
+            val lockFont = if (target != null) ClockLayout.fontPx(w, h, target.scale) else fontPx
+            val lockCy = if (target != null) (target.centerY + lockLayoutOffset) * h else cy
+            val hasInfo = infoLine != null || infoIcon != null
+            val lockHalf = lockHalfHeight(clock, target, lockFont, hasInfo)
+            if (ClockLayoutBridge.publish(lockCy - lockHalf, lockCy + lockHalf, true, layoutOwner)) {
+                KeyguardClockLayoutHook.requestLayout(this)
+            }
+            if (!lockLayoutTransition && notifSafeTopPx > 0f && !ClockLayoutBridge.isLayoutFollowing() &&
+                !KeyguardClockLayoutHook.waitingForLayout()
+            ) {
+                val blockBottom = cy + lockHalf
+                if (blockBottom > notifSafeTopPx) cy -= blockBottom - notifSafeTopPx
+            }
         }
         val layer = if (a < 0.999f) canvas.saveLayerAlpha(0f, 0f, w, h, (a * 255f).toInt()) else -1
         val rotated = if (clock.rotationDeg != 0f) {
@@ -565,10 +599,7 @@ class AodTransitionLayer(context: Context) : View(context) {
         } else {
             -1
         }
-        val infoExtra = AodInfoFeed.text(clock.info)
         val sceneCapsule = if (infoScene && surface == SceneState.AOD) AodSceneInfoFeed.capsule() else null
-        val infoLine = if (infoBattery) AodInfoRow.text(AodBatteryState.percent, infoExtra) else infoExtra
-        val infoIcon = if (infoNotificationIcon) AodInfoIconState.icon else null
         ClockGlyphPainter.draw(
             canvas, cx, cy, fontPx, selfClockTime, selfClockDate,
             clock.color, EditChromePainter.DATE_COLOR, clock.timeTypeface, clock.dateTypeface,
@@ -785,6 +816,7 @@ class AodTransitionLayer(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        releaseLockLayout()
         tickReceiver?.let { runCatching { context.unregisterReceiver(it) } }
         tickReceiver = null
         stopDepthSensor()
@@ -1425,7 +1457,5 @@ class AodTransitionLayer(context: Context) : View(context) {
         /** 解锁界面背景压暗：35% 黑，键盘区可读又不至于把壁纸压死。 */
         const val BOUNCER_VEIL_COLOR = 0x59000000
 
-        /** 自绘时钟中心到底边的高度系数（时间半高 + 日期/信息行）。 */
-        const val CLOCK_BLOCK_HALF_RATIO = 0.75f
     }
 }

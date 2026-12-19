@@ -1,6 +1,9 @@
 package com.coloros16.liquidglass.ui
 
 import android.app.Activity
+import android.graphics.Path
+import android.graphics.RectF
+import com.coloros16.liquidglass.sf.SfRegionMask
 import android.os.Handler
 import android.os.Looper
 import com.coloros16.liquidglass.R
@@ -121,12 +124,46 @@ object SfGlassTest {
             onDone("下发失败：没有可用的设置页（宿主 Activity 未注入）")
             return
         }
+        val shapes = arrayOf("圆角矩形", "非对称凹口", "镂空", "分离双岛")
+        MaterialAlertDialogBuilder(host)
+            .setTitle("测试系统玻璃轮廓")
+            .setItems(shapes) { _, index -> showShape(host, index, shapes[index], onDone) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showShape(host: Activity, index: Int, name: String, onDone: (String) -> Unit) {
         val dm = host.resources.displayMetrics
-        val w = dm.widthPixels * 0.7f
-        val h = dm.heightPixels * 0.3f
+        val scale = if (index == 3) minOf(1f, 380f / (dm.heightPixels * 0.3f)) else 1f
+        val w = dm.widthPixels * 0.7f * scale
+        val h = dm.heightPixels * 0.3f * scale
         val l = (dm.widthPixels - w) / 2f
-        val t = dm.heightPixels * 0.35f
+        val t = (dm.heightPixels - h) / 2f
         val corner = minOf(w, h) / 4f
+        val bounds = RectF(0f, 0f, w, h)
+        val shape = Path().apply {
+            when (index) {
+                1 -> {
+                    moveTo(0f, 0f)
+                    lineTo(w * 0.35f, 0f)
+                    lineTo(w * 0.35f, h * 0.4f)
+                    lineTo(w, h * 0.4f)
+                    lineTo(w, h)
+                    lineTo(0f, h)
+                    close()
+                }
+                2 -> {
+                    fillType = Path.FillType.EVEN_ODD
+                    addRect(bounds, Path.Direction.CW)
+                    addCircle(w / 2f, h / 2f, corner, Path.Direction.CW)
+                }
+                3 -> {
+                    addOval(0f, 0f, w * 0.45f, h, Path.Direction.CW)
+                    addOval(w * 0.55f, 0f, w, h, Path.Direction.CW)
+                }
+            }
+        }
+        val mask = if (index == 0) null else SfRegionMask.snapshot(shape, bounds, w, h)
         // origin 在主线程取好，后台线程只做直调
         val decor = host.window.decorView
         val loc = intArrayOf(0, 0)
@@ -134,21 +171,27 @@ object SfGlassTest {
         val originX = loc[0].toFloat()
         val originY = loc[1].toFloat()
         SfGlassChannel.postIo {
-            val r = SfGlassChannel.sendFrameSync(decor, l, t, w, h, corner, originX, originY)
+            val r = SfGlassChannel.sendFrameSync(decor, l, t, w, h, corner, originX, originY, mask)
             val msg = if (r.ok) {
-                "测试框已直调下发（${w.toInt()}x${h.toInt()} 居中），观察该区域是否出现玻璃效果；无玻璃=模块/引擎侧未就绪"
+                "已提交「$name」${r.out}（${w.toInt()}x${h.toInt()} 居中）。请检查轮廓外和孔内是否保持原样。系统引擎是否绘制仍需核对。"
             } else {
                 "下发失败：${r.err}"
             }
             Lg.i(TAG, "test frame: $msg")
             main.post {
                 try {
+                    if (host.isFinishing || host.isDestroyed) {
+                        SfGlassChannel.clearTestFrame(decor)
+                        return@post
+                    }
                     val boxText = host.getString(R.string.settings_sf_test_box)
                     MaterialAlertDialogBuilder(host)
+                        .setOnDismissListener { SfGlassChannel.clearTestFrame(decor) }
                         .setMessage("$boxText\n$msg")
                         .setPositiveButton(android.R.string.ok, null)
-                        .show()
+                        .show().window?.setGravity(android.view.Gravity.BOTTOM)
                 } catch (t: Throwable) {
+                    SfGlassChannel.clearTestFrame(decor)
                     Lg.w(TAG, "show test box failed ${t.javaClass.simpleName}", t)
                 }
                 onDone(msg)

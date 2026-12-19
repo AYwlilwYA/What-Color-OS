@@ -3279,10 +3279,13 @@ object AodStageHook {
                 "时钟目标态随边走 host=$host state=$state edge=$edge",
             )
         }
+        // 幕布单钟按息屏占比过渡，双面宿主各自控制整颗钟
+        val aodWeight = if (driveSystemClock) 1f else driftWeight
         val faded = withLensClockFade(
             withHandPaintFade(withDrift(base, driftWeight), state, edge), surface, edge, t,
+            aodWeight,
         )
-        val visible = clockVisibility(surface, 1f)
+        val visible = clockVisibility(surface, aodWeight)
         return faded.copy(alpha = faded.alpha * visible)
     }
 
@@ -3422,11 +3425,11 @@ object AodStageHook {
         edge: TransitionEdge? = null,
     ) {
         val machine = DesktopClockAnchorBridge.machine
-        if (surface == EditSurface.LOCK && machine.hasAnchor(SceneState.LOCK)) {
+        if ((surface == EditSurface.LOCK || edge?.to == SceneState.LOCK) && machine.hasAnchor(SceneState.LOCK)) {
             val lock = machine.anchorOf(SceneState.LOCK)
-            layer.bindLockLayoutAnchor(lock.centerY, lock.scale)
+            layer.bindLockLayoutAnchor(lock, clockElementOffset(EditSurface.LOCK).dy, edge != null)
         } else {
-            layer.bindLockLayoutAnchor(Float.NaN, Float.NaN)
+            layer.bindLockLayoutAnchor(null, 0f, false)
         }
         // 边内才绑起点：静止帧人像款走官方位，不参与这条通道
         if (edge != null && worldSpec()?.portrait == true && machine.hasAnchor(SceneState.AOD)) {
@@ -3451,12 +3454,15 @@ object AodStageHook {
         val layerLoc = IntArray(2)
         notif.getLocationOnScreen(notifLoc)
         layer.getLocationOnScreen(layerLoc)
-        val top = (notifLoc[1] + notif.paddingTop - layerLoc[1]).toFloat()
+        val stackPadding = runCatching {
+            notif.javaClass.getMethod("getTopPadding").invoke(notif) as? Int
+        }.getOrNull()?.takeIf { it > 0 } ?: notif.paddingTop
+        val top = (notifLoc[1] + stackPadding - layerLoc[1]).toFloat()
         val safe = if (top > 0f) top else 0f
         logThrottled(
             "stage-notif-safe",
             "lock-notif-safe top=${"%.0f".format(safe)} notifY=${notifLoc[1]} " +
-                "layerY=${layerLoc[1]} pad=${notif.paddingTop}",
+                "layerY=${layerLoc[1]} stackPad=$stackPadding pad=${notif.paddingTop}",
         )
         return safe
     }
@@ -3908,12 +3914,13 @@ object AodStageHook {
         surface: EditSurface,
         edge: TransitionEdge?,
         t: Float,
+        aodWeight: Float,
     ): ClockAnchor {
         if (surface != EditSurface.AOD || edge == null) return anchor
         val spec = worldSpec() ?: return anchor
         if (!spec.lens) return anchor
         SailLensMotion.fade(edge, t, worldFade)
-        val a = worldFade.aodClockAlpha
+        val a = AodClockVisibility.lensFactor(worldFade.aodClockAlpha, aodWeight)
         if (a >= 1f) return anchor
         return anchor.copy(alpha = anchor.alpha * a)
     }

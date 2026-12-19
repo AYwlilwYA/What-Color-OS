@@ -196,7 +196,7 @@ object SeedlingNotifSource {
         )
         postedKeys[key] = activityId
         if (intents.isEmpty()) actionIntents.remove(activityId) else actionIntents[activityId] = intents
-        n.contentIntent?.let { contentIntents[activityId] = it }
+        n.contentIntent?.let { contentIntents[activityId] = it } ?: contentIntents.remove(activityId)
         if (SeedlingTakeoverHook.kindSwitches().allows(kind)) fedKeys.add(key)
         Lg.i(TAG, "seedling-notif: posted key=$key pkg=$pkg kind=$kind label=$label actions=${actions.size}")
         onActivity?.invoke(activity, "notif")

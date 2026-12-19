@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import com.coloros16.liquidglass.engine.SeedlingDisplayRules
+import com.coloros16.liquidglass.engine.SeedlingDemoCards
 import com.coloros16.liquidglass.engine.SeedlingKindPolicy
 import com.coloros16.liquidglass.engine.SeedlingKindSwitches
 import com.coloros16.liquidglass.engine.SeedlingSceneState
@@ -66,6 +67,7 @@ object SeedlingSceneGate {
                 ctx.registerReceiver(r, filter)
             }
             installed = true
+            lastVisible = computeVisible()
             Lg.i(TAG, "seedling-scene: gate installed (screen/user-present/config events)")
         } catch (t: Throwable) {
             Lg.w(TAG, "seedling-scene: install skipped (${t.message})")
@@ -74,6 +76,13 @@ object SeedlingSceneGate {
 
     /** 当前场景是否允许岛显示（事件驱动状态快照，同步可读；不做即时重算）。 */
     fun visibleNow(): Boolean = lastVisible
+
+    fun allowAttach(): Boolean {
+        val visible = computeVisible()
+        if (lastVisible && !visible) onVisibilityChanged?.invoke(false)
+        lastVisible = visible
+        return visible
+    }
 
     /** 场景变化重算（下拉面板展开等外部事件也可调）。 */
     fun reevaluate() {
@@ -97,13 +106,15 @@ object SeedlingSceneGate {
             landscape = landscape,
             shadeExpanded = BlurDrawHook.isPanelExpanded(),
         )
-        val kind = SeedlingIslandWindow.activity?.kind ?: com.coloros16.liquidglass.engine.SeedlingKind.UNKNOWN
+        val act = SeedlingIslandWindow.activity
+        val kind = act?.kind ?: com.coloros16.liquidglass.engine.SeedlingKind.UNKNOWN
         return SeedlingKindPolicy.shouldShow(
             kind,
             SeedlingTakeoverHook.kindSwitches(),
             SeedlingDisplayRules(hideOnShade = false),
             scene,
             masterEnabled = SeedlingTakeoverHook.takeoverEnabled(),
+            demo = act != null && SeedlingDemoCards.owns(act.id),
         )
     }
 

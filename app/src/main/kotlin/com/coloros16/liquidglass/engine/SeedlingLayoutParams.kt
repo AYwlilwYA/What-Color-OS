@@ -15,10 +15,10 @@ data class SeedlingLayoutParams(
     val capsuleContentMaxRatio: Float = 0.6f,
     val capsuleScreenMaxRatio: Float = 0.92f,
     val holeGapDp: Float = 8f,
-    val padEndDp: Float = 14f,
+    val padEndDp: Float = 5f,
     // 胶囊内容渲染
     val capsuleTextSp: Float = 12f,
-    val capsuleIconDp: Float = 16f,
+    val capsuleIconDp: Float = 20f,
     val capsuleTrailingDp: Float = 18f,
     val capsuleCoverMinDp: Float = 18f,
     val capsuleCoverMaxDp: Float = 24f,
@@ -164,6 +164,16 @@ data class SeedlingLayoutParams(
     /** 第 index 层（1 起）的不透明度：越靠后越淡。 */
     fun stackAlpha(index: Int): Float =
         (1f - stackFade.coerceIn(0f, 0.9f) * index.coerceAtLeast(0)).coerceIn(0f, 1f)
+
+    fun fitCapsule(width: Float, screenW: Int, density: Float, hole: SeedlingCutoutGeometry.Hole?, reserve: Float): Float {
+        val maxDp = when {
+            screenW >= 600f * density -> 296f
+            hole != null && SeedlingCutoutGeometry.classify(hole) == SeedlingCutoutGeometry.CutoutKind.LEFT -> 168f
+            else -> 202f
+        }
+        val max = minOf(maxDp * density, capsuleScreenMaxPx(screenW), screenW - reserve).coerceAtLeast(1f)
+        return width.coerceIn((100f * density).coerceAtMost(max), max)
+    }
 
     companion object {
         /** 窄边距预设：卡片 12dp 边距/24dp 圆角、胶囊端部 12dp、副岛间距 8dp、卡片贴挖孔 5dp。 */

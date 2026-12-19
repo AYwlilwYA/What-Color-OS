@@ -1,6 +1,10 @@
 package com.coloros16.liquidglass
 
 import com.coloros16.liquidglass.engine.AodClockVisibility
+import com.coloros16.liquidglass.engine.AodClockEntry
+import com.coloros16.liquidglass.engine.SceneState
+import com.coloros16.liquidglass.engine.SailLensMotion
+import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.SystemSceneMotion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -10,6 +14,25 @@ import org.junit.Test
  * 隐藏息屏时钟的可见度系数：只在息屏端生效，转场期按息屏权重连续淡出。
  */
 class AodClockVisibilityTest {
+
+    @Test
+    fun singleClockSurvivesLensHandoffWhileSeparateAodClockFadesOut() {
+        val fade = SailLensMotion.Fade()
+        for (edge in listOf(TransitionEdge.AOD_TO_LOCK, TransitionEdge.LOCK_TO_AOD)) {
+            for (frame in 0..100) {
+                val t = frame / 100f
+                val weight = AodClockEntry.weightOf(edge, t, SceneState.AOD)
+                SailLensMotion.fade(edge, t, fade)
+                val single = AodClockVisibility.lensFactor(fade.aodClockAlpha, weight)
+                assertTrue(single > 0f)
+                assertEquals(fade.aodClockAlpha, AodClockVisibility.lensFactor(fade.aodClockAlpha, 1f), 1e-6f)
+                if (weight == 0f) {
+                    assertEquals(1f, single, 1e-6f)
+                    assertEquals(1f, AodClockVisibility.factor(true, weight), 1e-6f)
+                }
+            }
+        }
+    }
 
     @Test
     fun shownClockKeepsFullAlpha() {

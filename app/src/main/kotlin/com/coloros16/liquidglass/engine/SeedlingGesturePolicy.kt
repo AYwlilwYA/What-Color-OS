@@ -28,7 +28,9 @@ object SeedlingGesturePolicy {
         appleCycle: Boolean = false,
     ): Gesture {
         val threshold = 86f * density
-        val horizontal = kotlin.math.abs(dx) > 2 * slop && kotlin.math.abs(vx) > threshold &&
+        val cycling = if (expanded) appleCycle else hasSatellites
+        val horizontal = kotlin.math.abs(dx) > 2 * slop &&
+            (kotlin.math.abs(vx) > threshold || (cycling && kotlin.math.abs(dx) >= 36f * density)) &&
             kotlin.math.abs(dx) > kotlin.math.abs(dy)
         if (horizontal) {
             // 苹果式大卡：横滑=左右换卡（不划掉）

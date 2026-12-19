@@ -108,9 +108,10 @@ object SeedlingKindPolicy {
         rules: SeedlingDisplayRules,
         scene: SeedlingSceneState,
         masterEnabled: Boolean = true,
+        demo: Boolean = false,
     ): Boolean {
         if (!masterEnabled) return false
-        if (!switches.allows(kind)) return false
+        if (!demo && !switches.allows(kind)) return false
         if (scene.onAod && !rules.showOnAod) return false
         if (scene.onLockscreen && !rules.showOnLockscreen) return false
         if (scene.landscape && !rules.showInLandscape) return false

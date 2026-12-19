@@ -5091,10 +5091,10 @@ class SettingsActivity : AppCompatActivity() {
         view.findViewById<TextView>(R.id.infoWp2d)?.text = getString(R.string.wp_2d_desc)
 
         view.findViewById<View>(R.id.btnSetWallpaper3d)?.setOnClickListener {
-            launchWallpaperPicker(Lg3DWallpaperService::class.java.name)
+            requestWallpaper3d()
         }
         view.findViewById<View>(R.id.btnSetWallpaper2d)?.setOnClickListener {
-            launchWallpaperPicker(Lg2DWallpaperService::class.java.name)
+            requestWallpaper2d()
         }
 
         val curveIds = listOf(
@@ -5264,25 +5264,37 @@ class SettingsActivity : AppCompatActivity() {
         refreshWallpaperSourceText(view)
     }
 
-    private fun launchWallpaperPicker(serviceClassName: String) {
-        val component = ComponentName(this, serviceClassName)
-        val direct = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
-            putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, component)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private val requestWallpaper3d = wallpaperConfirmation(Lg3DWallpaperService::class.java)
+    private val requestWallpaper2d = wallpaperConfirmation(Lg2DWallpaperService::class.java)
+
+    // 每个服务单独绑定系统确认结果，重建页面后仍能辨认原目标。
+    private fun wallpaperConfirmation(service: Class<*>): () -> Unit {
+        val launcher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val target = ComponentName(this, service)
+            val manager = WallpaperManager.getInstance(this)
+            val home = runCatching { manager.wallpaperInfo?.component == target }.getOrNull()
+            val lock = if (Build.VERSION.SDK_INT >= 34) {
+                runCatching { manager.getWallpaperInfo(WallpaperManager.FLAG_LOCK)?.component == target }.getOrNull()
+            } else null
+            Lg.i(TAG, "wallpaper verify service=${service.simpleName} code=${result.resultCode} home=$home lock=$lock")
+            val message = when {
+                home == true && lock == true -> R.string.wp_live_both
+                home == true -> R.string.wp_live_home
+                lock == true -> R.string.wp_live_lock
+                else -> R.string.wp_live_unconfirmed
+            }
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
-        try {
-            startActivity(direct)
-            Lg.i(TAG, "wallpaper picker direct $serviceClassName")
-            return
-        } catch (t: Throwable) {
-            Lg.w(TAG, "wallpaper picker direct failed: ${t.message}")
-        }
-        try {
-            startActivity(Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            Lg.i(TAG, "wallpaper picker chooser")
-        } catch (t: Throwable) {
-            Lg.e(TAG, "wallpaper picker unavailable", t)
-            Toast.makeText(this, R.string.wp_picker_failed, Toast.LENGTH_SHORT).show()
+        return {
+            val direct = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)
+                .putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, ComponentName(this, service))
+            try {
+                launcher.launch(direct)
+                Lg.i(TAG, "wallpaper request service=${service.simpleName}")
+            } catch (t: Exception) {
+                Lg.w(TAG, "wallpaper preview unavailable", t)
+                Toast.makeText(this, R.string.wp_picker_failed, Toast.LENGTH_LONG).show()
+            }
         }
     }
 

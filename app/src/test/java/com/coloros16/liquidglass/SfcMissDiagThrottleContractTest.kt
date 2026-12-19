@@ -18,7 +18,7 @@ class SfcMissDiagThrottleContractTest {
 
     private fun hook(): String = File(
         "src/main/kotlin/com/coloros16/liquidglass/hook/BlurDrawHook.kt",
-    ).readText()
+    ).readText().replace("\r\n", "\n")
 
     private fun helperBlock(src: String): String {
         val fn = src.indexOf("private fun diagSfcMiss(")

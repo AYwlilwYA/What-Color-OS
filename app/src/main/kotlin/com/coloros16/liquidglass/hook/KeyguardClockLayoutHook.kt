@@ -1,6 +1,8 @@
 package com.coloros16.liquidglass.hook
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import com.coloros16.liquidglass.engine.ClockLayoutBridge
 import com.coloros16.liquidglass.log.Lg
@@ -8,6 +10,7 @@ import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -19,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
  * - C15：`KeyguardClockPositionAlgorithm.run(Result)` 输出两个 padding，`getLockscreenNotifPadding(top)`
  *   另供通知可用高度；两处一起改，bypass / 分屏原值透传。
  *
- * 只读 [ClockLayoutBridge] 的当前值，不注册回调、不轮询；桥失效时原样透传系统值。
+ * 锁屏目标底边发生变化后请求一次原生排版。
  */
 object KeyguardClockLayoutHook {
 
@@ -56,6 +59,12 @@ object KeyguardClockLayoutHook {
     @Volatile
     private var installed = false
 
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    private var panel = WeakReference<Any>(null)
+    private var position: Method? = null
+    private var pending = false
+    private var owner = WeakReference<View>(null)
+
     fun install(api: XposedInterface, classLoader: ClassLoader) {
         if (installed) return
         val c16 = installC16(api, classLoader)
@@ -63,10 +72,54 @@ object KeyguardClockLayoutHook {
         if (c16 || c15) {
             installed = true
             ClockLayoutBridge.setConsumerAvailable(true)
+            observePanel(api, classLoader)
             Lg.i(TAG, "keyguard-clock-layout 已挂载 c16=$c16 c15=$c15")
         } else {
             Lg.i(TAG, "keyguard-clock-layout 未挂载（两档入口均不匹配）")
         }
+    }
+
+    // 记录系统通知面板实例供时钟几何变动时重排
+    private fun observePanel(api: XposedInterface, classLoader: ClassLoader) {
+        runCatching {
+            val cls = Class.forName("com.android.systemui.shade.NotificationPanelViewController", false, classLoader)
+            val method = cls.getDeclaredMethod("positionClockAndNotifications", Boolean::class.javaPrimitiveType)
+            api.hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val current = chain.getThisObject()
+                    if (current != null && panel.get() !== current) panel = WeakReference(current)
+                    chain.proceed()
+                }
+            position = method
+        }.onFailure { logThrottled("clock-layout-unavailable", it.javaClass.simpleName) }
+    }
+
+    // 同一帧的旧层退出和新层接管只请求一次布局
+    fun waitingForLayout(): Boolean = pending
+
+    fun requestLayout(view: View?) {
+        if (!installed) return
+        owner = WeakReference<View>(view)
+        if (pending || position == null || panel.get() == null) return
+        pending = true
+        main.post {
+            pending = false
+            val current = panel.get()
+            val method = position
+            runCatching {
+                if (current != null && method != null) method.invoke(current, false)
+                logThrottled("clock-layout-refresh", "bottom=${ClockLayoutBridge.bottomPx()} following=${ClockLayoutBridge.isLayoutFollowing()}")
+            }.onFailure { logThrottled("clock-layout-unavailable", it.javaClass.simpleName) }
+            if (!ClockLayoutBridge.isLayoutFollowing()) owner.get()?.postInvalidateOnAnimation()
+        }
+    }
+
+    // 首次采用新底边后允许时钟回到编辑位置
+    private fun consumed() {
+        if (ClockLayoutBridge.isLayoutFollowing()) return
+        ClockLayoutBridge.markConsumed()
+        owner.get()?.postInvalidateOnAnimation()
     }
 
     private fun installC16(api: XposedInterface, classLoader: ClassLoader): Boolean {
@@ -143,6 +196,7 @@ object KeyguardClockLayoutHook {
         }
         if (margin < 0) return null
         val value = (bottom + margin).toInt()
+        consumed()
         logThrottled(
             "clock-layout-c16",
             "bottom=${bottom.toInt()} margin=$margin value=$value original=$original",
@@ -166,6 +220,7 @@ object KeyguardClockLayoutHook {
         val delta = value - expanded
         staticField.set(result, static + delta)
         expandedField.set(result, value)
+        consumed()
         logThrottled(
             "clock-layout-c15-run",
             "bottom=$value expanded=$expanded delta=$delta static=${static + delta}",

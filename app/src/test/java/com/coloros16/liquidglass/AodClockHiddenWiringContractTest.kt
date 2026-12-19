@@ -41,11 +41,12 @@ class AodClockHiddenWiringContractTest {
         val stagePath = hook.substringAfter("private fun evaluateClockAnchor(")
             .substringBefore("private fun clockCurveName(")
         assertTrue(
-            "转场落位取端值（真机两颗钟，按权重淡出会在离开息屏时叠影）",
-            stagePath.contains("clockVisibility(surface, 1f)"),
+            "双面钟取端值，单钟幕布按息屏权重",
+            stagePath.contains("val aodWeight = if (driveSystemClock) 1f else driftWeight") &&
+                stagePath.contains("clockVisibility(surface, aodWeight)"),
         )
         assertFalse(
-            "真机侧不许按息屏权重淡出",
+            "双面钟不得无条件按权重淡出",
             stagePath.contains("clockVisibility(surface, AodClockEntry.weightOf"),
         )
         val tailPath = hook.substringAfter("private fun applyClockTailScale(")

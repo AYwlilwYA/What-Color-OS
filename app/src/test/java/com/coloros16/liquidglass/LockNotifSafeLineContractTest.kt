@@ -33,17 +33,20 @@ class LockNotifSafeLineContractTest {
     fun clockClampedAboveNotificationOnlyOnLockStill() {
         assertTrue(
             "只在锁屏静止帧夹紧",
-            layer.contains("surface == SceneState.LOCK && worldEdge == null && notifSafeTopPx > 0f"),
+            layer.contains("if (surface == SceneState.LOCK)") &&
+                layer.contains("!lockLayoutTransition && notifSafeTopPx > 0f && !ClockLayoutBridge.isLayoutFollowing()"),
         )
         assertTrue("底边越过才上移", layer.contains("if (blockBottom > notifSafeTopPx) cy -= blockBottom - notifSafeTopPx"))
-        assertTrue("块高系数", layer.contains("CLOCK_BLOCK_HALF_RATIO"))
+        assertTrue("安全线和通知布局共用块高", layer.contains("val blockBottom = cy + lockHalf"))
     }
 
     @Test
     fun stageReadsNotificationContainerTop() {
         assertTrue("读通知容器", stage.contains("private fun lockNotifSafeTop(") && stage.contains("findLockNotifications(layer)"))
         assertTrue("屏幕坐标换算", stage.contains("getLocationOnScreen(notifLoc)") && stage.contains("getLocationOnScreen(layerLoc)"))
-        assertTrue("带内边距", stage.contains("notifLoc[1] + notif.paddingTop - layerLoc[1]"))
+        assertTrue("读取通知堆栈真实留白", stage.contains("getMethod(\"getTopPadding\")"))
+        assertTrue("获取失败回退内边距", stage.contains("?: notif.paddingTop"))
+        assertTrue("带内边距", stage.contains("notifLoc[1] + stackPadding - layerLoc[1]"))
         assertTrue("有诊断日志", stage.contains("lock-notif-safe top="))
     }
 

@@ -1286,6 +1286,10 @@ object BlurDrawHook {
     private var mBaseRoundRectSetWeight: Method? = null
     private var mBaseRoundRectGetWeight: Method? = null
     private var mBaseDrawableUpdatePath: Method? = null
+    private var sfDrawablePath: Field? = null
+
+    private fun sfPathOf(drawable: Any, field: Field?): Path? =
+        runCatching { field?.get(drawable) as? Path }.getOrNull()
     /** BlurConfig.getEnableStaticBlurCorner()（lg-143-branch 诊断分类用；null=反射失败打 ?） */
     private var mBlurConfigGetEnableStaticBlurCorner: Method? = null
     // ---- [spec/39 文字反色复用系统黑白通道] getQsColorState() 反射已随文字链迁 TextColorPolicy ----
@@ -4373,6 +4377,9 @@ object BlurDrawHook {
         // C16 在 BaseDrawable，C15 PRE_AGSL 在根包 BlurDrawable（public final updatePath）。
         try {
             val baseCls = Class.forName(CLASS_BASE_DRAWABLE, false, classLoader)
+            sfDrawablePath = runCatching {
+                baseCls.getDeclaredField(FIELD_PRE_AGSL_DRAWABLE_PATH).apply { isAccessible = true }
+            }.getOrNull()
             mBaseDrawableUpdatePath = baseCls.getMethod(METHOD_UPDATE_PATH, Boolean::class.javaPrimitiveType)
             Lg.i(TAG, "lg-hook: BaseDrawable.updatePath resolved (缺口 A 重建组)")
         } catch (t: Throwable) {
@@ -6597,6 +6604,17 @@ object BlurDrawHook {
         }
     }
 
+    // 首帧空矩形按缺失处理，让通知与侧滑沿用宿主映射并跳过圆角写回。
+    private fun registrationTargetBounds(target: Any, bounds: Rect?, host: View, tag: String): Rect? {
+        if (bounds == null || !bounds.isEmpty) return bounds
+        if (!GlassFirstFrame.canUseHost(tag, host.isAttachedToWindow, host.width, host.height)) return bounds
+        val id = System.identityHashCode(target)
+        logThrottled("glass-host-bounds-$id", Log.DEBUG) {
+            "map: host bounds id=$id tag=$tag size=${host.width}x${host.height}"
+        }
+        return null
+    }
+
     /**
      * [任务 2/3] screenRegionMap 注册核心（AutoBlurDrawable / MaskBlurDrawable 共用）。
      *
@@ -6649,6 +6667,7 @@ object BlurDrawHook {
             val target = wrapper?.let { unwrapPlatformBlur(it) ?: it }
             if (wrapper != null && target != null) {
                 VolumeMaskGuard.protectNativeContent(wrapper, target)
+                SfGlassChannel.forget(System.identityHashCode(target))
                 screenRegionMap.remove(System.identityHashCode(target))
                 if (mGetDrawableShaderPaint?.declaringClass?.isInstance(target) == true) {
                     restoreSystemShaderIfReplaced(target)
@@ -6723,7 +6742,7 @@ object BlurDrawHook {
             return true
         }
         val targetBounds = try {
-            mGetBounds?.invoke(target) as? Rect
+            registrationTargetBounds(target, mGetBounds?.invoke(target) as? Rect, hostView, logTag)
         } catch (t: Throwable) {
             Lg.e(TAG, "$logTag: getBounds(posteffect) failed", t); null
         }
@@ -7512,6 +7531,7 @@ object BlurDrawHook {
     /** 独立音量面板隔离：遮罩包装层 + 内层内容双登记，清已登记映射并还原模块 shader。 */
     private fun protectNativeVolumeContent(wrapper: Any, target: Any) {
         VolumeMaskGuard.protectNativeContent(wrapper, target)
+        SfGlassChannel.forget(System.identityHashCode(target))
         screenRegionMap.remove(System.identityHashCode(target))
         if (mGetDrawableShaderPaint?.declaringClass?.isInstance(target) == true) {
             restoreSystemShaderIfReplaced(target)
@@ -7629,7 +7649,7 @@ object BlurDrawHook {
         ProbeRegistry.clearIfMatch(HEADSUP_PROBE_GROUP, bgView)
         val target = nbvTarget
         val targetBounds = try {
-            mGetBounds?.invoke(target) as? Rect
+            registrationTargetBounds(target, mGetBounds?.invoke(target) as? Rect, bgView, "notifCard")
         } catch (t: Throwable) {
             Lg.e(TAG, "nbv: posteffect getBounds failed", t); null
         }
@@ -11272,6 +11292,7 @@ object BlurDrawHook {
         offsetY: Float = host.top.toFloat(),
         dstOffsetX: Float = 0f,
         dstOffsetY: Float = 0f,
+        sfClip: Path? = null,
     ) {
         // [spec/85 省电模式] 省电开启 → 不画 canvas 玻璃（覆盖 CardBackgroundView / Simple Banner 等
         // 所有走本函数的注入点）
@@ -11302,6 +11323,8 @@ object BlurDrawHook {
                 screenRegion.width(), screenRegion.height(),
                 cornerRadius,
                 host = host,
+                path = sfClip,
+                pathBounds = screenRegion,
             )
             logThrottled("seedling-sf-skip", Log.INFO) { "seedling-card: sf mode hand over id=$id" }
             return
@@ -15442,6 +15465,8 @@ object BlurDrawHook {
                     region.width(), region.height(),
                     corner,
                     host = host,
+                    path = sfPathOf(drawable, mPreAgsDrawablePathField),
+                    pathBounds = RectF(0f, 0f, boundsSf.width().toFloat(), boundsSf.height().toFloat()),
                 )
                 logThrottled("c15-glass-sf", Log.INFO) {
                     "c15-glass: sf mode claim id=$id region=$region corner=$corner host=${entry?.hostViewName}"
@@ -16253,7 +16278,9 @@ object BlurDrawHook {
                     sfRegion.left, sfRegion.top,
                     sfRegion.width(), sfRegion.height(),
                     sfCorner,
-                    host = sfHost,
+                    host = sfHost ?: sfEntry.hostViewRef?.get(),
+                    path = sfPathOf(drawable, sfDrawablePath),
+                    pathBounds = RectF(0f, 0f, bounds.width().toFloat(), bounds.height().toFloat()),
                 )
                 restoreSystemShaderIfReplaced(drawable)
                 logRenderMode(id, "SF", "sf channel claim, hand over", drawable, bounds)
@@ -17101,9 +17128,9 @@ object BlurDrawHook {
             // hostView 弱引用已回收 → 回退注册 region + bounds delta 对齐（旧逻辑兜底，静止可接受）
             applyContainerTransform(reconcileRegion(entry, bounds), null)
         }
-        // 出场飞行段（卡整体屏上外）不出玻璃 → BLUR 回退：屏外像素采样无意义，
-        // 停稳（top≥0）后自然启用玻璃
-        if (liveRegion.top < 0f) {
+        // 通知卡按快照交集判断可见性。
+        val notification = entry.sourceTag == "notifCard"
+        if (liveRegion.top < 0f && !notification) {
             logThrottled("liquid-not-settled", Log.DEBUG) {
                 "liquid: skip build —— liveRegion.top=${liveRegion.top} id=$id view=${entry.hostViewName}"
             }
@@ -17111,7 +17138,7 @@ object BlurDrawHook {
         }
         // [整屏快照背景源 2026-08-13] 渲染源 = 共享整屏快照（0.5 降采样），srcRect = 元素【真实区域】
         //（实时 liveRegion）折算到快照坐标（移动实时跟手）；快照缺失 → null 回退系统模糊
-        val renderSource = resolveRenderSource(id, liveRegion) ?: return null
+        val renderSource = resolveRenderSource(id, liveRegion, notification) ?: return null
         val srcRect = renderSource.srcRect
         val source = renderSource.source
         // [doc/spec/101 圆角覆盖] 与 computeGeometry 同一条规则：首帧构建路径也必须用覆盖后的
@@ -17296,7 +17323,7 @@ object BlurDrawHook {
      *   停用**，渲染线程自身不 captureDisplay——渲染线程同步 captureDisplay = ANR 根因）；本帧 null →
      *   回退系统模糊，下帧主线程抓屏完成 postInvalidateHosts 后用快照，接受一帧延迟。
      */
-    private fun resolveRenderSource(id: Int, screenRegion: RectF): RenderSource? {
+    private fun resolveRenderSource(id: Int, screenRegion: RectF, notification: Boolean = false): RenderSource? {
         // 区域模式命中（瞬态元素 + 区域快照覆盖）→ 采样区域快照；否则整屏快照（srcRect 折算公式一致）
         val regionSnap = regionRenderSourceSnapshot(id, screenRegion)
         val snap = regionSnap ?: requestScreenSnapshotAsync()
@@ -17320,6 +17347,22 @@ object BlurDrawHook {
             // 钳进快照 bounds 后仍可采到可见部分；真无交集（clamp 后 left≥right）才走塌缩回退
             val bmpW = snap.bitmap.width.toFloat()
             val bmpH = snap.bitmap.height.toFloat()
+            if (notification) {
+                if (!GlassFirstFrame.overlapsSource(srcLeft, srcTop, srcRight, srcBottom, bmpW, bmpH)) {
+                    logThrottled("glass-offscreen-$id", Log.DEBUG) {
+                        "resolve: offscreen id=$id element=$screenRegion source=${snap.region}"
+                    }
+                    return null
+                }
+                // 保留完整采样比例，避免首帧与后续刷新帧的背景错位。
+                if (srcLeft < 0f || srcTop < 0f || srcRight > bmpW || srcBottom > bmpH) {
+                    val srcRect = RectF(srcLeft, srcTop, srcRight, srcBottom)
+                    logThrottled("glass-partial-$id", Log.DEBUG) {
+                        "resolve: partial id=$id srcRect=$srcRect bmp=${bmpW}x$bmpH"
+                    }
+                    return RenderSource(snap.bitmap, srcRect, isElementSource = true, sourceKind = sourceKind)
+                }
+            }
             val rawLeft = srcLeft
             val rawTop = srcTop
             val rawRight = srcRight
@@ -17478,7 +17521,7 @@ object BlurDrawHook {
         for ((k, e) in screenRegionMap) {
             // 通知卡家族不做 bounds 兜底候选：出场新 drawable 主键 miss 时按等宽高匹配到
             // 旧 entry 会采错内容（错 entry 首帧闪）→ 宁缺毋滥回退系统模糊
-            if (e.sourceTag == "notifCard" || e.sourceTag == "seedling") continue
+            if (!GlassFirstFrame.canMatchBySize(e.sourceTag)) continue
             val diff = Math.abs(e.autoBounds.width() - w) + Math.abs(e.autoBounds.height() - h)
             if (diff < bestDiff) {
                 bestDiff = diff
@@ -17503,7 +17546,7 @@ object BlurDrawHook {
             // 并列 → 第二遍只收集并列项（分配只发生在这里；歧义本身罕见）
             val candidates = ArrayList<Pair<Int, RegionEntry>>(topCount)
             for ((k, e) in screenRegionMap) {
-                if (e.sourceTag == "notifCard" || e.sourceTag == "seedling") continue
+                if (!GlassFirstFrame.canMatchBySize(e.sourceTag)) continue
                 val diff = Math.abs(e.autoBounds.width() - w) + Math.abs(e.autoBounds.height() - h)
                 if (diff == bestDiff) candidates.add(k to e)
             }

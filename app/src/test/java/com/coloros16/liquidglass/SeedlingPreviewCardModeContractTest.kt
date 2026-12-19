@@ -113,9 +113,10 @@ class SeedlingPreviewCardModeContractTest {
     @Test
     fun previewOpTapPromotes_positiveControl() {
         val src = preview()
-        assertTrue("OP 点副卡提升为主卡", src.contains("expandedId = hit.id"))
-        // 阳性对照：APPLE 分支不写 activity（只换 expandedId），OP 分支才提升
-        assertTrue(src.contains("expandedId = newId"))
+        assertTrue("OP 点副卡进入切卡", src.contains("selectCard(hit, 1)"))
+        assertTrue(src.contains("selectCard(pool.first { it.id == newId }"))
+        assertTrue(src.contains("activity = target"))
+        assertTrue(src.contains("if (value != null) expandedId = value.id"))
     }
 
     @Test

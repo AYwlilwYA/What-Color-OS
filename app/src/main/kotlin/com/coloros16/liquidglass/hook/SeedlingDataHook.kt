@@ -112,12 +112,24 @@ object SeedlingDataHook {
         null
     }
 
-    private fun progressFraction(remote: Any?): Float? {
+    private fun progressCell(remote: Any?): Any? {
         if (remote == null) return null
         val map = readGetter(remote, "getProgressDataMap") as? Map<*, *> ?: return null
-        val progress = map["progress"] ?: map.values.singleOrNull() ?: return null
+        return map["progress"] ?: map.values.singleOrNull()
+    }
+
+    private fun progressFraction(progress: Any?): Float? {
+        if (progress == null) return null
         val percent = readGetter(progress, "getProgressPercent") as? Number ?: return null
         return (percent.toFloat() / 100f).takeIf { it in 0f..1f }
+    }
+
+    private fun templateColor(cell: Any?, getter: String = "getColor"): Int? {
+        val value = cell?.let { readGetter(it, getter) as? String }?.trim() ?: return null
+        if (!value.startsWith('#') || (value.length != 7 && value.length != 9)) return null
+        return try {
+            android.graphics.Color.parseColor(value).takeIf { android.graphics.Color.alpha(it) > 0 }
+        } catch (_: IllegalArgumentException) { null }
     }
 
     private fun templateText(map: Map<*, *>?, key: String): String? {
@@ -143,10 +155,12 @@ object SeedlingDataHook {
             ?: "unknown"
         val remote = readGetter(data, "getRemoteViewUIData")
         val textMap = remote?.let { readGetter(it, "getTextDataMap") as? Map<*, *> }
+        val primary = templateText(textMap, "title")
+        val secondary = templateText(textMap, "content")
         val title = ((readGetter(data, "getTitle") as? String) ?: str(data, "title"))?.takeIf { it.isNotBlank() }
-            ?: templateText(textMap, "title").orEmpty()
+            ?: primary.orEmpty()
         val des = ((readGetter(data, "getDes") as? String) ?: str(data, "des"))?.takeIf { it.isNotBlank() }
-            ?: templateText(textMap, "content").orEmpty()
+            ?: secondary.orEmpty()
         val milestone = readGetter(data, "isMilestone") as? Boolean
             ?: readGetter(data, "getIsMilestone") as? Boolean ?: bool(data, "isMilestone")
         val remindLevel = (readGetter(data, "getRemindLevel") as? Number)?.toInt() ?: int(data, "remindLevel")
@@ -169,7 +183,13 @@ object SeedlingDataHook {
         } else if (des.isNotEmpty() && title.isNotEmpty()) "$title · $des" else title.ifEmpty { des }
         val id = "seedling:$key"
         val icon = readGetter(data, "getIcon") as? android.graphics.Bitmap
-        val progress = progressFraction(remote)
+        val cell = progressCell(remote)
+        val progress = progressFraction(cell)
+        val split = primary != null && secondary != null && primary != secondary &&
+            (kind == SeedlingKind.UNKNOWN || kind == SeedlingKind.LIVE_UPDATE || kind == SeedlingKind.STATUS)
+        val compactLabel = if (split) "$primary · $secondary" else label
+        val directOpen = label.isBlank() && progress == null &&
+            com.coloros16.liquidglass.engine.SeedlingOpenSourcePolicy.launchablePackage(pkg)
         if (label.isBlank() && (icon == null || icon.isRecycled) && progress == null) {
             val now = SystemClock.uptimeMillis()
             val previous = emptyLogAt.get(id)
@@ -196,10 +216,20 @@ object SeedlingDataHook {
             priority = if (milestone || remindLevel >= 11) 85 else kind.defaultPriority,
             startedAtElapsedMs = if (kind == SeedlingKind.TIMER) 0L else SystemClock.elapsedRealtime(),
             updatedAtElapsedMs = SystemClock.elapsedRealtime(),
+            navigation = category.contains("navigation", ignoreCase = true),
+            expandable = !directOpen,
             compact = SeedlingCompact(
-                leading = SeedlingElement.Symbol(symbolOf(kind)),
-                label = label,
+                leading = if (split) SeedlingElement.Text(primary.orEmpty()) else SeedlingElement.Symbol(symbolOf(kind)),
+                label = compactLabel,
+                trailing = when {
+                    split -> SeedlingElement.Text(secondary.orEmpty())
+                    directOpen -> SeedlingElement.Symbol("ARROW")
+                    else -> null
+                },
                 contentId = "seedling:$key:$title",
+                leftColorArgb = if (split) templateColor(textMap?.get("title")) else null,
+                rightColorArgb = templateColor(textMap?.get(if (secondary != null) "content" else "title")),
+                progressColorArgb = templateColor(cell, "getProgressColor"),
             ),
             expanded = SeedlingExpanded(
                 template = templateOf(kind),
@@ -212,7 +242,7 @@ object SeedlingDataHook {
                 milestone = milestone || remindLevel >= 11,
             ),
         )
-        Lg.i(TAG, "seedling-data: key=$key pkg=$pkg kind=$kind milestone=$milestone remind=$remindLevel icon=${icon != null} progress=${progress != null} code=${code != null}")
+        Lg.i(TAG, "seedling-data: kind=$kind split=$split direct=$directOpen milestone=$milestone remind=$remindLevel icon=${icon != null} progress=${progress != null} code=${code != null}")
         onActivity?.invoke(activity, "data")
     }
 

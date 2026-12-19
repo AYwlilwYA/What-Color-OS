@@ -8,6 +8,10 @@ package com.coloros16.liquidglass.engine
  */
 object AodClockVisibility {
 
+    // 单钟跨态移动时只对息屏端的权重应用淡出
+    fun lensFactor(alpha: Float, aodWeight: Float): Float =
+        1f - (1f - alpha) * aodWeight.coerceIn(0f, 1f)
+
     /**
      * 求时钟 alpha 系数（0..1）。
      *

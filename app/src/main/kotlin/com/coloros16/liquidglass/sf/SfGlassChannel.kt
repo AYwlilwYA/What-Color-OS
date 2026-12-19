@@ -1,5 +1,9 @@
 package com.coloros16.liquidglass.sf
 
+import android.graphics.Path
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import com.coloros16.liquidglass.config.Prefs
@@ -24,9 +28,7 @@ object SfGlassChannel {
     /** 日志落主标签：模块标签过滤的抓取（只收 LiquidGlass）也能拿到通道诊断。 */
     private const val LOG_TAG = "LiquidGlass"
     private const val MODE_TTL_MS = 500L
-    private const val OFFER_MIN_INTERVAL_MS = 250L
     private const val SESSION_IDLE_OFF_MS = 5000L
-    private const val WATCHDOG_TICK_MS = 2000L
     private const val SU_TIMEOUT_MS = 8000L
     private const val CONF_PATH = "/system_ext/lib64/oplusex/lg_glass.conf"
 
@@ -52,10 +54,13 @@ object SfGlassChannel {
         val w: Float,
         val h: Float,
         val corner: Float,
-        val host: View?,
+        val host: View,
         val originX: Float,
         val originY: Float,
-    )
+        val mask: SfRegionMask?,
+    ) {
+        val bands by lazy(LazyThreadSafetyMode.NONE) { mask?.bands(w, h, corner) }
+    }
 
     @Volatile
     private var modeCache: String = Prefs.DEFAULT_RENDER_MODE
@@ -74,11 +79,9 @@ object SfGlassChannel {
 
     private val readyProbing = AtomicBoolean(false)
 
-    @Volatile
-    private var lastOfferKey = ""
-
-    @Volatile
-    private var lastOfferAttemptAtMs = 0L
+    private val submitted = java.util.IdentityHashMap<Any, Array<FloatArray>>()
+    private var confRetryAtMs = 0L
+    private var confOn = false
 
     @Volatile
     private var lastClaimAtMs = 0L
@@ -86,28 +89,39 @@ object SfGlassChannel {
     @Volatile
     private var sessionOn = false
 
-    private val pendingOffer = AtomicReference<Geom?>(null)
+    private val pendingOffer = AtomicReference<List<Geom>?>(null)
+    private val active = SfFrameLedger<View, Geom> { it.host }
+    private var dispatchQueued = false
+    private val ui by lazy { Handler(Looper.getMainLooper()) }
+    private val dispatch = Runnable {
+        dispatchQueued = false
+        if (!sessionOn) return@Runnable
+        val snapshot = active.snapshot { it.isAttachedToWindow && it.isShown && it.windowVisibility == View.VISIBLE }
+        if (snapshot.isEmpty()) {
+            sessionGlassOff("no-hosts")
+            return@Runnable
+        }
+        pendingOffer.set(snapshot)
+        scheduleFlush()
+    }
     private val offerScheduled = AtomicBoolean(false)
 
     @Volatile
     private var apiRef: XposedInterface? = null
 
-    @Volatile
-    private var lastHostSc: Any? = null
-
     private val io = Executors.newSingleThreadExecutor { r ->
         Thread(r, "sf-glass-io").apply { isDaemon = true }
     }
 
-    private val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "sf-glass-watchdog").apply { isDaemon = true }
-    }
-
-    init {
-        watchdog.scheduleWithFixedDelay(
-            { idleOffTick() },
-            WATCHDOG_TICK_MS, WATCHDOG_TICK_MS, TimeUnit.MILLISECONDS,
-        )
+    private val idleCheck = Runnable {
+        if (sessionOn && SystemClock.uptimeMillis() - lastClaimAtMs >= SESSION_IDLE_OFF_MS) {
+            val remaining = active.snapshot { it.isAttachedToWindow && it.isShown && it.windowVisibility == View.VISIBLE }
+            if (remaining.isEmpty()) sessionGlassOff("idle")
+            else {
+                pendingOffer.set(remaining)
+                scheduleFlush()
+            }
+        }
     }
 
     // ---------- 渲染模式 ----------
@@ -235,43 +249,18 @@ object SfGlassChannel {
         if (!sessionOn) return
         sessionOn = false
         pendingOffer.set(null)
+        if (Looper.myLooper() == Looper.getMainLooper()) active.clear() else ui.post { if (!sessionOn) active.clear() }
         io.execute {
             // 复检：off 在途期间若有新认领则撤回本次 off（新认领的 on 由其 flush 发出）
             if (sessionOn) return@execute
-            lastOfferKey = ""
             val err = retract()
+            if (confOn) writeConf(0)
+            confOn = false
             if (err == null) {
-                writeConf(0)
                 Lg.i(LOG_TAG, "SfGlassChannel lg-sf-session-off reason=$reason")
             } else {
                 throttled("lg-sf-session-off-fail", "撤层失败 reason=$reason: $err")
             }
-        }
-    }
-
-    /** 空闲看门狗：本会话有 on、连续无认领达阈值 → 自动撤申报（元素停画防残留浮窗）。 */
-    private fun idleOffTick() {
-        try {
-            if (!sessionOn) return
-            val now = SystemClock.uptimeMillis()
-            if (now - lastClaimAtMs < SESSION_IDLE_OFF_MS) return
-            sessionOn = false
-            pendingOffer.set(null)
-            // 并入 io 单线程执行，防与下发并发操作同一宿主 SC
-            io.execute {
-                // 复检：排队期间有新认领则撤回本次 idle-off
-                if (sessionOn) return@execute
-                lastOfferKey = ""
-                val err = retract()
-                if (err == null) writeConf(0)
-                Lg.i(
-                    LOG_TAG,
-                    "SfGlassChannel lg-sf-idle-off 无认领满 ${SESSION_IDLE_OFF_MS}ms 自动撤层" +
-                        (if (err == null) "" else "（失败:$err）"),
-                )
-            }
-        } catch (t: Throwable) {
-            Lg.w(LOG_TAG, "SfGlassChannel idle off tick failed", t)
         }
     }
 
@@ -295,82 +284,116 @@ object SfGlassChannel {
         height: Float,
         corner: Float,
         host: View? = null,
+        path: Path? = null,
+        pathBounds: RectF? = null,
     ): Boolean {
+        if (host == null || !host.isAttachedToWindow) {
+            forget(id)
+            throttled("lg-sf-host", "无有效宿主，撤销 id=$id")
+            return true
+        }
+        val mask = if (path != null && pathBounds != null) SfRegionMask.snapshot(path, pathBounds, width, height) else null
         lastClaimAtMs = SystemClock.uptimeMillis()
         sessionOn = true
-        var originX = 0f
-        var originY = 0f
-        if (host != null) {
-            try {
-                val loc = intArrayOf(0, 0)
-                host.rootView.getLocationOnScreen(loc)
-                originX = loc[0].toFloat()
-                originY = loc[1].toFloat()
-            } catch (t: Throwable) {
-                throttled("lg-sf-origin", "window origin fail: ${t.javaClass.simpleName}: ${t.message}")
-            }
+        val loc = IntArray(2)
+        try {
+            host.rootView.getLocationOnScreen(loc)
+        } catch (failure: Exception) {
+            forget(id)
+            throttled("lg-sf-origin", "窗口原点不可用 ${failure.javaClass.simpleName}")
+            return true
         }
-        offer(id, left, top, width, height, corner, host, originX, originY)
+        val originX = loc[0].toFloat()
+        val originY = loc[1].toFloat()
+        val geom = Geom(id, left, top, width, height, corner, host, originX, originY, mask)
+        if (Looper.myLooper() == Looper.getMainLooper()) stage(geom) else ui.post { stage(geom) }
         return true
     }
 
-    // ---------- 直调下发（全局 250ms 节流 + 最新几何单槽） ----------
-
-    private fun offer(
-        id: Int,
-        left: Float,
-        top: Float,
-        width: Float,
-        height: Float,
-        corner: Float,
-        host: View?,
-        originX: Float,
-        originY: Float,
-    ) {
-        pendingOffer.set(Geom(id, left, top, width, height, corner, host, originX, originY))
-        if (offerScheduled.compareAndSet(false, true)) {
-            io.execute { flushOffers() }
+    private val detach = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) {
+            v.removeOnAttachStateChangeListener(this)
+            observed.remove(v)
+            beginHostFrame(v)
         }
     }
+    private val observed = java.util.WeakHashMap<View, Boolean>()
 
-    private fun flushOffers() {
-        try {
-            while (true) {
-                val g = pendingOffer.getAndSet(null) ?: break
-                val key = keyOf(g)
-                if (key == lastOfferKey) continue
-                val wait = OFFER_MIN_INTERVAL_MS - (SystemClock.uptimeMillis() - lastOfferAttemptAtMs)
-                if (wait > 0) {
-                    try {
-                        Thread.sleep(wait)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                }
-                lastOfferAttemptAtMs = SystemClock.uptimeMillis()
-                val err = applyGeom(g)
-                if (err == null) {
-                    lastOfferKey = key
-                    writeConf(1)
-                    throttled(
-                        "lg-sf-blur",
-                        "已下发 id=${g.id} geom=(${g.l.toInt()},${g.t.toInt()},${g.w.toInt()}x${g.h.toInt()}) corner=${g.corner.toInt()}",
-                    )
-                } else {
-                    throttled("lg-sf-blur-fail", "下发失败 id=${g.id}: $err（无模块玻璃，保持系统原厂绘制）")
-                }
-            }
-        } finally {
-            offerScheduled.set(false)
-            if (pendingOffer.get() != null && offerScheduled.compareAndSet(false, true)) {
-                io.execute { flushOffers() }
+    private fun stage(g: Geom) {
+        if (!sessionOn) return
+        if (observed.put(g.host, true) == null) g.host.addOnAttachStateChangeListener(detach)
+        active.put(g.id, g)
+        queueDispatch()
+    }
+
+    private fun queueDispatch() {
+        if (dispatchQueued) return
+        dispatchQueued = true
+        ui.removeCallbacks(idleCheck)
+        ui.postDelayed(idleCheck, SESSION_IDLE_OFF_MS)
+        ui.post(dispatch)
+    }
+
+    internal fun forget(id: Int) {
+        if (!sessionOn) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            ui.post { forget(id) }
+        } else if (active.remove(id)) queueDispatch()
+    }
+
+    internal fun beginHostFrame(host: View) {
+        if (sessionOn && active.removeHost(host)) queueDispatch()
+    }
+
+    private fun scheduleFlush() {
+        if (!offerScheduled.compareAndSet(false, true)) return
+        io.execute {
+            try {
+                val batch = pendingOffer.getAndSet(null)
+                if (sessionOn && batch != null) flush(batch)
+            } catch (failure: Exception) {
+                throttled("lg-sf-blur-fail", "区域提交失败 ${failure.javaClass.simpleName}")
+            } finally {
+                offerScheduled.set(false)
+                if (pendingOffer.get() != null) scheduleFlush()
             }
         }
     }
 
-    private fun keyOf(g: Geom): String =
-        "${g.id}:${g.l.toInt()},${g.t.toInt()},${g.w.toInt()},${g.h.toInt()},${g.corner.toInt()}" +
-            ":${g.originX.toInt()},${g.originY.toInt()}"
+    private fun flush(batch: List<Geom>) {
+        val radius = blurRadiusPx().toFloat()
+        val surfaces = java.util.IdentityHashMap<Any, ArrayList<FloatArray>>()
+        for (g in batch) {
+            val sc = SfBlurCall.hostScOf(g.host)
+            if (sc == null) {
+                throttled("lg-sf-blur-fail", "宿主窗口不可用")
+                continue
+            }
+            val rows = surfaces.getOrPut(sc) { ArrayList() }
+            val parts = g.bands
+            val item = SfBand.encode(parts, g.l - g.originX, g.t - g.originY, g.w, g.h, g.corner, radius)
+            if (item.isEmpty() || item.size + rows.size > SfBand.LIMIT) {
+                throttled("lg-sf-mask", "轮廓为空或超限 id=${g.id} rows=${item.size}")
+                continue
+            }
+            rows.addAll(item)
+        }
+        if (!sessionOn) return
+        for (old in submitted.keys.toList()) {
+            if (!surfaces.containsKey(old)) clearSurface(old)
+        }
+        for ((sc, rows) in surfaces) {
+            if (!sessionOn) return
+            if (!confOn && rows.isNotEmpty() && SystemClock.uptimeMillis() >= confRetryAtMs) {
+                confOn = writeConf(1)
+                confRetryAtMs = if (confOn) 0L else SystemClock.uptimeMillis() + READY_FAIL_TTL_MS
+            }
+            val err = submit(sc, rows.toTypedArray())
+            if (err != null) throttled("lg-sf-blur-fail", "下发失败 $err")
+            else throttled("lg-sf-blur", "已下发 count=${batch.size} rows=${rows.size}")
+        }
+    }
 
     /** 同步直调一帧模糊区域（阻塞，只许后台线程调）；origin 须在主线程取好传入。 */
     internal fun sendFrameSync(
@@ -382,57 +405,40 @@ object SfGlassChannel {
         corner: Float,
         originX: Float,
         originY: Float,
+        mask: SfRegionMask? = null,
     ): SuResult {
         val sc = SfBlurCall.hostScOf(host) ?: return SuResult(false, "", "host SurfaceControl 解析失败")
-        val err = applyRegionsToSc(sc, left, top, width, height, corner, originX, originY)
-        return if (err == null) SuResult(true, "ok", null) else SuResult(false, "", err)
+        val rows = SfBand.encode(mask?.bands(width, height, corner), left - originX, top - originY,
+            width, height, corner, blurRadiusPx().toFloat())
+        if (rows.isEmpty()) return SuResult(false, "", "轮廓为空或超限")
+        val err = submit(sc, rows)
+        return if (err == null) SuResult(true, "rows=${rows.size}", null) else SuResult(false, "", err)
     }
 
-    /** 直调下发几何到宿主窗口 SC；返回 null=成功，否则失败原因。 */
-    private fun applyGeom(g: Geom): String? {
-        val sc = if (g.host != null) {
-            SfBlurCall.hostScOf(g.host) ?: return "host SurfaceControl 解析失败"
-        } else {
-            SfBlurCall.fallbackSc() ?: return "host view 不可用且兜底窗口 SC 失败"
+    internal fun clearTestFrame(host: View) {
+        postIo {
+            if (!sessionOn) SfBlurCall.hostScOf(host)?.let { clearSurface(it) }
         }
-        return applyRegionsToSc(sc, g.l, g.t, g.w, g.h, g.corner, g.originX, g.originY)
     }
 
-    /** 把单条区域下发到指定 SC；换窗时先清旧窗防残留。 */
-    private fun applyRegionsToSc(
-        sc: Any,
-        left: Float,
-        top: Float,
-        width: Float,
-        height: Float,
-        corner: Float,
-        originX: Float,
-        originY: Float,
-    ): String? {
-        if (sc !== lastHostSc) {
-            // 换窗：先把旧窗口的模糊清掉，防残留
-            lastHostSc?.let { old ->
-                val clear = SfBlurCall.applyRegions(old, emptyArray(), 0)
-                if (clear != null) throttled("lg-sf-clear-old", "旧窗口清除失败: $clear")
-            }
-            lastHostSc = sc
-        }
-        val r = blurRadiusPx()
-        val region = SfBlurCall.regionOf(
-            r.toFloat(), 1f,
-            left - originX, top - originY, left - originX + width, top - originY + height,
-            corner,
-        )
-        // 窗口级半径恒0：模糊只走申报 region（region 自带 radius），窗口级全屏模糊停用
-        return SfBlurCall.applyRegions(sc, arrayOf(region), 0)
-    }
-
-    /** 撤层：清区域 + 窗口半径归零；无宿主 SC 时视为无事可做。 */
-    private fun retract(): String? {
-        val sc = lastHostSc ?: return null
-        val err = SfBlurCall.applyRegions(sc, emptyArray(), 0)
-        if (err == null) lastHostSc = null
+    private fun submit(sc: Any, rows: Array<FloatArray>): String? {
+        if (submitted[sc].contentDeepEquals(rows)) return null
+        val err = SfBlurCall.applyRegions(sc, rows, 0)
+        if (err == null) submitted[sc] = rows
         return err
+    }
+
+    private fun clearSurface(sc: Any): String? {
+        if (submitted.remove(sc) == null) return null
+        val err = SfBlurCall.applyRegions(sc, emptyArray(), 0)
+        if (err != null) throttled("lg-sf-clear-old", "旧窗口清除失败: $err")
+        return err
+    }
+
+    private fun retract(): String? {
+        var failure: String? = null
+        for (sc in submitted.keys.toList()) failure = clearSurface(sc) ?: failure
+        return failure
     }
 
     private fun blurRadiusPx(): Int {
@@ -451,7 +457,7 @@ object SfGlassChannel {
      * 玻璃几何走 generate 每帧 region 直取，不经配置。路径在 system_lib_file，
      * platform_app 无写权，读写都走 su。
      */
-    private fun writeConf(on: Int) {
+    private fun writeConf(on: Int): Boolean {
         try {
             val rd = runSu("cat $CONF_PATH 2>/dev/null")
             val cur = if (rd.ok) rd.out else null
@@ -464,12 +470,15 @@ object SfGlassChannel {
                     else -> t
                 }
             }
+            if (!merged.all { it.isLetterOrDigit() || it in " _=.+-" }) return false
             val w = runSu("printf '%s\\n' '$merged' > $CONF_PATH")
             if (!w.ok) {
                 throttled("lg-sf-conf", "conf 写失败 on=$on: ${w.err ?: w.summary}")
             }
+            return w.ok
         } catch (t: Throwable) {
             throttled("lg-sf-conf", "conf 写失败 on=$on: ${t.javaClass.simpleName}: ${t.message}")
+            return false
         }
     }
 

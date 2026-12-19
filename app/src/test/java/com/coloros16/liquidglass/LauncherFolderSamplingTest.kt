@@ -11,6 +11,38 @@ class LauncherFolderSamplingTest {
     private val hook = File("src/main/kotlin/com/coloros16/liquidglass/hook/LauncherHook.kt").readText()
 
     @Test
+    fun earlyLauncherInstallDefersReceiverRegistrationUntilApplicationExists() {
+        assertTrue(hook.contains("mainHandler().post { bindLauncherContext() }"))
+        assertTrue(hook.contains("bindLauncherContext(hostView)"))
+        val body = hook.substringAfter("private fun bindLauncherContext(").substringBefore("\n    }")
+        assertTrue(body.contains("if (launcherAppContext != null) return"))
+        val bound = body.indexOf("launcherAppContext = context")
+        assertTrue(bound > 0)
+        assertTrue(body.indexOf("registerPowerSaveBroadcastReceiver()") > bound)
+        assertTrue(body.indexOf("registerWallpaperChangedReceiver()") > bound)
+    }
+
+    @Test
+    fun directNormalBackgroundRespectsCoverThemeAndGlobalGates() {
+        val mount = hook.substringAfter("private fun mountFolderRoundImageView(").substringBefore("\n    }")
+        assertTrue(mount.contains("mBaseDrawableFp == \"direct-blur\""))
+        assertTrue(mount.contains("\"mDrawCoverDrawable\""))
+        assertTrue(mount.contains("if (drawn) null else chain.proceed()"))
+        val body = hook.substringAfter("private fun drawNormalFolder(").substringBefore("\n    }")
+        val draw = body.indexOf("canvas.drawRoundRect(")
+        assertTrue(draw > 0)
+        for (gate in listOf("cover.getBoolean(view)", "GradientDrawable", "drawable.getDrawable(0).alpha",
+            "canvas.isHardwareAccelerated", "isPowerSaveGlassOff()", "Prefs.glassEnabled(api)",
+            "Prefs.RENDER_MODE_SF", "registerBlurRegion(view, view", "buildLiquidShader(view, bounds)")) {
+            assertTrue(gate, body.indexOf(gate) in 0 until draw)
+        }
+        assertTrue(body.contains("retainOnFailure = false"))
+        assertTrue(body.substringAfter("finally {").contains("normalFolderPaint.shader = null"))
+        assertFalse(body.contains("invalidate("))
+        assertFalse(body.contains("setImageDrawable("))
+    }
+
+    @Test
     fun directDrawableRequiresMatchingMethodAndPaintAfterLegacyMiss() {
         val resolve = hook.substringAfter("private fun resolveBaseDrawableClass(")
             .substringBefore("private fun isBaseDrawableFingerprint(")

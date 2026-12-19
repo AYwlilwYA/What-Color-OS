@@ -13,6 +13,8 @@ import android.graphics.RectF
 import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.hardware.HardwareBuffer
 import android.os.Build
 import android.os.Bundle
@@ -287,6 +289,7 @@ object LauncherHook {
     /** 宿主登记几何的最小可见面积比：低于它视为动画期裁剪/屏外，保留上一次完整映射。 */
     private const val REGION_MIN_VISIBLE_AREA_RATIO = 0.2f
     private val folderMatrix = ThreadLocal.withInitial { Matrix() }
+    private val normalFolderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     /** 页面滚动信号的最小重绘间隔（ms）：每个 vsync 最多一次，offset 高频回调不叠加重绘。 */
     private const val SCROLL_INVALIDATE_MIN_INTERVAL_MS = 16L
     /** 文件夹开合动画结束后补一次重录的延迟（ms）：盖住壁纸缩放结束后的工作区落位。 */
@@ -612,14 +615,23 @@ object LauncherHook {
     private var powerSaveMeasuredAt = 0L
     /** 省电状态 TTL 缓存毫秒（同 SystemUI 侧 500ms） */
     private const val POWER_SAVE_STATE_CACHE_MS = 500L
-    /** [spec/85 补接] Launcher 进程 Application context（Launcher 是普通 app 进程，currentApplication 恒可用） */
-    private val launcherAppContext: android.content.Context? by lazy {
-        try {
+    @Volatile
+    private var launcherAppContext: android.content.Context? = null
+
+    // 主线程在应用绑定后登记一次，冷启动时允许已挂载的桌面宿主补齐上下文。
+    private fun bindLauncherContext(host: View? = null) {
+        if (launcherAppContext != null) return
+        val context = try {
             hostForName("android.app.ActivityThread")
                 .getMethod("currentApplication").invoke(null) as? android.content.Context
         } catch (t: Throwable) {
             null
-        }
+        } ?: host?.context?.applicationContext?.takeIf { it.packageName == "com.android.launcher" } ?: return
+        launcherAppContext = context
+        powerSaveMeasuredAt = 0L
+        trackableCachedAtMs = 0L
+        registerPowerSaveBroadcastReceiver()
+        registerWallpaperChangedReceiver()
     }
 
     // ---- [spec/90 #3] 追踪器可见性门控缓存（熄屏/锁屏时降频自续，不逐帧 Binder） ----
@@ -827,10 +839,7 @@ object LauncherHook {
         mountWallpaperOffsets(api, classLoader)
         // [doc/spec/83] 开/关/文件夹动画的壁纸缩放信号（镜像折算玻璃采样窗）
         mountWallpaperZoomCommand(api, classLoader)
-        // [spec/85 补接] 省电模式广播（开 → 即刻门控 + 重录宿主；关 → 下一帧恢复玻璃）
-        registerPowerSaveBroadcastReceiver()
-        // 壁纸变更广播（动态↔静态切换 → 解码缓存失效 + 一次性重抓，修「换静态壁纸玻璃仍是旧动态帧」）
-        registerWallpaperChangedReceiver()
+        mainHandler().post { bindLauncherContext() }
         // 材质参数变更监听（桌面热跟随；不支持时由 1s TTL 重读兜底）
         registerMaterialPrefsListener()
         // 调试悬浮球（launcher 进程独立实例，与 SystemUI 三窗互不共享运行态）
@@ -1691,21 +1700,82 @@ object LauncherHook {
         try {
             val clazz = Class.forName(CLASS_FOLDER_ROUND_IMAGE_VIEW, false, classLoader)
             val method = clazz.getDeclaredMethod(METHOD_ON_DRAW, Canvas::class.java).apply { isAccessible = true }
+            val cover = if (mBaseDrawableFp == "direct-blur") {
+                try {
+                    Cos17Contract.checkedField(clazz, "mDrawCoverDrawable", java.lang.Boolean.TYPE)
+                } catch (t: Throwable) {
+                    Lg.w(TAG, "launcher folder-normal: cover unresolved, keep original", t)
+                    null
+                }
+            } else null
             api.hook(method)
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    try {
-                        registerFolderRoundImageViewRegion(chain)
+                    val drawn = try {
+                        val view = chain.getThisObject() as? android.widget.ImageView
+                        val drawable = view?.drawable
+                        if (cover != null && view != null && drawable != null && mLayerCls?.isInstance(drawable) != true) {
+                            drawNormalFolder(view, drawable, chain.getArg(0) as? Canvas, cover)
+                        } else {
+                            registerFolderRoundImageViewRegion(chain)
+                            false
+                        }
                     } catch (t: Throwable) {
-                        Lg.e(TAG, "launcher preview: FolderRoundImageView.onDraw intercept error", t)
+                        logOncePerSecond("folder-draw-error") { Lg.e(TAG, "launcher folder-normal: original fallback", t) }
+                        false
                     }
-                    chain.proceed()
+                    if (drawn) null else chain.proceed()
                 }
             Lg.i(TAG, "LauncherHook mounted: $CLASS_FOLDER_ROUND_IMAGE_VIEW#$METHOD_ON_DRAW(Canvas) (folder icon map, normal state)")
             GlassRegistry.registerClass(CLASS_FOLDER_ROUND_IMAGE_VIEW)
         } catch (t: Throwable) {
             Lg.e(TAG, "LauncherHook mount FAILED: $CLASS_FOLDER_ROUND_IMAGE_VIEW#$METHOD_ON_DRAW", t)
         }
+    }
+
+    // 只接管文件夹的普通背景，盖层动画和可见主题交给原绘制。
+    private fun drawNormalFolder(view: View, drawable: Drawable, canvas: Canvas?, cover: Field): Boolean {
+        if (canvas == null || !canvas.isHardwareAccelerated || cover.getBoolean(view)) return false
+        val background = when {
+            drawable is GradientDrawable -> drawable
+            drawable is LayerDrawable && drawable.javaClass.name == "com.android.launcher3.folder.LayerNormalDrawable" &&
+                drawable.numberOfLayers == 2 && drawable.getDrawable(0).alpha == 0 ->
+                drawable.getDrawable(1) as? GradientDrawable ?: return false
+            else -> {
+                logOncePerSecond("folder-kind") { Lg.d(TAG, "launcher folder-normal: keep ${drawable.javaClass.name}") }
+                return false
+            }
+        }
+        if (background.alpha == 0 || !Prefs.glassEnabled(api) || isPowerSaveGlassOff() ||
+            SfGlassChannel.renderMode(api) == Prefs.RENDER_MODE_SF) return false
+        val radius = (mGetFrivRadius?.invoke(view) as? Float)?.takeIf { it > 0f } ?: background.cornerRadius
+        if (!registerBlurRegion(view, view, radius)) return false
+        val id = System.identityHashCode(view)
+        val entry = screenRegionMap[id] ?: return false
+        val bounds = entry.autoBounds
+        val cached = shaderCache[id]
+        val shader = if (cached != null && appliedUniformsMap.containsKey(id)) {
+            if (refreshShaderUniforms(cached, id, bounds, retainOnFailure = false)) cached else null
+        } else {
+            buildLiquidShader(view, bounds)?.shader
+        }
+        if (shader == null) {
+            logOncePerSecond("folder-source") { Lg.d(TAG, "launcher folder-normal: waiting source id=$id") }
+            return false
+        }
+        try {
+            normalFolderPaint.shader = shader
+            normalFolderPaint.alpha = background.alpha
+            canvas.drawRoundRect(0f, 0f, bounds.width().toFloat(), bounds.height().toFloat(),
+                entry.cornerRadius, entry.cornerRadius, normalFolderPaint)
+        } finally {
+            normalFolderPaint.shader = null
+        }
+        logRenderMode(id, "GLASS")
+        logOncePerSecond("folder-drawn") {
+            Lg.i(TAG, "launcher folder-normal: GLASS id=$id kind=${drawable.javaClass.simpleName} size=${bounds.width()}x${bounds.height()}")
+        }
+        return true
     }
 
     // ------------------------------------------------------------ [doc/spec/66] Dock 玻璃（借壳）
@@ -2555,21 +2625,24 @@ object LauncherHook {
         hostName: String = "FolderIcon",
         cardClass: String? = null,
         blurLayerForCorner: Any? = null,
-    ) {
+    ): Boolean {
         if (!hostView.isAttachedToWindow) {
             logCardDiag("$hostName-not-attached", "coord: $hostName 跳过 —— 宿主 ${hostView.javaClass.name} 未 attach")
-            return
+            return false
+        }
+        if (launcherAppContext == null && android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            bindLauncherContext(hostView)
         }
         val bw = hostView.width
         val bh = hostView.height
         if (bw <= 0 || bh <= 0) {
             logCardDiag("$hostName-zero-size", "coord: $hostName 跳过 —— 宿主尺寸 ${bw}x${bh}（通常= 布局尚未完成）")
-            return
+            return false
         }
         val region = RectF(0f, 0f, bw.toFloat(), bh.toFloat())
         if (hostName == "FolderIcon") {
             // 用完整投影保留祖先缩放和滑动偏移，裁剪仅决定是否可见。
-            val matrix = folderMatrix.get() ?: return
+            val matrix = folderMatrix.get() ?: return false
             matrix.reset()
             hostView.transformMatrixToGlobal(matrix)
             matrix.mapRect(region)
@@ -2579,7 +2652,7 @@ object LauncherHook {
             if (!GlassFirstFrame.overlapsSource(region.left, region.top, region.right, region.bottom, width, height)) {
                 // 首次绘制已离屏的宿主仍需监听滚动，进入屏幕时重录。
                 registerHostView(hostView)
-                return
+                return false
             }
             if (region.left < 0f || region.top < 0f || region.right > width || region.bottom > height) {
                 logOncePerSecond("folder-partial") {
@@ -2600,7 +2673,7 @@ object LauncherHook {
                 try {
                     hostView.getLocationOnScreen(loc)
                 } catch (t: Throwable) {
-                    Lg.e(TAG, "launcher preview: getLocationOnScreen failed", t); return
+                    Lg.e(TAG, "launcher preview: getLocationOnScreen failed", t); return false
                 }
                 region.offsetTo(loc[0].toFloat(), loc[1].toFloat())
             }
@@ -2614,12 +2687,12 @@ object LauncherHook {
         // 其余宿主仍使用可见矩形，退化时保留原映射。
         if (hostName != "FolderIcon") {
             if (isDegenerateRegion(region, bw, bh)) {
-                if (previous == null || previous.hostViewRef.get() !== hostView) return
+                if (previous == null || previous.hostViewRef.get() !== hostView) return false
                 if (!frameCallbackPosted) {
                     motionIdleFrames = 0
                     kickMotionTracker()
                 }
-                return
+                return false
             }
         }
         if (previous != null && previous.hostViewRef.get() === hostView &&
@@ -2627,7 +2700,7 @@ object LauncherHook {
             previous.autoBounds.width() == bw && previous.autoBounds.height() == bh
         ) {
             previous.lastSeenMs = SystemClock.uptimeMillis()
-            return
+            return true
         }
         screenRegionMap[key] = RegionEntry(
             region,
@@ -2656,6 +2729,7 @@ object LauncherHook {
             triggerBackgroundCapture()
         }
         // 位置/尺寸/重绘更新仅写表不重抓（背景为静态壁纸快照，srcRect 渲染侧实时折算已跟手）
+        return true
     }
 
     private fun lastRegionUse(id: Int): Long {
@@ -3371,7 +3445,7 @@ object LauncherHook {
         }
         // 已是本模块缓存的液态玻璃实例 → 每帧重跑 uniform（源/尺寸/位置变化才重设）
         if (current is RuntimeShader && shaderOwnerSet.contains(current)) {
-            return refreshShaderUniforms(paint, current, id, bounds)
+            return refreshShaderUniforms(current, id, bounds)
         }
         val liquid = try {
             buildLiquidShader(drawable, bounds)
@@ -3445,13 +3519,13 @@ object LauncherHook {
     }
 
     /** [R1] 已替换的液态玻璃实例每帧刷新 uniform；失败不破坏现有绘制（返回 true 保持玻璃）。 */
-    private fun refreshShaderUniforms(paint: Paint, shader: RuntimeShader, id: Int, bounds: Rect): Boolean {
+    private fun refreshShaderUniforms(shader: RuntimeShader, id: Int, bounds: Rect, retainOnFailure: Boolean = true): Boolean {
         try {
-            val entry = screenRegionMap[id] ?: return true
+            val entry = screenRegionMap[id] ?: return retainOnFailure
             val region = entry.region
-            if (region.width() <= 0f || region.height() <= 0f) return true
+            if (region.width() <= 0f || region.height() <= 0f) return retainOnFailure
             val folder = entry.hostViewName == "FolderIcon"
-            val renderSource = resolveRenderSource(id, region, folder) ?: return true
+            val renderSource = resolveRenderSource(id, region, folder) ?: return retainOnFailure
             val srcRect = renderSource.srcRect
             val viewport = RectF(0f, 0f, bounds.width().toFloat(), bounds.height().toFloat())
         val sourceBitmapId = System.identityHashCode(renderSource.source)
@@ -3518,8 +3592,8 @@ object LauncherHook {
             if (appliedUniformsMap.size > 128) trimAppliedKeys(id)
             return true
         } catch (t: Throwable) {
-            Lg.e(TAG, "launcher render: refresh uniform failed, keep existing liquid glass shader", t)
-            return true
+            Lg.e(TAG, "launcher render: refresh uniform failed retain=$retainOnFailure", t)
+            return retainOnFailure
         }
     }
 

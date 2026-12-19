@@ -413,6 +413,8 @@ object SeedlingTakeoverHook {
     private fun mountMediaSource() {
         if (mediaSourceMounted) return
         val ctx = (BlurDrawHook.resolveSystemUiContext() ?: Lg.processContext())?.applicationContext ?: return
+        SeedlingSceneGate.onVisibilityChanged = SeedlingIslandWindow::onSceneVisibilityChanged
+        SeedlingSceneGate.install(ctx)
         SeedlingMediaSource.onActivity = { a, src ->
             SeedlingIslandWindow.onActivity(a, ctx, src)
         }
@@ -436,10 +438,6 @@ object SeedlingTakeoverHook {
             SeedlingIslandWindow.onForegroundChanged(pkg)
         }
         SeedlingForegroundSource.install(ctx)
-        SeedlingSceneGate.onVisibilityChanged = { visible ->
-            SeedlingIslandWindow.onSceneVisibilityChanged(visible)
-        }
-        SeedlingSceneGate.install(ctx)
         apiRef?.let { api ->
             hostClassLoader?.let { cl ->
                 registeredPlugin?.javaClass?.classLoader?.let { mountNativeData(api, it, ctx) }

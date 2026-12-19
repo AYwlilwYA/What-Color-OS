@@ -37,6 +37,7 @@ import com.coloros16.liquidglass.config.CornerShape
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.debug.DebugElement
 import com.coloros16.liquidglass.debug.DebugOverlay
+import com.coloros16.liquidglass.engine.NotifTiltPolicy
 import com.coloros16.liquidglass.engine.PanelExpandedTruth
 import com.coloros16.liquidglass.engine.PressGlow
 import com.coloros16.liquidglass.engine.SafetyFuse
@@ -755,8 +756,6 @@ object BlurDrawHook {
      *  等下次随机绘制才跳回 0）。 */
     private const val NOTIF_TILT_PUMP_TICK_MS = 16L
     private const val NOTIF_TILT_PUMP_MAX_TICKS = 64L
-    /** [桌面模式 2026-10-13] 弹出/收回缩放幅度（入场 0.85→1.0，pivot=顶部中央≈摄像头）。系统不写 scale，零冲突。 */
-    private const val NOTIF_FLY_SCALE_AMOUNT = 0.75f
     /** [3D 倾斜 2026-10-13] 弹出起始 rotationX 角度（绕顶部轴翻转摆正；整卡含内容参与，AGSL uTilt 只扭背景不够）。 */
     private const val NOTIF_FLY_ROTATE_DEG = 40f
     /** [spec/113 反编译实锤] show fresh/收回的 spring 端点 = min(-actualHeight, -430)（横幅完全滑出屏上）。 */
@@ -1443,7 +1442,11 @@ object BlurDrawHook {
         val dx: Float = 0f,
         /** 飞入 Y 偏移（px）；shade 插入条目恒 0 */
         val dy: Float = 0f,
-    )
+        val headsUp: Boolean,
+        val targetY: Float?,
+    ) {
+        var transform: NotifRowTilt? = null
+    }
 
     @Volatile
     private var notifTiltAnims: Array<NotifTiltAnim> = emptyArray()
@@ -8436,12 +8439,6 @@ object BlurDrawHook {
     @Volatile
     private var mRequestRowScale: java.lang.reflect.Method? = null
 
-    /** [网格缩放] View.setAnimationMatrix(Matrix)——draw 期变换，ViewState.applyToView 不写它（反编译实锤）。 */
-    private var mSetAnimMatrix: java.lang.reflect.Method? = null
-
-    /** [网格缩放] 复用矩阵，避免每帧分配。 */
-    private val mFlyMatrix = android.graphics.Matrix()
-
     /**
      * [doc/spec/112] 挂载通知卡倾斜驱动（**只读驱动事件，不改系统动画**；三个 hook 各自独立 try-catch）：
      *
@@ -8499,14 +8496,6 @@ object BlurDrawHook {
             } catch (t: Throwable) {
                 Lg.w(TAG, "notif-tilt: resolve requestRowScale channel failed, fly scale disabled", t)
             }
-            // [网格缩放] View.setAnimationMatrix：draw 期矩阵，ViewState 打不回；单次反射，无每帧分配
-            try {
-                mSetAnimMatrix = android.view.View::class.java.getMethod(
-                    "setAnimationMatrix", android.graphics.Matrix::class.java
-                )
-            } catch (t: Throwable) {
-                Lg.w(TAG, "notif-tilt: resolve setAnimationMatrix failed, fly scale disabled", t)
-            }
             try {
                 mHeadsUpContainerGetView = Class.forName(CLASS_HEADS_UP_CONTAINER_WINDOW, false, classLoader)
                     .getMethod(METHOD_HU_GET_VIEW)
@@ -8525,17 +8514,12 @@ object BlurDrawHook {
                                 "notif-tilt: show entry arg=${row?.javaClass?.name} isRow=${row != null && mExpandableRowClass?.isInstance(row) == true}"
                             }
                             if (row != null && mExpandableRowClass?.isInstance(row) == true) {
-                                // [spec/113 反编译方案] 读 holdY 作 ④ 进度公式终点 + 设 3D 前置态。
-                                // rotationX 不在此预设——由 ④ 第一帧按 f 计算（fresh: setTranslationY(-430)
-                                // 必经④ → p=0 → 40°；again: f≈holdY → p≈1 → 0°，预设会闪一帧）。
+                                // 这里只记录弹簧终点，实际翻转时再保存并修改视图属性
                                 try {
                                     mHeadsUpFlyTargetY = mHeadsUpHoldYField?.get(chain.getThisObject()) as? Float
                                 } catch (t: Throwable) {
                                     mHeadsUpFlyTargetY = null
                                 }
-                                row.cameraDistance = 2500f  // [修] 近相机才有透视梯形（12000≈正交=只有俯仰没梯形）
-                                if (row.width > 0) row.pivotX = row.width / 2f
-                                row.pivotY = 0f             // 顶部为轴（翻盖感）
                                 mHeadsUpFlyIncoming = true  // 弹出方向（④ 选 rot 符号：上窄下宽）
                                 logThrottled("notif-fly-3d", Log.INFO, 1000L) {
                                     "notif-fly: 3D armed targetY=$mHeadsUpFlyTargetY startY=$NOTIF_FLY_START_Y"
@@ -8641,10 +8625,7 @@ object BlurDrawHook {
         } catch (t: Throwable) {
             Lg.e(TAG, "Hook mount FAILED: $CLASS_OPLUS_HEADS_UP_ANIMATOR (notif tilt heads-up path)", t)
         }
-        // ④ [doc/spec/113] 位移叠加：HeadsUpContainerWindow.setTranslationY(float)
-        //  系统 spring 每帧经此写 Row 的 translationY（HeadsUpContainerWindow:232→236 view.setTranslationY）。
-        //  before proceed 把参数（spring 纯值）加当前帧 dy；X 系统完全不写 → proceed 后直接写 translationX。
-        //  无活跃位移时透传并把残留 X 归零（防横幅永久飞在半空）。
+        // 跟随横幅弹簧更新翻转和缩放，保留系统位移
         try {
             val containerClazz = Class.forName(CLASS_HEADS_UP_CONTAINER_WINDOW, false, classLoader)
             val setTy = containerClazz.getDeclaredMethod(METHOD_SET_TRANSLATION_Y, Float::class.javaPrimitiveType)
@@ -8654,37 +8635,20 @@ object BlurDrawHook {
                     try {
                         val row = mHeadsUpContainerGetView?.invoke(chain.getThisObject()) as? View
                         if (row != null && mExpandableRowClass?.isInstance(row) == true) {
-                            val args = chain.getArgs()?.toTypedArray()
-                            val pureY = args?.get(0) as? Float ?: 0f
-                            // [spec/113 反编译方案] 本回调 = 弹出/收回/拖拽所有 Y 变化的唯一每帧漏斗。
-                            // 按 spring 行进位置算进度 p（-430→holdY），写 rotationX=(1-p)²·40°——
-                            // 与位移逐帧严格同步的整卡 3D 翻转。scale 不写（ColorOS pre-draw 强制打回）。
-                            // 拖拽时 f 在 holdY 附近 → p≈1 → rot≈0，天然无感（无需区分调用方）。
-                            val targetY = mHeadsUpFlyTargetY
-                            if (targetY != null && Prefs.notifTiltEnabled(api) && !isPowerSaveGlassOff()) {
-                                val span = targetY - NOTIF_FLY_START_Y
-                                if (span > 1f) {
-                                    val p = ((pureY - NOTIF_FLY_START_Y) / span).coerceIn(0f, 1f)
-                                    // [2026-10-13 23:1x] 曲线定稿：q=1-p 线性映射——spring 位移本身
-                                    // 前快后慢（ease-out），线性跟随即贴合轨迹；sqrt 会让角度前慢后快=反了。
-                                    if (p <= 0.02f || p >= 0.98f) {
-                                        if (row.rotationX != 0f) row.rotationX = 0f
-                                        mSetAnimMatrix?.invoke(row, null)
-                                    } else {
-                                        val q = 1f - p
-                                        row.rotationX = NOTIF_FLY_ROTATE_DEG * q
-                                        // 缩放幅度走 Prefs（0~80%，TTL 500ms；默认 75 → 起始 0.25 倍）
-                                        val amt = Prefs.notifFlyScale(api) / 100f
-                                        val sc = 1f - amt * q
-                                        val w = row.width
-                                        if (w > 0) {
-                                            mFlyMatrix.setScale(sc, sc, w / 2f, 0f)
-                                            mSetAnimMatrix?.invoke(row, mFlyMatrix)
-                                        }
-                                    }
-                                    logThrottled("notif-fly-3d-frame", Log.INFO, 500L) {
-                                        "notif-fly: 3D frame f=$pureY p=$p rot=${row.rotationX} incoming=$mHeadsUpFlyIncoming"
-                                    }
+                            val anim = findActiveNotifFlyAnim(row)
+                            val targetY = anim?.targetY
+                            val pureY = chain.getArg(0) as? Float
+                            if (anim != null && targetY != null && pureY != null) {
+                                val q = NotifTiltPolicy.fraction(pureY, NOTIF_FLY_START_Y, targetY)
+                                if (q <= 0f || isDisplayIdleForCapture()) {
+                                    anim.transform?.restore(row)
+                                    anim.transform = null
+                                } else {
+                                    val tilt = anim.transform ?: NotifRowTilt(row).also { anim.transform = it }
+                                    tilt.apply(row, NOTIF_FLY_ROTATE_DEG * q, 1f - Prefs.notifFlyScale(api) / 100f * q)
+                                }
+                                logThrottled("notif-fly-3d-frame", Log.INFO, 500L) {
+                                    "notif-fly: 3D frame f=$pureY q=$q rot=${row.rotationX} incoming=$mHeadsUpFlyIncoming"
                                 }
                             }
                         }
@@ -8755,6 +8719,24 @@ object BlurDrawHook {
             zeroNotifFlyOffsets()
             return
         }
+        val locked = !fly && isKeyguardLockedNow()
+        val idle = isDisplayIdleForCapture()
+        if (!NotifTiltPolicy.allowed(fly, locked, idle) || isPowerSaveGlassOff()) {
+            // 横幅回到锁屏通知栈时及时归还同一行的投影和变换
+            if (!fly && notifTiltAnims.isNotEmpty()) {
+                synchronized(notifTiltLock) {
+                    val old = notifTiltAnims.firstOrNull { it.target.get() === view }
+                    if (old != null) {
+                        notifTiltAnims = notifTiltAnims.filterNot { it === old }.toTypedArray()
+                        zeroNotifFlyOffsetOf(old)
+                    }
+                }
+            }
+            logThrottled("notif-tilt-skip", Log.INFO, 1000L) {
+                "notif-tilt: skip src=$src locked=$locked idle=$idle"
+            }
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val (dx, dy) = if (fly) computeNotifFlyOffset(view) else 0f to 0f
         synchronized(notifTiltLock) {
@@ -8774,7 +8756,8 @@ object BlurDrawHook {
                     zeroNotifFlyOffsetOf(a)
                 }
             }
-            kept.add(NotifTiltAnim(WeakReference(view), now, incoming, dx, dy))
+            val targetY = if (fly && lastHeadsUpTiltRow?.get() === view) mHeadsUpFlyTargetY else null
+            kept.add(NotifTiltAnim(WeakReference(view), now, incoming, dx, dy, fly, targetY))
             while (kept.size > NOTIF_TILT_MAX_ANIMS) {
                 // [审查 V-113 M-2] 超上限淘汰最旧条目同样先归零（与过期丢弃对齐）
                 zeroNotifFlyOffsetOf(kept.removeAt(0))
@@ -8889,30 +8872,23 @@ object BlurDrawHook {
                 expired = true
                 continue
             }
-            if (t === view) found = a
+            if (t === view && a.headsUp) found = a
         }
         if (expired) pruneNotifTiltAnims(now)
         return found
     }
 
-    /**
-     * [doc/spec/113 归零闭环] 把一条动画的位移分量还原到 (0,0)：
-     * translationX 归 0；translationY 减去当前帧 dy（系统 spring 纯值还在，减完即自然位置）。
-     * 用于：包络过期 prune / 打断复位 / 开关关 / 条目 GC。
-     */
+    // 仅恢复实际接管的横幅变换，通知栈的行不写回任何属性
     private fun zeroNotifFlyOffsetOf(a: NotifTiltAnim) {
         val t = a.target.get() ?: return
         try {
-            // 减「最后实际叠加量」（而非当前帧 dy）——系统 spring 可能已停止调 setTranslationY，
-            // 两者不等会残留 dy_last − dy_now 的偏差（spring 停止后尤其明显）
-            val applied = notifFlyAppliedDy.remove(t) ?: 0f
-            if (applied != 0f) t.translationY = t.translationY - applied
-            if (t.translationX != 0f) t.translationX = 0f
-            // [桌面模式] scale/rotationX/动画矩阵复位（帧泵驱动的 3D 变换不残留——row 复用时残留=怪形态）
-            if (t.scaleX != 1f) t.scaleX = 1f
-            if (t.scaleY != 1f) t.scaleY = 1f
-            if (t.rotationX != 0f) t.rotationX = 0f
-            mSetAnimMatrix?.invoke(t, null)
+            if (a.headsUp) {
+                val applied = notifFlyAppliedDy.remove(t) ?: 0f
+                if (applied != 0f) t.translationY -= applied
+                a.transform?.restore(t)
+                a.transform = null
+            }
+            t.invalidate()
         } catch (t2: Throwable) {
             logThrottled("notif-fly-zero", Log.WARN, 5000L) { "notif-fly: zero offset failed: $t2" }
         }
@@ -8936,40 +8912,6 @@ object BlurDrawHook {
      * ① 系统行滑动动画停帧后包络仍逐帧推进；② 包络终点画出**归零帧**（玻璃不冻结在末帧角度）。
      * 动画表空即停，上限 64 tick 兜底；与系统动画自身的 draw 重复触发由 spec/105 节流合并，开销可忽略。
      */
-    /** [桌面模式 2026-10-13] 帧泵每 tick 直接写 row 变换：3D rotationX（整卡透视翻转，含内容）+ 缩放。
-     *  弹出：rotationX 40°→0（绕顶部轴翻转摆正，App 启动动画同款透视）+ scale 0.85→1.0；
-     *  收回：0→-25°（反向翻走）+ scale →0.85。pivot=顶部，系统不写 rotationX/scale → 零冲突。 */
-    private fun applyNotifFlyScale(a: NotifTiltAnim, now: Long) {
-        val t = a.target.get() ?: return
-        try {
-            if (!Prefs.notifTiltEnabled(api) || isPowerSaveGlassOff()) return
-            val dur = if (a.incoming) NOTIF_TILT_IN_MS else NOTIF_TILT_OUT_MS
-            val p = ((now - a.startAtMs).toFloat() / dur).coerceIn(0f, 1f)
-            val q = 1f - p
-            // 3D 透视翻转：弹出 q³ 衰减（40°→0）；收回 p² 加速（0→-25°，底部甩出去）
-            val rot = if (a.incoming) {
-                NOTIF_FLY_ROTATE_DEG * q * q * q
-            } else {
-                -NOTIF_FLY_ROTATE_DEG * 0.625f * p * p
-            }
-            val shrink = if (a.incoming) {
-                NOTIF_FLY_SCALE_AMOUNT * q * q * q
-            } else {
-                NOTIF_FLY_SCALE_AMOUNT * p
-            }
-            if (t.width > 0) t.pivotX = t.width / 2f
-            t.pivotY = 0f
-            t.cameraDistance = 12000f  // 加大相机距离 → 透视更平缓自然（默认 ~ density*1280 太近会夸张）
-            t.rotationX = rot
-            t.scaleX = 1f - shrink
-            t.scaleY = 1f - shrink
-            logThrottled("notif-fly-scale-w", Log.INFO, 300L) {
-                "notif-fly: xform rot=$rot scale=${1f - shrink} p=$p src=${if (a.incoming) "IN" else "OUT"}"
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
     private fun pumpNotifTiltFrames() {
         if (notifTiltPumpRunning || notifTiltAnims.isEmpty()) return
         notifTiltPumpRunning = true
@@ -8980,7 +8922,7 @@ object BlurDrawHook {
                     try {
                         // [doc/spec/113 归零闭环路径②③] 动画期间开关关 / 省电开启 → 立即全表归零
                         // （位移不残留半空；清表后下方 isNotEmpty=false → 帧泵自然停）
-                        if (!Prefs.notifTiltEnabled(api) || isPowerSaveGlassOff()) {
+                        if (!Prefs.notifTiltEnabled(api) || isPowerSaveGlassOff() || isDisplayIdleForCapture()) {
                             zeroNotifFlyOffsets()
                         }
                         // 先清过期条目 → 本轮 draw 读到空表 = θ=0（归零帧）
@@ -9044,7 +8986,8 @@ object BlurDrawHook {
                 expired = true
                 continue
             }
-            if (!isSelfOrDescendant(host, target)) continue  // 只命中有倾斜事件的通知卡
+            if (!isSelfOrDescendant(host, target)) continue
+            if (!NotifTiltPolicy.allowed(a.headsUp, !a.headsUp && isKeyguardLockedNow(), isDisplayIdleForCapture())) continue
             val p = elapsed.toFloat() / durMs
             val angle = if (a.incoming) {
                 // 弹出：入场即倾斜 → easeOut 收敛，到位（p=1）归零。

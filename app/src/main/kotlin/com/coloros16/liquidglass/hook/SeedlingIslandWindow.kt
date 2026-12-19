@@ -159,6 +159,13 @@ object SeedlingIslandWindow {
 
     private val autoCollapse = SeedlingAutoCollapse()
     private var autoCollapseHoldTemp = false
+    private var pendingAlert: Runnable? = null
+
+    private fun cancelPendingAlert() {
+        pendingAlert?.let { mainHandler.removeCallbacks(it) }
+        pendingAlert = null
+    }
+
     private val autoCollapseRunnable = Runnable {
         autoCollapse.cancel()
         logThrottled("island-autocollapse", "seedling-island: auto collapse fired")
@@ -561,6 +568,7 @@ object SeedlingIslandWindow {
         rescheduleIdleHide()
 
         val newMain = layout.main
+        if (newMain?.id != prevId) cancelPendingAlert()
         val emergedFromEmpty = prevId == null && newMain != null
         if (newMain != null && morphU < 0.3f) {
             if (emergedFromEmpty) {
@@ -578,14 +586,20 @@ object SeedlingIslandWindow {
             islandView?.beginCardSwitch(previousActivity, 1)
         }
         // 面板展开时抑制自动展开，避免下拉通知栏被岛弹开打断；锁屏态 NotificationShade 常驻不算拉下面板
-        if (a != null && newMain != null && newMain.id == a.id && morphU < 0.3f &&
+        if (SeedlingSceneGate.visibleNow() && a != null && newMain != null && newMain.id == a.id && morphU < 0.3f &&
             (!BlurDrawHook.isPanelExpanded() || BlurDrawHook.isKeyguardLockedForIsland()) &&
             SeedlingAlertPolicy.shouldAutoExpand(a, a.id != prevId, prevId)
         ) {
             Lg.i(TAG, "seedling-island: auto expand alert id=${a.id} kind=${a.kind}")
-            mainHandler.postDelayed({
-                if (activity?.id == a.id && morphU < 0.3f) toggleMorph()
-            }, 350L)
+            cancelPendingAlert()
+            val alertId = a.id
+            val alert = Runnable {
+                pendingAlert = null
+                val visible = SeedlingSceneGate.visibleNow() && !systemOwnsIsland && isIslandVisible()
+                if (SeedlingAlertPolicy.canDeliver(alertId, activity?.id, visible, morphU, morphSpring.target)) toggleMorph()
+            }
+            pendingAlert = alert
+            mainHandler.postDelayed(alert, 350L)
         }
         if (layout.main != null && ctx != null && SeedlingTakeoverHook.takeoverEnabled()) {
             mainHandler.post {
@@ -643,21 +657,24 @@ object SeedlingIslandWindow {
 
     /** 场景门控显隐切换。 */
     fun onSceneVisibilityChanged(visible: Boolean) {
-        mainHandler.post {
-            refreshCutout()
-            if (!visible) {
-                if (attached) {
-                    Lg.i(TAG, "seedling-island: scene gate hidden (rules)")
-                    removeInternal()
-                }
-            } else if (activity != null) {
-                activity = relayout().main ?: return@post
-                val ctx = BlurDrawHook.resolveSystemUiContext() ?: Lg.processContext()
-                if (ctx != null) showInternal(ctx, popFromCutout = true)
-            } else if (recallArmed && scheduler.hiddenCount() > 0 && !BlurDrawHook.isKeyguardLockedForIsland()) {
-                val ctx = BlurDrawHook.resolveSystemUiContext() ?: Lg.processContext()
-                if (ctx != null) showInternal(ctx, popFromCutout = false, restoreRecall = true)
-            }
+        if (Looper.myLooper() != mainHandler.looper) {
+            mainHandler.post { onSceneVisibilityChanged(SeedlingSceneGate.visibleNow()) }
+            return
+        }
+        if (!visible) {
+            if (attached) Lg.i(TAG, "seedling-island: scene gate hidden (rules)")
+            removeInternal()
+            return
+        }
+        if (activity != null) {
+            activity = relayout().main ?: return
+            val ctx = BlurDrawHook.resolveSystemUiContext() ?: Lg.processContext() ?: return
+            idleHide.touch(SystemClock.uptimeMillis())
+            rescheduleIdleHide()
+            showInternal(ctx, popFromCutout = true)
+        } else if (recallArmed && scheduler.hiddenCount() > 0 && !BlurDrawHook.isKeyguardLockedForIsland()) {
+            val ctx = BlurDrawHook.resolveSystemUiContext() ?: Lg.processContext()
+            if (ctx != null) showInternal(ctx, popFromCutout = false, restoreRecall = true)
         }
     }
 
@@ -1316,6 +1333,7 @@ object SeedlingIslandWindow {
             return
         }
         val dir = SeedlingTakeoverMotion.morphDirection(event.type)
+        if (dir > 0 && !SeedlingSceneGate.visibleNow()) return
         if (dir == 0 || (activity == null && bodyAlphaSpring.target <= .01f)) return
         val targetU = if (dir > 0) 1f else 0f
         if (morphDirection == dir && abs(morphSpring.target - targetU) < 0.01f && !morphSpring.settled) {
@@ -1443,6 +1461,7 @@ object SeedlingIslandWindow {
     /** 处理空布局：若有已隐藏活动则保留召回待机热区，否则淡出撤窗。 */
     private fun handleEmptyLayout(previous: SeedlingActivity?) {
         if (activity != null) return
+        cancelPendingAlert()
         val v = islandView
         if (v == null || !attached) return
         cancelSlowTick()
@@ -1475,6 +1494,9 @@ object SeedlingIslandWindow {
     }
 
     private fun removeInternal() {
+        cancelPendingAlert()
+        scheduler.expandedId = null
+        autoCollapseHoldTemp = false
         animRunning = false
         lastAnimFrameNs = 0L
         Choreographer.getInstance().removeFrameCallback(animCallback)

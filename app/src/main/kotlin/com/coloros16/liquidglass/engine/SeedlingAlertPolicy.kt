@@ -7,6 +7,15 @@ package com.coloros16.liquidglass.engine
  */
 object SeedlingAlertPolicy {
 
+    // 延迟展开只作用于同一张仍可见且没有开始展开的胶囊
+    fun canDeliver(
+        requestedId: String,
+        visibleId: String?,
+        visible: Boolean,
+        morph: Float,
+        target: Float,
+    ): Boolean = visible && requestedId == visibleId && morph < .3f && target < .5f
+
     /** 新活动是否应自动展开大卡。 */
     fun shouldAutoExpand(
         activity: SeedlingActivity,

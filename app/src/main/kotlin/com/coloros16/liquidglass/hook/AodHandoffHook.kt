@@ -691,6 +691,7 @@ object AodHandoffHook {
 
     /** 边变化通知舞台武装帧回调；舞台异常不影响进度记账（fail-open）。 */
     private fun notifyStageEdge(edge: TransitionEdge?) {
+        SeedlingSceneGate.onAodEdge(edge)
         try {
             if (com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.dispatch(edge, "handoff")) return
             com.coloros16.liquidglass.hook.aod.AodStageHook.noteSystemEdge(edge)

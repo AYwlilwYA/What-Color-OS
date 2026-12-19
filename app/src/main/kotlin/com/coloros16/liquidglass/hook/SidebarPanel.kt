@@ -10,15 +10,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.text.TextPaint
 import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
@@ -67,6 +70,7 @@ internal class SidebarPanel(
     private var pose = SidebarMotion.Pose()
     private var motion: ValueAnimator? = null
     private var leftEdge = false
+    private var releaseY = 0f
     private var useBlur = false
     private var lastBlur = 0
     private val plate = GradientDrawable()
@@ -164,6 +168,7 @@ internal class SidebarPanel(
     fun open(foreground: App, y: Float, left: Boolean) {
         current = foreground
         leftEdge = left
+        releaseY = y
         val metrics = wm.currentWindowMetrics
         val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
             WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
@@ -181,7 +186,10 @@ internal class SidebarPanel(
         window.setGravity(geometry.gravity)
         window.attributes = window.attributes.apply {
             title = "RightBackSidebar"
-            x = dp(9)
+            // 在屏幕坐标系中只扣一次系统栏和挖孔安全区。
+            setFitInsetsTypes(0)
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            x = dp(9) + if (left) insets.left else insets.right
             this.y = geometry.top
             width = geometry.rail
             height = geometry.height
@@ -233,7 +241,7 @@ internal class SidebarPanel(
             }
         }
         work({ apps.pinned() }) { updatePins(it.orEmpty()) }
-        Lg.i("LgRightSidebar", "shown left=$left blur=$blur night=$night y=$y center=${geometry.top + insets.top + geometry.height / 2}")
+        Lg.i("LgRightSidebar", "shown left=$left blur=$blur night=$night y=$y targetCenter=${geometry.top + geometry.height / 2}")
     }
 
     private fun buildViews(left: Boolean) {
@@ -372,7 +380,9 @@ internal class SidebarPanel(
                     bindLibraryIfIdle()
                 }
             }
-            Lg.i("LgRightSidebar", "settled expanded=$expanded width=${window.attributes.width} blur=$lastBlur")
+            val origin = IntArray(2)
+            content.getLocationOnScreen(origin)
+            Lg.i("LgRightSidebar", "settled expanded=$expanded width=${window.attributes.width} blur=$lastBlur release=$releaseY center=${origin[1] + content.height / 2}")
         }
         if (plan.durationMs == 0L || !ValueAnimator.areAnimatorsEnabled()) return settle()
         val animator = ValueAnimator.ofFloat(0f, 1f)
@@ -505,30 +515,45 @@ internal class SidebarPanel(
         }
     }
 
-    private inner class Cell(private val grid: Boolean) : FrameLayout(ui) {
-        private val image = ImageView(ui).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
-        private val label = if (grid) TextView(ui).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
-            setTextColor(ink)
-            gravity = Gravity.CENTER
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        } else null
-        private val mark = View(ui).apply {
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (night) 0xff83cbff.toInt() else 0xff0066c9.toInt()) }
+    // 在工作线程按显示尺寸绘制图标，首帧只合成位图。
+    private fun prepareIcon(app: App): Drawable? {
+        val source = apps.icon(app) ?: return null
+        val side = dp(42)
+        val bounds = source.copyBounds()
+        return try {
+            val bitmap = Bitmap.createBitmap(ui.resources.displayMetrics, side, side, Bitmap.Config.ARGB_8888)
+            source.setBounds(0, 0, side, side)
+            source.draw(Canvas(bitmap))
+            bitmap.prepareToDraw()
+            BitmapDrawable(ui.resources, bitmap)
+        } catch (error: RuntimeException) {
+            Lg.w("LgRightSidebar", "icon fallback ${error.javaClass.simpleName}")
+            source
+        } finally {
+            source.bounds = bounds
         }
+    }
+
+    private val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ink
+        textAlign = Paint.Align.CENTER
+        density = this@SidebarPanel.density
+        textSize = 11f * density
+    }
+    private val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = if (night) 0xff83cbff.toInt() else 0xff0066c9.toInt()
+    }
+
+    // 图标、标题和固定标记共用一个视图，复用网格单元时只更新内容。
+    private inner class Cell(private val grid: Boolean) : ImageView(ui) {
         private var item: App? = null
+        private var pinned = false
+        private var label = ""
 
         init {
             layoutParams = android.widget.AbsListView.LayoutParams(-1, dp(if (grid) 78 else 54))
-            addView(image, LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(6) })
-            if (label != null) {
-                addView(label, LayoutParams(-1, dp(24), Gravity.BOTTOM))
-                addView(mark, LayoutParams(dp(6), dp(6), Gravity.TOP or Gravity.RIGHT).apply {
-                    topMargin = dp(5)
-                    rightMargin = dp(6)
-                })
-            }
+            scaleType = ScaleType.FIT_CENTER
+            setPadding(0, dp(6), 0, dp(if (grid) 30 else 6))
             setOnClickListener { if (!grid || expanded) item?.let { launch(it) } }
             setOnLongClickListener {
                 if (!grid || expanded) item?.let { togglePin(it) }
@@ -536,22 +561,38 @@ internal class SidebarPanel(
             }
         }
 
+        private fun updateLabel() {
+            if (!grid || width <= 0) return
+            label = TextUtils.ellipsize(item?.title.orEmpty(), labelPaint, width.toFloat(), TextUtils.TruncateAt.END).toString()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            updateLabel()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (!grid) return
+            val baseline = height - dp(12) - (labelPaint.ascent() + labelPaint.descent()) * .5f
+            canvas.drawText(label, width * .5f, baseline, labelPaint)
+            if (pinned) canvas.drawCircle(width - 9f * density, 8f * density, 3f * density, pinPaint)
+        }
+
         fun bind(app: App) {
-            label?.text = app.title
             val pkg = app.component.packageName
-            val pinned = pkg in pinnedNames
+            pinned = pkg in pinnedNames
             contentDescription = if (pinned) "${app.title}，长按取消固定" else "${app.title}，长按固定"
-            mark.visibility = if (pinned) VISIBLE else GONE
-            if (item?.component == app.component && item?.taskId == app.taskId) {
-                item = app
-                return
-            }
+            val previous = item
             item = app
-            image.animate().cancel()
-            image.setImageDrawable(null)
+            updateLabel()
+            invalidate()
+            if (previous?.component == app.component && previous.taskId == app.taskId) return
+            resetMotion()
+            setImageDrawable(null)
             val cached = icons.get(pkg)
             if (cached != null) showIcon(cached.newDrawable(resources))
-            else work({ apps.icon(app) }) { icon ->
+            else work({ prepareIcon(app) }) { icon ->
                 if (icon != null) {
                     icon.constantState?.let { icons.put(pkg, it) }
                     if (item?.component == app.component && item?.taskId == app.taskId) showIcon(icon)
@@ -559,26 +600,25 @@ internal class SidebarPanel(
             }
         }
 
+        private fun resetMotion() {
+            animate().cancel()
+            alpha = 1f
+            scaleX = 1f
+            scaleY = 1f
+        }
+
         override fun onDetachedFromWindow() {
-            image.animate().cancel()
-            image.alpha = 1f
-            image.scaleX = 1f
-            image.scaleY = 1f
+            resetMotion()
             super.onDetachedFromWindow()
         }
 
         private fun showIcon(drawable: Drawable) {
-            image.setImageDrawable(drawable)
-            if (grid && !expanded) {
-                image.alpha = 1f
-                image.scaleX = 1f
-                image.scaleY = 1f
-                return
-            }
-            image.alpha = 0f
-            image.scaleX = .78f
-            image.scaleY = .78f
-            image.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(160L).start()
+            setImageDrawable(drawable)
+            if (grid || motion != null) return
+            alpha = 0f
+            scaleX = .78f
+            scaleY = .78f
+            animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(160L).start()
         }
     }
 

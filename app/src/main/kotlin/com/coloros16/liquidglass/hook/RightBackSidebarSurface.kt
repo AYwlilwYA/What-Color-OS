@@ -29,7 +29,7 @@ internal object SidebarWindowLayout {
         if (full < dp(250) || height < dp(202)) return null
         val anchor = (y - top - height * .5f).roundToInt().coerceIn(edge, available - edge - height)
         return Position(Gravity.TOP or (if (left) Gravity.LEFT else Gravity.RIGHT), rail, full,
-            height, anchor, if (height >= dp(280)) 2 else 1)
+            height, top + anchor, if (height >= dp(280)) 2 else 1)
     }
 }
 

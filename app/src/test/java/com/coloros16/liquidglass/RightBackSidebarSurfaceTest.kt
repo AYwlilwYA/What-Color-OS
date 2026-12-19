@@ -15,8 +15,8 @@ class RightBackSidebarSurfaceTest {
         assertEquals(left.copy(gravity = right.gravity), right)
         assertEquals(72, left.rail)
         assertEquals(342, left.full)
-        assertEquals(166, left.top)
-        assertEquals(380, 20 + left.top + left.height / 2)
+        assertEquals(186, left.top)
+        assertEquals(380, left.top + left.height / 2)
         assertEquals(2, left.recentSlots)
     }
 
@@ -24,7 +24,7 @@ class RightBackSidebarSurfaceTest {
         for (left in listOf(true, false)) {
             for (finger in listOf(780, 1025, 1370, 1550)) {
                 val pos = requireNotNull(SidebarWindowLayout.place(left, finger.toFloat(), 144, 1080, 2100, 3f))
-                assertEquals(finger, 144 + pos.top + pos.height / 2)
+                assertEquals(finger, pos.top + pos.height / 2)
             }
         }
     }
@@ -32,7 +32,7 @@ class RightBackSidebarSurfaceTest {
     @Test fun smallLandscapeKeepsThePinAreaAndAppGridButton() {
         val result = requireNotNull(SidebarWindowLayout.place(true, 500f, 20, 480, 220, 1f))
         assertEquals(1, result.recentSlots)
-        assertEquals(9, result.top)
+        assertEquals(29, result.top)
         assertTrue(result.height - 14 - 18 - 54 - 54 >= 54)
         assertNull(SidebarWindowLayout.place(false, 500f, 20, 480, 219, 1f))
     }
@@ -40,10 +40,23 @@ class RightBackSidebarSurfaceTest {
     @Test fun clampsToSafeInsetsAndRejectsInvalidBounds() {
         val start = requireNotNull(SidebarWindowLayout.place(true, 0f, 75, 1080, 1600, 3f))
         val end = requireNotNull(SidebarWindowLayout.place(false, 2100f, 75, 1080, 1600, 3f))
-        assertEquals(27, start.top)
-        assertEquals(1573, end.top + end.height)
+        assertEquals(102, start.top)
+        assertEquals(1648, end.top + end.height)
         assertNull(SidebarWindowLayout.place(true, Float.NaN, 75, 1080, 1600, 3f))
         assertNull(SidebarWindowLayout.place(false, 0f, 75, 0, 1600, 3f))
+    }
+
+    @Test fun releaseAndWindowUseTheSameScreenCoordinates() {
+        for (top in listOf(0, 93, 144)) {
+            for (left in listOf(true, false)) {
+                val pos = requireNotNull(SidebarWindowLayout.place(left, 989.25f, top, 1080, 2100, 3f))
+                assertEquals(989, pos.top + pos.height / 2)
+            }
+        }
+        val panel = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/SidebarPanel.kt").readText()
+        assertTrue(panel.contains("setFitInsetsTypes(0)"))
+        assertTrue(panel.contains("this.y = geometry.top"))
+        assertTrue(panel.contains("content.getLocationOnScreen(origin)"))
     }
 
     @Test fun equalButDistinctTokensCannotConsumeThePreview() {
@@ -79,6 +92,15 @@ class RightBackSidebarSurfaceTest {
         val panel = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/SidebarPanel.kt").readText()
         assertTrue(panel.contains("apps.icon(app)"))
         assertTrue(panel.contains("apps.launch(app)"))
+    }
+
+    @Test fun thumbnailRasterRunsOnWorkerAndLabelsUseDisplayDensity() {
+        val panel = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/SidebarPanel.kt").readText()
+        assertTrue(panel.contains("work({ prepareIcon(app) })"))
+        val prepare = panel.substringAfter("private fun prepareIcon(").substringBefore("private val labelPaint")
+        assertTrue(prepare.contains("source.draw(Canvas(bitmap))"))
+        assertTrue(prepare.contains("source.bounds = bounds"))
+        assertTrue(panel.contains("density = this@SidebarPanel.density"))
     }
 
     @Test fun animationFramesDoNotResizeSurfacesOrReconfigureBlur() {

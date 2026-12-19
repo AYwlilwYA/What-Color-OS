@@ -29,22 +29,49 @@ class IosNotificationMotionTest {
         assertTrue(forward.zipWithNext().all { (a,b) -> a.offset <= b.offset && a.clock <= b.clock })
     }
 
-    @Test fun crowdedPanelRetainsOnlyTheNativeClock() {
-        assertTrue(Motion.buttonAlpha(Motion.frame(.14f, 0, 0f, false), false) > .8f)
-        assertEquals(0f, Motion.buttonAlpha(Motion.frame(1f, 0, 0f, false), false), 0f)
-        assertEquals(1f, Motion.buttonAlpha(Motion.frame(1f, 0, 0f, false), true), 0f)
-        assertFalse(Motion.largeClock(2376, 368f, 5))
-        assertFalse(Motion.largeClock(2376, 525f, 1))
-        assertFalse(Motion.largeClock(2376, 795f, 4))
-        assertTrue(Motion.largeClock(2376, 800f, 2))
-        assertTrue(Motion.largeClock(2376, 1140f, 0))
-        assertFalse(Motion.largeClock(2376, Float.NaN, 0))
+    @Test fun glassTracksTheFingerBeforeWallpaperAppears() {
+        val layout = Motion.layout(2376, 3f, true)
+        var last = -3000f
+        for (i in 1..100) {
+            val f = Motion.frame(i / 100f, 0, 0f, false)
+            val y = layout.mediaTop + f.offset * 2376
+            assertTrue(y > last)
+            last = y
+            if (i in 20..65) {
+                assertEquals(0f, f.wallpaper, 0f)
+                assertEquals(1f, f.rim, 0f)
+                assertEquals(1f, f.buttons, 0f)
+            }
+        }
+        assertEquals(0f, Motion.frame(1f, 0, 0f, false).rim, 0f)
     }
 
-    @Test fun bottomAnchorLeavesLongListsAndInvalidSizesAlone() {
-        assertEquals(430f, Motion.notificationOffset(1000, 200f, 400f, 0f), 0.01f)
-        assertEquals(0f, Motion.notificationOffset(1000, 200f, 990f, 0f), 0f)
-        assertEquals(-500f, Motion.notificationOffset(1000, 200f, 990f, -0.5f), 0f)
-        assertEquals(0f, Motion.notificationOffset(1000, 200f, 199f, 0f), 0f)
+    @Test fun reservesSeparateRowsForControlsAndMedia() {
+        for (height in listOf(1530, 1800, 2376, 3168)) {
+            val active = Motion.layout(height, 3f, true)
+            val empty = Motion.layout(height, 3f, false)
+            assertEquals(0, empty.mediaHeight)
+            assertEquals(if (height < 1710) 0 else 402, active.mediaHeight)
+            assertTrue(active.mediaTop >= active.listEnd)
+            assertTrue(active.mediaTop + active.mediaHeight < active.buttonTop)
+            assertTrue(active.listEnd <= empty.listEnd)
+            assertTrue(active.listEnd > height * .50f)
+        }
+    }
+
+    @Test fun clockFitsAboveFirstVisibleNotification() {
+        assertEquals(525f, Motion.clockLimit(2376, 525f), 0f)
+        assertEquals(450f, Motion.clockLimit(1000, 825f), .01f)
+        assertEquals(0f, Motion.clockLimit(2376, Float.NaN), 0f)
+        assertEquals(0f, Motion.clockLimit(2376, -120f), 0f)
+    }
+
+    @Test fun longOrEmptyStackAlwaysTravelsWithTheDrag() {
+        assertEquals(430f, Motion.notificationOffset(1000, 200f, 400f, 0f, 850), .01f)
+        assertEquals(200f, Motion.notificationOffset(1000, 200f, 400f, 0f, 600), .01f)
+        assertEquals(0f, Motion.notificationOffset(1000, 200f, 990f, 0f, 850), 0f)
+        for (top in listOf(200f, -1f, Float.MAX_VALUE, Float.NaN)) {
+            assertEquals(-500f, Motion.notificationOffset(1000, top, 990f, -.5f, 850), 0f)
+        }
     }
 }

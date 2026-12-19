@@ -23,12 +23,37 @@ object IosNotificationCenterHook {
     private var refreshNow: (() -> Unit)? = null
     @Volatile private var scene: IosShadeScene? = null
     private var separateQs = 0f
+    @Volatile private var clean: CleanFrame? = null
+    private class CleanFrame(image: Bitmap, val width: Float, val height: Float) {
+        val bitmap = WeakReference(image)
+        val time = android.os.SystemClock.uptimeMillis()
+    }
+
+    // 只向当前下拉手势提供已排除通知窗口的帧。
+    internal fun onCleanFrame(image: Bitmap, width: Float, height: Float) {
+        if (!active) return
+        val last = clean
+        if (last != null && last.bitmap.get() === image) {
+            if (android.os.SystemClock.uptimeMillis() - last.time <= 250L) return
+            clean = CleanFrame(image, width, height)
+            scene?.onCleanFrame(duplicate = true)
+            return
+        }
+        clean = CleanFrame(image, width, height)
+        scene?.onCleanFrame()
+    }
+
+    internal fun background(width: Int, height: Int, opened: Long): Bitmap? {
+        val source = clean ?: return null
+        if (source.time < opened - 250L || source.width != width.toFloat() || source.height != height.toFloat()) return null
+        return source.bitmap.get()?.takeUnless { it.isRecycled }
+    }
 
     // 只共享已在完全展开的通知面板画出的壁纸。
     fun notificationWallpaper(): Bitmap? = scene?.wallpaper?.takeUnless { it.isRecycled }
 
     private var qs = 0f
-    private var active = false
+    @Volatile private var active = false
     private var controller = WeakReference<Any>(null)
     private var render: ((Any) -> Unit)? = null
 
@@ -84,6 +109,7 @@ object IosNotificationCenterHook {
 
     private fun unmount() {
         active = false
+        clean = null
         release()
         controller.clear()
         render = null
@@ -120,6 +146,26 @@ object IosNotificationCenterHook {
                 }
             handles.add { hook.unhook() }
         }
+        // 只在本面板所在窗口临时撤掉系统整窗模糊。
+        runCatching {
+            val method = type("statusbar.BlurUtils").getDeclaredMethod("applyBlur",
+                Class.forName("android.view.ViewRootImpl"), java.lang.Integer.TYPE, java.lang.Boolean.TYPE)
+            val hook = api.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val current = scene
+                    val root = chain.getArg(0)
+                    val owner = chain.thisObject
+                    if (current != null && !current.closed && root != null && root === current.windowRoot &&
+                        owner != null && Looper.myLooper() == Looper.getMainLooper()) {
+                        val radius = chain.getArg(1)
+                        val opaque = chain.getArg(2)
+                        current.restoreBlur = { method.invoke(owner, root, radius, opaque) }
+                        return@intercept chain.proceed(arrayOf<Any?>(root, 0, false))
+                    }
+                    chain.proceed()
+                }
+            handles.add { hook.unhook() }
+        }.onFailure { Lg.w(TAG, "depth unavailable ${it.javaClass.simpleName}") }
         val panel = type("shade.NotificationPanelViewController")
         val view = panel.getDeclaredField("mView").apply { isAccessible = true }
         val state = panel.getDeclaredField("mBarState").apply { isAccessible = true }

@@ -17472,12 +17472,17 @@ object BlurDrawHook {
      * 本帧返回最近快照（缺失 → null → 回退系统模糊，worker 抓屏完成 postInvalidateHosts 后一帧恢复玻璃）。
      * 防竞争：失败冷却 [elementCaptureQuitAt] → 冷却期内不重抓；[captureInFlightIds] + [pendingCaptureIds]
      * 防重复入队（worker 抓屏中或队列已待抓不重复加）。 */
-    private fun requestScreenSnapshotAsync(): ElementBackground? {
+    internal fun prepareShadeDrag() {
+        requestScreenSnapshotAsync(refresh = CapturePolicy.captureMode() != Prefs.BG_CAPTURE_MODE_STATIC &&
+            SystemClock.elapsedRealtime() - lastValidSfcCaptureElapsedMs > 250L)
+    }
+
+    private fun requestScreenSnapshotAsync(refresh: Boolean = false): ElementBackground? {
         // 省电开启 → 不入队抓屏、直接返回 null（渲染侧本就回退系统绘制）
         if (isPowerSaveGlassOff()) return null
         val snap = screenSnapshot
         val valid = snap != null && snap.bitmap.width > 0 && snap.bitmap.height > 0
-        if (valid) {
+        if (valid && !refresh) {
             staticBootstrapFailures = 0
             return snap
         }
@@ -18848,6 +18853,10 @@ object BlurDrawHook {
                         "bg-element: sync capture force-published (source=$source, fingerprint unchanged)"
                     }
                 } else {
+                    if (realShadeValid) screenSnapshot?.let { same ->
+                        if (bg.region == same.region) IosNotificationCenterHook.onCleanFrame(
+                            same.bitmap, same.region.width(), same.region.height())
+                    }
                     logThrottled("snapshot-unchanged", Log.DEBUG) {
                         "bg-element: snapshot unchanged, frame dropped (no invalidate)"
                     }
@@ -18858,6 +18867,9 @@ object BlurDrawHook {
             // [spec/127 多尺度源] 帧发布链预构建 1/16 降采样档（worker 线程，渲染线程只取引用）
             prebuildLowResChain(bg.bitmap)
             screenSnapshot = bg
+            if (realShadeValid && bg.region.left == 0f && bg.region.top == 0f) {
+                IosNotificationCenterHook.onCleanFrame(bg.bitmap, bg.region.width(), bg.region.height())
+            }
             staticBootstrapFailures = 0
             lastValidSfcCaptureElapsedMs = android.os.SystemClock.elapsedRealtime()
             if (mainThreadSync) diagFirstLog("snapshot-replace", " source=$source")

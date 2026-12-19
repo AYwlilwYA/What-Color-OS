@@ -1,6 +1,8 @@
 package com.coloros16.liquidglass.engine
 
-// 由系统面板展开进度计算每一层的位置和透明度。
+import kotlin.math.roundToInt
+
+// 面板各层共用系统展开进度。
 object IosNotificationMotion {
     data class Frame(
         val visible: Boolean,
@@ -10,34 +12,42 @@ object IosNotificationMotion {
         val buttons: Float,
         val notifications: Float,
         val interactive: Boolean,
+        val rim: Float,
     )
 
-    private val hidden = Frame(false, -1f, 0f, 0f, 0f, 0f, false)
+    private val hidden = Frame(false, -1f, 0f, 0f, 0f, 0f, false, 0f)
 
     fun frame(fraction: Float, barState: Int, qs: Float, split: Boolean): Frame {
         if (!fraction.isFinite() || !qs.isFinite() || barState != 0 || split ||
             qs > 0.001f || fraction <= 0.001f) return hidden
         val t = fraction.coerceAtMost(1f)
-        return Frame(true, t - 1f, smooth(t, 0.48f, 0.96f), smooth(t, 0.77f, 0.99f),
-            smooth(t, 0.02f, 0.14f), smooth(t, 0.1f, 0.33f), t >= 0.995f)
+        val buttons = smooth(t, .015f, .085f)
+        return Frame(true, t - 1f, smooth(t, .68f, .985f), smooth(t, .76f, .98f),
+            buttons, smooth(t, .08f, .25f), t >= .995f, buttons * (1f - smooth(t, .85f, .995f)))
     }
 
-    // 少量通知下靠，长列表保留系统滚动空间。
-    fun notificationOffset(height: Int, top: Float, bottom: Float, offset: Float): Float {
-        if (height <= 0 || !top.isFinite() || !bottom.isFinite() || !offset.isFinite() ||
-            top < 0 || bottom <= top) return 0f
-        val room = (height * 0.835f - bottom).coerceAtLeast(0f)
-        val base = (height * 0.63f - top).coerceIn(0f, room)
-        return base + offset.coerceIn(-1f, 0f) * height
+    data class Layout(val buttonTop: Int, val mediaTop: Int, val mediaHeight: Int, val listEnd: Int)
+
+    // 按钮、媒体和通知分别占用独立区域。
+    fun layout(height: Int, density: Float, playing: Boolean): Layout {
+        fun dp(n: Int) = (n * density).roundToInt()
+        val button = height - dp(98)
+        val media = if (playing && height >= dp(570)) dp(134) else 0
+        val top = button - media - dp(16)
+        return Layout(button, top, media, top - if (media > 0) dp(10) else 0)
     }
 
-    // 长列表展开时先露出快捷键，再把底部空间让给通知。
-    fun buttonAlpha(frame: Frame, fits: Boolean): Float =
-        if (fits) frame.buttons else frame.buttons * (1f - frame.notifications)
+    // 只移动短列表的静止锚点，任何长度的列表都跟随手势。
+    fun notificationOffset(height: Int, top: Float, bottom: Float, offset: Float, listEnd: Int): Float {
+        if (height <= 0 || !offset.isFinite()) return 0f
+        val dy = offset.coerceIn(-1f, 0f) * height
+        if (!top.isFinite() || !bottom.isFinite() || top < 0 || bottom <= top) return dy
+        val room = (listEnd - bottom).coerceAtLeast(0f)
+        return dy + (height * .63f - top).coerceIn(0f, room)
+    }
 
-    // 为状态栏、日期和大钟预留完整空间，长列表使用原生标题。
-    fun largeClock(height: Int, firstTop: Float, rows: Int): Boolean =
-        height > 0 && firstTop.isFinite() && firstTop >= height * 0.32f && rows in 0..3
+    fun clockLimit(height: Int, firstTop: Float): Float =
+        if (height <= 0 || !firstTop.isFinite()) 0f else firstTop.coerceIn(0f, height * .45f)
 
     private fun smooth(t: Float, start: Float, end: Float): Float {
         val v = ((t - start) / (end - start)).coerceIn(0f, 1f)

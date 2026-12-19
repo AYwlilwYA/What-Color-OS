@@ -141,27 +141,6 @@
             android:textAppearance="?attr/textAppearanceBodySmall"
             android:textColor="?android:attr/textColorSecondary" />
 
-        <com.coloros16.liquidglass.ui.LgSwitch
-            android:id="@+id/switchRightBackSidebar"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="@string/settings_right_back_sidebar"
-                    android:thumb="@drawable/lg_sw_thumb"
-                    android:track="@drawable/lg_sw_track"
-                        android:textSize="15sp"
-                        android:textColor="@color/lg_ink_100"
-                        android:minHeight="0dp"
-                    />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="@string/settings_right_back_sidebar_desc"
-            android:textAppearance="?attr/textAppearanceBodySmall"
-            android:textColor="?android:attr/textColorSecondary" />
-
         <!-- 速览（负一屏）玻璃（默认关） -->
         <com.coloros16.liquidglass.ui.LgSwitch
             android:id="@+id/switchAssistantScreenGlass"

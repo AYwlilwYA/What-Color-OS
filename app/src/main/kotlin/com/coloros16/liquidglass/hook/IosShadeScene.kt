@@ -38,18 +38,36 @@ internal class IosShadeScene(
 ) : View.OnAttachStateChangeListener {
     private val context = host.context
     private val density = host.resources.displayMetrics.density
-    private val backdrop = Curtain(context, api)
+    val windowRoot = runCatching { View::class.java.getMethod("getViewRootImpl").invoke(host) }.getOrNull()
+    var restoreBlur: (() -> Unit)? = null
+    private val backdrop = Curtain(context, api) { close() }
     private val torch = Shortcut(context, PillType.FLASHLIGHT)
     private val camera = Shortcut(context, PillType.CAMERA)
+    private val media = IosShadeMedia(context) { refreshLayout() }
+    private val mediaHost = object : FrameLayout(context) {
+        var ready = false
+        override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean =
+            ready && super.dispatchTouchEvent(event)
+    }
     private val nativeTitle = mutableSetOf<View>()
     private val hidden = mutableSetOf<View>()
+    private val scrims = mutableMapOf<View, Float>()
     private val rowBounds = Rect()
     val wallpaper: Bitmap? get() = backdrop.wallpaper
-    private var lastLargeClock: Boolean? = null
+    private var logged = false
     private var original = stack.translationY
     private var written = Float.NaN
-    private var originalAlpha = stack.alpha
+    private val originalAlpha = stack.transitionAlpha
     private var writtenAlpha = Float.NaN
+    private val outline = stack.outlineProvider
+    private val clip = stack.clipToOutline
+    private val margins = stack.layoutParams as? ViewGroup.MarginLayoutParams
+    private val topMargin = margins?.topMargin ?: 0
+    private val bottomMargin = margins?.bottomMargin ?: 0
+    private var topWritten = topMargin
+    private var bottomWritten = bottomMargin
+    private var layoutHeight = 0
+    private var dimensions = IosNotificationMotion.layout(host.height, density, false)
     var closed = false
         private set
     private var receiverRegistered = false
@@ -60,7 +78,8 @@ internal class IosShadeScene(
     }
     private var last: IosNotificationMotion.Frame? = null
     private val layout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-        last?.let { applyFrame(it) }
+        if (host.width >= host.height) close()
+        else if (host.height != layoutHeight) refreshLayout() else last?.let { applyFrame(it) }
     }
 
     fun open() {
@@ -76,12 +95,16 @@ internal class IosShadeScene(
         }
         button(torch, Gravity.LEFT)
         button(camera, Gravity.RIGHT)
-        stack.addOnLayoutChangeListener(layout)
-        find(host, "split_shade_status_bar")?.let { header ->
-            for (name in listOf("clock", "date")) find(header, name)?.let { nativeTitle.add(it) }
+        mediaHost.addView(media, FrameLayout.LayoutParams(-1, -1))
+        host.addView(mediaHost, FrameLayout.LayoutParams(-1, 0, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        for (name in listOf("split_shade_status_bar", "settings_button_container")) {
+            find(host, name)?.let { nativeTitle.add(it) }
         }
-        find(host, "settings_button_container")?.let { header ->
-            for (name in listOf("qs_footer_clock", "oplus_date")) find(header, name)?.let { nativeTitle.add(it) }
+        for (name in listOf("scrim_behind", "scrim_notifications")) {
+            find(host.rootView, name)?.let { scrims[it] = it.transitionAlpha }
+        }
+        for (name in listOf("clear_all", "close_all", "ai_button")) {
+            find(host, name)?.let { actions.add(it) }
         }
         context.registerReceiver(receiver, IntentFilter().apply {
             addAction(Intent.ACTION_TIME_TICK)
@@ -90,11 +113,14 @@ internal class IosShadeScene(
             addAction(Intent.ACTION_SCREEN_OFF)
         }, Context.RECEIVER_NOT_EXPORTED)
         receiverRegistered = true
-        AodWorldLayer.ensureWallpaper {
-            backdrop.postInvalidate()
-            torch.postInvalidate()
-            camera.postInvalidate()
-        }
+        stack.outlineProvider = android.view.ViewOutlineProvider.BOUNDS
+        stack.clipToOutline = true
+        media.open()
+        refreshLayout()
+        stack.addOnLayoutChangeListener(layout)
+        host.addOnLayoutChangeListener(layout)
+        AodWorldLayer.ensureWallpaper { backdrop.postInvalidate() }
+        BlurDrawHook.prepareShadeDrag()
     }
 
     private fun find(view: View, name: String): View? {
@@ -102,16 +128,40 @@ internal class IosShadeScene(
         return if (id != 0) view.findViewById(id) else null
     }
 
-    // 只在大钟接管期间隐藏系统标题，恢复时不覆盖系统自己的隐藏状态。
-    private fun setLargeClock(show: Boolean) {
-        if (show) {
-            for (v in nativeTitle) if (v.visibility == View.VISIBLE) {
-                hidden.add(v)
-                v.visibility = View.INVISIBLE
-            }
-        } else if (hidden.isNotEmpty()) {
-            for (v in hidden) if (v.visibility == View.INVISIBLE) v.visibility = View.VISIBLE
-            hidden.clear()
+    // 仅在尺寸或播放状态改变时为可滚动列表留出空间。
+    private fun refreshLayout() {
+        if (closed) return
+        layoutHeight = host.height
+        dimensions = IosNotificationMotion.layout(layoutHeight, density, media.available)
+        backdrop.geometry = dimensions
+        val params = mediaHost.layoutParams as FrameLayout.LayoutParams
+        params.height = dimensions.mediaHeight
+        params.width = (host.width * .9f).toInt()
+        params.topMargin = dimensions.mediaTop
+        mediaHost.layoutParams = params
+        mediaHost.visibility = if (dimensions.mediaHeight > 0) View.VISIBLE else View.GONE
+        if (margins != null && margins === stack.layoutParams) {
+            topWritten = maxOf(topMargin, (layoutHeight * .135f).toInt())
+            bottomWritten = maxOf(bottomMargin, layoutHeight - dimensions.listEnd)
+            margins.topMargin = topWritten
+            margins.bottomMargin = bottomWritten
+            stack.layoutParams = margins
+        }
+        last?.let { applyFrame(it) }
+    }
+
+    fun onCleanFrame(duplicate: Boolean = false) {
+        if (backdrop.needsFrame && (!duplicate || !backdrop.loggedSource)) backdrop.postInvalidateOnAnimation()
+    }
+
+    private val actions = mutableSetOf<View>()
+
+    private fun conceal(v: View, hide: Boolean) {
+        if (hide && v.visibility == View.VISIBLE) {
+            hidden.add(v)
+            v.visibility = View.INVISIBLE
+        } else if (!hide && hidden.remove(v) && v.visibility == View.INVISIBLE) {
+            v.visibility = View.VISIBLE
         }
     }
 
@@ -121,46 +171,44 @@ internal class IosShadeScene(
         val dy = host.height * frame.offset
         backdrop.translationY = dy
         backdrop.frame = frame
+        backdrop.needsFrame = frame.wallpaper < 1f
         if (frame.wallpaper < 1f) backdrop.wallpaper = null
+        for (v in nativeTitle) conceal(v, true)
+        for (v in actions) conceal(v, !frame.interactive)
+        for (v in scrims.keys) if (v.transitionAlpha != 0f) v.transitionAlpha = 0f
         if (stack.translationY != written) original = stack.translationY
-        if (stack.alpha != writtenAlpha) originalAlpha = stack.alpha
         var top = Float.MAX_VALUE
         var bottom = 0f
-        var rows = 0
         for (i in 0 until stack.childCount) {
             val row = stack.getChildAt(i) ?: continue
             if (row.visibility != View.VISIBLE || row.height == 0 || row.alpha <= 0f) continue
-            // 通知行的绘制矩形已包含位移、实际高度及顶部裁剪。
             row.getDrawingRect(rowBounds)
             if (rowBounds.isEmpty) continue
             val origin = row.top + stack.top + original
             top = minOf(top, origin + rowBounds.top)
             bottom = maxOf(bottom, origin + rowBounds.bottom)
-            if (row.javaClass.simpleName.endsWith("NotificationRow")) rows++
         }
-        val delta = IosNotificationMotion.notificationOffset(host.height, top, bottom, frame.offset)
+        val delta = IosNotificationMotion.notificationOffset(host.height, top, bottom, frame.offset, dimensions.listEnd)
         written = original + delta
         writtenAlpha = originalAlpha * frame.notifications
         stack.translationY = written
-        stack.alpha = writtenAlpha
-        val firstTop = if (bottom > top) top + delta - dy else host.height * 0.48f
-        val largeClock = IosNotificationMotion.largeClock(host.height, firstTop, rows)
-        backdrop.clockLimit = if (largeClock) firstTop else 0f
-        setLargeClock(largeClock && frame.clock > 0f && !backdrop.failed)
-        if (frame.interactive && largeClock != lastLargeClock) {
-            lastLargeClock = largeClock
-            Lg.i(IosNotificationCenterHook.TAG, "layout large=$largeClock rows=$rows first=$firstTop titles=${nativeTitle.size}")
+        stack.transitionAlpha = writtenAlpha
+        val firstTop = if (bottom > top) top + delta - dy else host.height * .45f
+        backdrop.clockLimit = IosNotificationMotion.clockLimit(host.height, firstTop)
+        if (frame.interactive && !logged) {
+            logged = true
+            Lg.i(IosNotificationCenterHook.TAG, "layout first=$firstTop titles=${nativeTitle.size} scrims=${scrims.size} media=${dimensions.mediaHeight}")
         }
         backdrop.invalidate()
-        val controlsFit = bottom <= top || bottom + delta - dy < host.height - 100 * density
+        mediaHost.translationY = dy
+        mediaHost.alpha = frame.notifications
+        mediaHost.ready = frame.interactive
+        mediaHost.importantForAccessibility = if (frame.interactive) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         fun sync(button: Shortcut) {
-            if (button.reveal != frame.wallpaper) {
-                button.reveal = frame.wallpaper
-                button.invalidate()
-            }
             button.translationY = dy
-            button.alpha = IosNotificationMotion.buttonAlpha(frame, controlsFit)
-            button.isEnabled = controlsFit && frame.interactive
+            button.alpha = frame.buttons
+            button.isEnabled = frame.interactive
             button.isClickable = button.isEnabled
             button.importantForAccessibility = if (button.isEnabled) View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 else View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -172,14 +220,32 @@ internal class IosShadeScene(
     fun close() {
         if (closed) return
         closed = true
+        backdrop.needsFrame = false
         host.removeOnAttachStateChangeListener(this)
         stack.removeOnLayoutChangeListener(layout)
+        host.removeOnLayoutChangeListener(layout)
         if (receiverRegistered) runCatching { context.unregisterReceiver(receiver) }
+        media.close()
+        if (stack.outlineProvider === android.view.ViewOutlineProvider.BOUNDS) {
+            stack.outlineProvider = outline
+            stack.clipToOutline = clip
+        }
         if (stack.translationY == written) stack.translationY = original
-        if (stack.alpha == writtenAlpha) stack.alpha = originalAlpha
-        setLargeClock(false)
+        if (stack.transitionAlpha == writtenAlpha) stack.transitionAlpha = originalAlpha
+        if (margins != null && margins === stack.layoutParams) {
+            if (margins.topMargin == topWritten) margins.topMargin = topMargin
+            if (margins.bottomMargin == bottomWritten) margins.bottomMargin = bottomMargin
+            stack.layoutParams = margins
+        }
+        for (v in hidden) if (v.visibility == View.INVISIBLE) v.visibility = View.VISIBLE
+        hidden.clear()
+        for ((v, alpha) in scrims) if (v.transitionAlpha == 0f) v.transitionAlpha = alpha
+        runCatching { restoreBlur?.invoke() }.onFailure {
+            Lg.w(IosNotificationCenterHook.TAG, "restore depth ${it.javaClass.simpleName}")
+        }
+        restoreBlur = null
         backdrop.wallpaper = null
-        for (v in listOf(backdrop, torch, camera)) {
+        for (v in listOf(backdrop, torch, camera, mediaHost)) {
             v.visibility = View.INVISIBLE
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 if (v.parent === host) host.removeView(v)
@@ -190,7 +256,12 @@ internal class IosShadeScene(
     override fun onViewAttachedToWindow(v: View) = Unit
     override fun onViewDetachedFromWindow(v: View) = close()
 
-    private class Curtain(context: Context, api: XposedInterface) : View(context) {
+    private class Curtain(context: Context, api: XposedInterface, val onFailure: () -> Unit) : View(context) {
+        private val opened = android.os.SystemClock.uptimeMillis()
+        private val glassLayer = IosShadeGlass(resources.displayMetrics.density)
+        lateinit var geometry: IosNotificationMotion.Layout
+        @Volatile var needsFrame = true
+        @Volatile var loggedSource = false
         private val settings = LayoutConfigStore.readLock(api)
         private val style = settings.clock
         private val face = ClockTypefaces.timeOf(context, style)
@@ -225,13 +296,13 @@ internal class IosShadeScene(
 
         override fun onDraw(canvas: Canvas) {
             val f = frame ?: return
-            if (failed || f.wallpaper <= 0f) return
+            if (failed || !::geometry.isInitialized) return
             val w = width.toFloat()
             val h = height.toFloat()
             val save = canvas.save()
             try {
                 val image = AodWorldLayer.wallpaperOrNull() ?: WallpaperEffectHook.latestFrame()?.takeIf { !it.isRecycled }
-                if (image != null) {
+                if (image != null && f.wallpaper > 0f) {
                     val z = maxOf(w / image.width, h / image.height)
                     val dx = (w - image.width * z) / 2f
                     val dy = (h - image.height * z) / 2f
@@ -240,12 +311,18 @@ internal class IosShadeScene(
                     canvas.drawBitmap(image, null, rect, paint)
                 }
                 canvas.drawARGB(((if (image == null) 96 else 40) * f.wallpaper).toInt(), 0, 0, 0)
+                val source = if (f.wallpaper < 1f || image == null) IosNotificationCenterHook.background(width, height, opened) else null
+                if (!loggedSource && source != null) {
+                    loggedSource = true
+                    Lg.i(IosNotificationCenterHook.TAG, "drag source=${source.width}x${source.height} offset=${f.offset}")
+                }
+                glassLayer.draw(canvas, w, h, f, geometry, source, image)
                 val settled = image?.takeIf { f.wallpaper >= 1f }
                 val entering = wallpaper == null && settled != null
                 wallpaper = settled
                 if (entering) BlurDrawHook.refreshShadeText()
                 if (f.clock <= 0f || clockLimit <= 0f) return
-                val top = maxOf(h * 0.112f, 52f * resources.displayMetrics.density)
+                val top = maxOf(minOf(h * .112f, clockLimit * .26f), 34f * resources.displayMetrics.density)
                 val limit = minOf(clockLimit - 12f * resources.displayMetrics.density, 0.48f * h)
                 val space = limit - top
                 if (space < 58f * resources.displayMetrics.density) return
@@ -255,8 +332,7 @@ internal class IosShadeScene(
                 val size = minOf(w * .30f * settings.clockScale, w * 89f / measure[0].coerceAtLeast(1f),
                     (space - .069f * w) * 93f / (measure[1] * sy).coerceAtLeast(1f))
                 if (size <= 0f) return
-                val half = measure[0] * size / 200f
-                val cx = (w * settings.clockX).coerceIn(half, w - half)
+                val cx = w / 2f
                 val cy = top + .069f * w + measure[1] * size * sy / 200f
                 val layer = canvas.saveLayerAlpha(0f, top - .025f * w, w, limit, (255 * f.clock).toInt())
                 datePaint.textSize = .044f * w
@@ -270,6 +346,7 @@ internal class IosShadeScene(
                 canvas.restoreToCount(layer)
             } catch (failure: Throwable) {
                 failed = true
+                post { onFailure() }
                 wallpaper = null
                 Lg.w(IosNotificationCenterHook.TAG, "paint ${failure.javaClass.simpleName}")
             } finally {
@@ -279,9 +356,6 @@ internal class IosShadeScene(
     }
 
     private class Shortcut(context: Context, val type: PillType) : View(context) {
-        var reveal = 0f
-        private val lens = ShortcutSurface.Lens()
-        private val brush = Paint(Paint.ANTI_ALIAS_FLAG)
         private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             color = Color.WHITE
@@ -298,11 +372,6 @@ internal class IosShadeScene(
         }
 
         override fun onDraw(canvas: Canvas) {
-            val r = width / 2f
-            val host = parent as? View
-            val image = AodWorldLayer.wallpaperOrNull() ?: WallpaperEffectHook.latestFrame()
-            val glass = host != null && lens.draw(canvas, image, left, top, width, host.width, host.height, reveal)
-            ShortcutSurface.draw(canvas, brush, r, r, r, false, if (isPressed) 1f else 0f, glass = glass)
             rect.set(0f, 0f, width.toFloat(), height.toFloat())
             PillGlyphPainter.draw(canvas, rect, type.id, resources.displayMetrics.density, line, fill)
         }

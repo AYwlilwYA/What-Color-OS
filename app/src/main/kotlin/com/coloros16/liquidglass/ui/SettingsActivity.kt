@@ -208,6 +208,7 @@ class SettingsActivity : AppCompatActivity() {
         Category("desktop", R.string.cat_desktop, R.string.cat_desktop_desc, R.layout.view_cat_desktop),
         // 其他组件：音量条 + 第三方 App（相册/计算器/智能侧边栏）的组件级玻璃开关
         Category("components", R.string.cat_components, R.string.cat_components_desc, R.layout.view_cat_components),
+        Category("sidebar", R.string.settings_func_sidebar, R.string.settings_func_sidebar_desc, R.layout.view_cat_sidebar),
         Category("statusbar", R.string.cat_statusbar, R.string.cat_statusbar_desc, R.layout.view_cat_statusbar),
         Category("notif", R.string.cat_notif, R.string.cat_notif_desc, R.layout.view_cat_notif),
         Category("wallpaper", R.string.cat_wallpaper, R.string.cat_wallpaper_desc, R.layout.view_cat_wallpaper),
@@ -893,7 +894,7 @@ class SettingsActivity : AppCompatActivity() {
         }.start()
     }
 
-    /** 功能页：搜索框 + 六大功能分类，按中文名/说明/关键词过滤。 */
+    // 功能页按名称、说明和关键词过滤分类。
     private fun bindFunc(view: View) {
         val entries = listOf(
             FuncEntry(
@@ -910,6 +911,11 @@ class SettingsActivity : AppCompatActivity() {
                 R.id.funcRowPanel, "panel",
                 R.string.settings_func_panel, R.string.settings_func_panel_desc,
                 "下拉 下拉中心 面板 通知中心 控制中心 时钟 音量 飘散 动效 灰底 panel notification volume",
+            ),
+            FuncEntry(
+                R.id.funcRowSidebar, "cat/sidebar",
+                R.string.settings_func_sidebar, R.string.settings_func_sidebar_desc,
+                "侧边栏手势 返回手势停留打开侧边栏 左右边缘 左边缘 右边缘 左滑 右滑 向内滑 边缘停留 停留两秒 停留2秒 最近任务 sidebar gesture",
             ),
             FuncEntry(
                 R.id.funcRowLauncher, "launcher",
@@ -959,6 +965,7 @@ class SettingsActivity : AppCompatActivity() {
                     "glass" -> R.drawable.ic_row_glass
                     "corner" -> R.drawable.ic_row_corner
                     "panel" -> R.drawable.ic_row_panel
+                    "cat/sidebar" -> R.drawable.ic_row_list
                     "launcher" -> R.drawable.ic_row_launcher
                     "seedling" -> R.drawable.ic_row_cloud
                     "cat/statusbar" -> R.drawable.ic_row_statusbar
@@ -1403,7 +1410,6 @@ class SettingsActivity : AppCompatActivity() {
         bindGlassSwitch(view, R.id.switchQuickSearchGlass, Prefs.KEY_QUICK_SEARCH_GLASS, Prefs.DEFAULT_QUICK_SEARCH_GLASS)
         bindGlassSwitch(view, R.id.switchCalculatorGlass, Prefs.KEY_CALCULATOR_GLASS, Prefs.DEFAULT_CALCULATOR_GLASS)
         bindGlassSwitch(view, R.id.switchSmartSidebarGlass, Prefs.KEY_SMART_SIDEBAR_GLASS, Prefs.DEFAULT_SMART_SIDEBAR_GLASS)
-        bindGlassSwitch(view, R.id.switchRightBackSidebar, Prefs.KEY_RIGHT_BACK_SIDEBAR, false)
         bindGlassSwitch(view, R.id.switchCalendarGlass, Prefs.KEY_CALENDAR_GLASS, Prefs.DEFAULT_CALENDAR_GLASS)
         bindGlassSwitch(view, R.id.switchNoteGlass, Prefs.KEY_NOTE_GLASS, Prefs.DEFAULT_NOTE_GLASS)
         bindGlassSwitch(view, R.id.switchWeatherGlass, Prefs.KEY_WEATHER_GLASS, Prefs.DEFAULT_WEATHER_GLASS)
@@ -2477,6 +2483,7 @@ class SettingsActivity : AppCompatActivity() {
             "tilt" -> bindTilt(view)
             "desktop" -> bindDesktop(view)
             "components" -> bindComponents(view)
+            "sidebar" -> bindSidebar(view)
             "statusbar" -> bindStatusBar(view)
             "notif" -> bindNotif(view)
             "wallpaper" -> bindWallpaper(view)
@@ -2488,6 +2495,15 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------ 各二级大类绑定 ------------------------------------------------------------
+
+    // 侧边栏手势独立读取并同步原有开关。
+    private fun bindSidebar(view: View) {
+        val toggle = view.findViewById<Switch>(R.id.switchRightBackSidebar)
+        val listener = CompoundButton.OnCheckedChangeListener { _, checked ->
+            writePrefBoolean(Prefs.KEY_RIGHT_BACK_SIDEBAR, checked)
+        }
+        refreshBooleanSwitch(toggle, listener, Prefs.KEY_RIGHT_BACK_SIDEBAR, false)
+    }
 
     /** 总开关。 */
     private fun bindMaster(view: View) {
@@ -3648,7 +3664,6 @@ class SettingsActivity : AppCompatActivity() {
         bindGlassSwitch(view, R.id.switchGalleryGlass, Prefs.KEY_GALLERY_GLASS, Prefs.DEFAULT_GALLERY_GLASS)
         bindGlassSwitch(view, R.id.switchCalculatorGlass, Prefs.KEY_CALCULATOR_GLASS, Prefs.DEFAULT_CALCULATOR_GLASS)
         bindGlassSwitch(view, R.id.switchSmartSidebarGlass, Prefs.KEY_SMART_SIDEBAR_GLASS, Prefs.DEFAULT_SMART_SIDEBAR_GLASS)
-        bindGlassSwitch(view, R.id.switchRightBackSidebar, Prefs.KEY_RIGHT_BACK_SIDEBAR, false)
         bindGlassSwitch(view, R.id.switchAssistantScreenGlass, Prefs.KEY_ASSISTANT_SCREEN_GLASS, Prefs.DEFAULT_ASSISTANT_SCREEN_GLASS)
         bindGlassSwitch(view, R.id.switchQuickSearchGlass, Prefs.KEY_QUICK_SEARCH_GLASS, Prefs.DEFAULT_QUICK_SEARCH_GLASS)
         bindGlassSwitch(view, R.id.switchCalendarGlass, Prefs.KEY_CALENDAR_GLASS, Prefs.DEFAULT_CALENDAR_GLASS)

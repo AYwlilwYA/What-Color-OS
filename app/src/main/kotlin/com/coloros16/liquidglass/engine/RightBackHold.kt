@@ -1,7 +1,7 @@
 package com.coloros16.liquidglass.engine
 
-// 每个触摸序列单独记录一次停留。
-internal class RightBackHold(private val slop: Float) {
+// 在一次触摸内跟踪内拉、停留、图标绘制和回缩。
+internal class RightBackHold(val left: Boolean, private val edgeX: Float, private val density: Float) {
     companion object {
         const val HOLD_MS = 2000L
         const val NONE = -1L
@@ -9,44 +9,72 @@ internal class RightBackHold(private val slop: Float) {
 
     var due = NONE
         private set
-    var consumed = false
-        private set
     var y = 0f
         private set
-    private var x = 0f
+    private var deepest = 0f
+    private var retractedAt = Float.POSITIVE_INFINITY
+    private var mustPull = false
+    private var drawn = false
     private var ended = false
+    private var nextId = 0L
+    var cycle = 0L
+        private set
 
-    // 箭头消失即放弃本轮，大于触摸容差的位移重计停留。
-    fun move(now: Long, px: Float, py: Float, right: Boolean, arrow: Boolean): Long {
+    private fun distance(px: Float) = (if (left) px - edgeX else edgeX - px) / density
+
+    private fun retreat(d: Float) = d < 28f || deepest - d >= 32f
+
+    fun move(now: Long, px: Float, py: Float, arrow: Boolean): Long {
         if (ended) return NONE
-        if (!right || !px.isFinite() || !py.isFinite() || (!arrow && due != NONE)) {
+        val d = distance(px)
+        if (!d.isFinite() || !py.isFinite() || density <= 0f) {
             cancel()
             return NONE
         }
-        if (!arrow) return NONE
-        val dx = px - x
-        val dy = py - y
-        if (due == NONE || dx * dx + dy * dy > slop * slop) {
-            x = px
-            y = py
+        y = py
+        if (due != NONE) {
+            if (arrow && !retreat(d)) {
+                deepest = maxOf(deepest, d)
+                return due
+            }
+            drawn = false
+            due = NONE
+            mustPull = true
+            retractedAt = d
+        }
+        if (mustPull) {
+            retractedAt = minOf(retractedAt, d)
+            if (d - retractedAt < 24f) return NONE
+        }
+        if (arrow && d >= 45f) {
+            deepest = d
+            mustPull = false
+            cycle = ++nextId
             due = now + HOLD_MS
         }
         return due
     }
 
-    // 过期回调和重复提交不得抢走原始返回。
-    fun ready(now: Long, deadline: Long): Boolean =
-        !ended && due != NONE && due == deadline && now >= due
+    fun ready(now: Long, id: Long): Boolean =
+        !ended && !drawn && due != NONE && cycle == id && now >= due
 
-    fun finish(now: Long, deadline: Long, shown: Boolean): Boolean {
-        if (!ready(now, deadline)) return false
-        consumed = shown
+    // 只有当前这一轮的图标绘制完成才允许在松手时接管。
+    fun displayed(now: Long, id: Long): Boolean {
+        if (!ready(now, id)) return false
+        drawn = true
+        return true
+    }
+
+    fun release(px: Float, arrow: Boolean): Boolean {
+        val d = distance(px)
+        val open = !ended && drawn && arrow && d.isFinite() && !retreat(d)
         cancel()
-        return consumed
+        return open
     }
 
     fun cancel() {
         due = NONE
+        drawn = false
         ended = true
     }
 }

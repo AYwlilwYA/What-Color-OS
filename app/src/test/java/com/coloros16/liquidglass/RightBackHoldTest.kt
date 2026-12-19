@@ -1,77 +1,109 @@
 package com.coloros16.liquidglass
 
 import com.coloros16.liquidglass.engine.RightBackHold
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
 import org.junit.Test
 
 class RightBackHoldTest {
-    private val hold = RightBackHold(12f)
-    private fun move(time: Long, x: Float = 940f, y: Float = 400f, arrow: Boolean = true) =
-        hold.move(time, x, y, right = true, arrow = arrow)
-
-    @Test fun arrowStartsClockInsteadOfTouchDown() {
-        assertEquals(RightBackHold.NONE, move(0, arrow = false))
-        val due = move(700)
-        assertEquals(2700L, due)
-        assertFalse(hold.ready(2699, due))
-        assertTrue(hold.ready(2700, due))
+    private val none = RightBackHold.NONE
+    private fun both(test: RightBackHold.((Int) -> Float) -> Unit) {
+        for (left in listOf(true, false)) {
+            val edge = if (left) 0f else 1080f
+            RightBackHold(left, edge, 3f).test { if (left) it * 3f else edge - it * 3f }
+        }
     }
 
-    @Test fun leftEdgeCannotArm() {
-        assertEquals(RightBackHold.NONE, hold.move(0, 20f, 20f, false, true))
-        assertFalse(hold.finish(2200, 2000, true))
+    @Test fun bothEdgesAllowDiagonalAndJitter() = both { x ->
+        assertEquals(none, move(0, x(12), 700f, false))
+        for ((i, distance) in listOf(47, 70, 109, 128, 121, 132, 122, 120).withIndex()) {
+            assertEquals(2080L, move(80L + i * 240L, x(distance), 740f + i * 32f, true))
+        }
+        assertFalse(ready(2079, cycle))
+        assertTrue(ready(2080, cycle))
+        assertTrue(displayed(2100, cycle))
+        assertTrue(release(x(116), true))
+        assertFalse(release(x(116), true))
     }
 
-    @Test fun minorJitterDoesNotStarveTimeout() {
-        assertEquals(2000L, move(0))
-        assertEquals(2000L, move(1600, 943f, 404f))
-        assertTrue(hold.finish(2000, 2000, true))
-        assertTrue(hold.consumed)
+    @Test fun shallowPullAndWrongDirectionStayNative() = both { x ->
+        for (distance in listOf(-5, 0, 12, 35, 44))
+            assertEquals(none, move(10, x(distance), 700f, true))
+        assertFalse(release(x(44), true))
     }
 
-    @Test fun sustainedTravelRestartsClockAndStaleTaskCannotCommit() {
-        val first = move(0)
-        val second = move(1800, 870f)
-        assertEquals(3800L, second)
-        assertFalse(hold.finish(4000, first, true))
-        assertTrue(hold.finish(4000, second, true))
+    @Test fun timerAloneNeverOpensPanel() = both { x ->
+        move(0, x(85), 123f, true)
+        assertTrue(ready(2010, cycle))
+        assertFalse(release(x(85), true))
+        assertFalse(displayed(2100, cycle))
     }
 
-    @Test fun upOrCancelPreservesNormalReturn() {
-        val due = move(100)
-        hold.cancel()
-        assertFalse(hold.finish(2100, due, true))
-        assertFalse(hold.consumed)
+    @Test fun earlyReleaseKeepsBack() = both { x ->
+        move(0, x(80), 800f, true)
+        assertFalse(displayed(1999, cycle))
+        assertFalse(release(x(80), true))
     }
 
-    @Test fun exitArrowAbandonsGesture() {
-        val due = move(0)
-        assertEquals(RightBackHold.NONE, move(1400, arrow = false))
-        assertEquals(RightBackHold.NONE, move(1500))
-        assertFalse(hold.ready(5000, due))
+    @Test fun retreatRestoresArrowAndRequiresNewPullAndWait() = both { x ->
+        move(0, x(128), 1000f, true)
+        val first = cycle
+        assertTrue(displayed(2030, first))
+        assertEquals(none, move(2300, x(63), 1110f, false))
+        assertEquals(none, move(5100, x(64), 1110f, true))
+        assertEquals(none, move(6100, x(70), 1110f, true))
+        assertEquals(8400L, move(6400, x(99), 1200f, true))
+        assertFalse(ready(12000, first))
+        assertFalse(displayed(12000, first))
+        assertFalse(ready(8399, cycle))
+        assertTrue(displayed(8420, cycle))
+        assertTrue(release(x(99), true))
     }
 
-    @Test fun failedSurfaceNeverSwallowsBackOrRetries() {
-        val due = move(0)
-        assertFalse(hold.finish(2000, due, false))
-        assertFalse(hold.consumed)
-        assertFalse(hold.finish(2001, due, true))
+    @Test fun waitingAtEdgeCannotRearm() = both { x ->
+        move(0, x(150), 500f, true)
+        assertTrue(displayed(2010, cycle))
+        move(2050, x(4), 490f, false)
+        assertEquals(none, move(6200, x(6), 490f, true))
+        assertFalse(release(x(6), true))
     }
 
-    @Test fun showingIsOneShotAndStaysConsumedThroughRelease() {
-        val due = move(0)
-        assertTrue(hold.finish(2000, due, true))
-        assertFalse(hold.finish(4000, due, true))
-        assertEquals(RightBackHold.NONE, move(4000))
-        hold.cancel()
-        assertTrue(hold.consumed)
+    @Test fun releaseCoordinatesCatchLastMomentRetreat() = both { x ->
+        move(0, x(96), 500f, true)
+        assertTrue(displayed(2010, cycle))
+        assertFalse(release(x(3), true))
     }
 
-    @Test fun malformedMotionAbandonsGesture() {
-        val due = move(0)
-        assertEquals(RightBackHold.NONE, move(100, Float.NaN))
-        assertFalse(hold.ready(2100, due))
+    @Test fun stateChangeWhileStationaryRequiresAnotherPull() = both { x ->
+        move(0, x(123), 800f, true)
+        move(1300, x(100), 800f, false)
+        assertEquals(none, move(4500, x(100), 810f, true))
+        assertFalse(ready(4600, cycle))
+    }
+
+    @Test fun delayedArrowStartsWhenDrawn() = both { x ->
+        assertEquals(none, move(80, x(72), 950f, false))
+        assertEquals(2110L, move(110, x(72), 950f, true))
+        assertTrue(displayed(2125, cycle))
+        assertTrue(release(x(72), true))
+    }
+
+    @Test fun cancellationIgnoresLateDrawing() = both { x ->
+        move(110, x(72), 950f, true)
+        cancel()
+        assertFalse(displayed(2220, cycle))
+        assertEquals(none, move(2450, x(75), 950f, true))
+        assertFalse(release(x(75), true))
+    }
+
+    @Test fun invalidMotionNeverOpens() = both { x ->
+        move(0, x(100), 800f, true)
+        assertEquals(none, move(450, x(110), Float.NaN, true))
+        assertFalse(displayed(2500, cycle))
+    }
+
+    @Test fun drawnGridMustStillBeActiveOnRelease() = both { x ->
+        move(0, x(100), 800f, true)
+        assertTrue(displayed(2100, cycle))
+        assertFalse(release(x(100), false))
     }
 }

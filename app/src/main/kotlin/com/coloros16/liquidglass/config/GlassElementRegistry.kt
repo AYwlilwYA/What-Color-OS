@@ -68,9 +68,8 @@ object GlassElementRegistry {
             "d(android.graphics.Canvas,android.graphics.Path,tc.b);" +
             "i(float,int,int)"
 
-    /** 计算器键阴影位图绘制咽喉：p(Canvas) 画整键白影位图，玻璃化后须跳过否则白团盖死玻璃。 */
+    // 计算器按键的图标和按压着色共用宿主背景。
     private const val CALC_KEY_CLS = "com.android.calculator2.ui.widget.COUIButton"
-    private const val CALC_KEY_SHADOW_SIG = "p(android.graphics.Canvas)"
 
     /** 出厂预置：调查钉死的挂载目标；尺寸为宽松区间（调查未给精确 px）。 */
     private val DEFAULT_ENTRIES: List<GlassElementEntry> = listOf(
@@ -226,45 +225,6 @@ object GlassElementRegistry {
             minW = 300, maxW = 1200, minH = 600, maxH = 3200,
             mountType = GlassElementEntry.MOUNT_BACKGROUND,
             overrides = mapOf("panelBackdropDecor" to 1f, "pageGlassSkip" to 1f),
-        ),
-        entry(
-            label = "计算器竖屏键",
-            cls = "com.android.calculator2.ui.widget.COUIButtonPort",
-            viewId = null,
-            idPkg = null,
-            minW = 20, maxW = 800, minH = 20, maxH = 800,
-            mountType = GlassElementEntry.MOUNT_DRAW_HOOK,
-            suppressMode = GlassElementEntry.SUPPRESS_THROAT,
-            throatClass = CALC_KEY_CLS,
-            throatMethod = "p",
-            throatSignature = CALC_KEY_SHADOW_SIG,
-            clearOpaqueBg = true,
-        ),
-        entry(
-            label = "计算器键",
-            cls = CALC_KEY_CLS,
-            viewId = null,
-            idPkg = null,
-            minW = 20, maxW = 800, minH = 20, maxH = 800,
-            mountType = GlassElementEntry.MOUNT_DRAW_HOOK,
-            suppressMode = GlassElementEntry.SUPPRESS_THROAT,
-            throatClass = CALC_KEY_CLS,
-            throatMethod = "p",
-            throatSignature = CALC_KEY_SHADOW_SIG,
-            clearOpaqueBg = true,
-        ),
-        entry(
-            label = "计算器缩放键",
-            cls = "com.android.calculator2.ui.widget.COUIButtonZoom",
-            viewId = null,
-            idPkg = null,
-            minW = 20, maxW = 800, minH = 20, maxH = 800,
-            mountType = GlassElementEntry.MOUNT_DRAW_HOOK,
-            suppressMode = GlassElementEntry.SUPPRESS_THROAT,
-            throatClass = CALC_KEY_CLS,
-            throatMethod = "p",
-            throatSignature = CALC_KEY_SHADOW_SIG,
-            clearOpaqueBg = true,
         ),
     )
 
@@ -428,13 +388,18 @@ object GlassElementRegistry {
         return cached
     }
 
-    private fun merge(store: UserStore): List<GlassElementEntry> {
+    private fun merge(store: UserStore) = mergeEntries(store.entries, store.removed)
+
+    // 合并时隔离旧按键规则，保留原始设置和弹窗条目。
+    internal fun mergeEntries(entries: List<GlassElementEntry>, removed: Collection<String>): List<GlassElementEntry> {
         val map = LinkedHashMap<String, GlassElementEntry>()
         for (d in DEFAULT_ENTRIES) {
-            if (d.anchorKey !in store.removed) map[d.anchorKey] = d
+            if (d.anchorKey !in removed) map[d.anchorKey] = d
         }
-        for (e in store.entries) map[e.anchorKey] = e
-        return map.values.toList()
+        for (e in entries) map[e.anchorKey] = e
+        return map.values.filterNot {
+            it.anchorClassName.startsWith(CALC_KEY_CLS) || it.throatClass?.startsWith(CALC_KEY_CLS) == true
+        }
     }
 
     private fun writeStore(transform: (UserStore) -> UserStore) {
@@ -534,12 +499,16 @@ object GlassElementRegistry {
         return null
     }
 
+    internal fun isCalculatorToolbar(resourceName: String) =
+        resourceName == "com.coloros.calculator:id/coui_toolbar_back_view"
+
     private fun idMatches(view: View, e: GlassElementEntry): Boolean {
         if (e.anchorViewId.isNullOrEmpty()) return true
         val id = view.id
         if (id == View.NO_ID) return false
         return try {
             val full = view.resources.getResourceName(id)
+            if (isCalculatorToolbar(full)) return false
             val slash = full.indexOf('/')
             if (slash < 0) return false
             val entryName = full.substring(slash + 1)

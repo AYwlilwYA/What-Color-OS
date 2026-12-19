@@ -1,6 +1,7 @@
 package com.coloros16.liquidglass
 
 import com.coloros16.liquidglass.config.GlassElementEntry
+import com.coloros16.liquidglass.config.GlassElementRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -50,18 +51,25 @@ class ButtonGlassEntryContractTest {
     }
 
     @Test
-    fun buttonEntriesCarryClearOpaqueBg() {
-        val calc = entry(
-            "com.android.calculator2.ui.widget.COUIButtonPort",
-            mount = GlassElementEntry.MOUNT_DRAW_HOOK,
-            suppress = GlassElementEntry.SUPPRESS_THROAT,
-            throatClass = "com.android.calculator2.ui.widget.COUIButton",
-            throatSig = "p(android.graphics.Canvas)",
-            clearBg = true,
-        )
-        assertTrue("计算器键渐变实底必须清，否则盖死玻璃", calc.clearOpaqueBg)
-        assertEquals(GlassElementEntry.SUPPRESS_THROAT, calc.suppressMode)
-        assertEquals("p(android.graphics.Canvas)", calc.throatSignature)
+    fun calculatorKeysKeepNativeDrawableAndAnimation() {
+        val base = "com.android.calculator2.ui.widget.COUIButton"
+        val keys = listOf(base, base + "Port", base + "Zoom")
+        val legacy = keys.map { entry(it, clearBg = true) } +
+            entry("android.widget.Button", mount = GlassElementEntry.MOUNT_DRAW_HOOK,
+                suppress = GlassElementEntry.SUPPRESS_THROAT, throatClass = base,
+                throatSig = "p(android.graphics.Canvas)", clearBg = true)
+        val popup = entry("com.android.calculator2.ui.widget.CalculatorPopup")
+        val defaults = GlassElementRegistry.mergeEntries(emptyList(), emptySet())
+        assertFalse(defaults.any { it.anchorClassName in keys })
+        val merged = GlassElementRegistry.mergeEntries(legacy + popup, emptySet())
+        assertFalse(merged.any { it.anchorClassName in keys || it.throatClass == base })
+        assertTrue(merged.contains(popup))
+    }
+
+    @Test
+    fun calculatorZoomIsNotAGenericBackButton() {
+        assertTrue(GlassElementRegistry.isCalculatorToolbar("com.coloros.calculator:id/coui_toolbar_back_view"))
+        assertFalse(GlassElementRegistry.isCalculatorToolbar("com.example:id/coui_toolbar_back_view"))
     }
 
     @Test

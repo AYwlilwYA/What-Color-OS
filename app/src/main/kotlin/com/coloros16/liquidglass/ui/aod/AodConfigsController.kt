@@ -116,7 +116,8 @@ class AodConfigsController(
         val configs = store.list()
         val name = nextName(configs)
         val styleId = readString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)
-        store.add(styleId, name)
+        val sketch = if (styleId == AodStyleCatalog.ID_HANDPAINT) readString(Prefs.KEY_ALIVE_AOD_SKETCH, "") else ""
+        store.add(styleId, name, sketch)
         render()
         toast(context.getString(R.string.settings_aod_config_created))
         Lg.i(TAG, "config create name=$name style=$styleId")
@@ -131,6 +132,7 @@ class AodConfigsController(
     }
 
     private fun useConfig(config: AodConfig) {
+        if (config.styleId == AodStyleCatalog.ID_HANDPAINT) writeString(Prefs.KEY_ALIVE_AOD_SKETCH, config.sketch)
         writeString(Prefs.KEY_ALIVE_AOD_STYLE_ID, config.styleId)
         writeBoolean(Prefs.KEY_ALIVE_AOD_STYLE, true)
         localPrefs.edit().putString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, config.id).apply()

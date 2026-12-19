@@ -132,6 +132,13 @@ class AodInlineEditPanel(
             ),
         ) { styleId -> applyClock(presetOf(layout, styleId)) }
 
+        val heightSeek = valueSlider(
+            content, 115, (layout.clockStretchY * 20f + .5f).toInt() - 5,
+            { "数字高度  ${(it + 5) * 5}%" },
+        ) { step ->
+            layout.clockStretchY = (step + 5) / 20f
+            onChanged()
+        }
         content.addView(groupLabel(R.string.settings_aod_edit_weight))
         val weightRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -242,6 +249,7 @@ class AodInlineEditPanel(
                     layout.clockScale = fresh.clockScale
                     layout.clockStretchX = fresh.clockStretchX
                     layout.clockStretchY = fresh.clockStretchY
+                    heightSeek.progress = (layout.clockStretchY * 20f + .5f).toInt() - 5
                     layout.clockTiltX = fresh.clockTiltX
                     layout.clockTiltY = fresh.clockTiltY
                     layout.clockPerspective = fresh.clockPerspective

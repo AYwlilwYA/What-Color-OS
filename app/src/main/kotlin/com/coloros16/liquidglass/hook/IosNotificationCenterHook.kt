@@ -114,7 +114,7 @@ object IosNotificationCenterHook {
     private fun unmount() {
         active = false
         clean = null
-        release()
+        release(resume = true)
         controller.clear()
         render = null
         qs = 0f
@@ -123,9 +123,10 @@ object IosNotificationCenterHook {
         handles.clear()
     }
 
-    private fun release() {
+    private fun release(resume: Boolean = false) {
         val last = scene ?: return
         scene = null
+        IosShadeDesktop.release(resume)
         last.close()
         Lg.i(TAG, "released")
     }
@@ -160,6 +161,7 @@ object IosNotificationCenterHook {
                     val root = chain.getArg(0)
                     val owner = chain.thisObject
                     if (current != null && !current.closed && root != null && root === current.windowRoot &&
+                        !IosShadePager.controlsOpen() &&
                         owner != null && Looper.myLooper() == Looper.getMainLooper()) {
                         val radius = chain.getArg(1)
                         val opaque = chain.getArg(2)
@@ -194,7 +196,7 @@ object IosNotificationCenterHook {
         fun blocked(reason: String) {
             if (reason != lastBlock) Lg.i(TAG, "blocked $reason")
             lastBlock = reason
-            release()
+            release(resume = reason == "separate-controls" || reason.startsWith("qs-"))
         }
         render = render@{ owner ->
             val value = fraction.getFloat(owner)
@@ -202,6 +204,9 @@ object IosNotificationCenterHook {
             val barState = state.getInt(owner)
             val splitEnabled = split?.getBoolean(owner) == true
             val qsExpanded = quick?.get(owner)?.let { expanded?.invoke(it) } == true
+            if (value > .001f && barState == 0 && IosShadePager.controlsOpen(owner)) {
+                return@render blocked("separate-controls")
+            }
             val frame = IosNotificationMotion.frame(value, barState, maxOf(qs, separateQs), splitEnabled || qsExpanded)
             if (!frame.visible || host == null || !host.isAttachedToWindow || host.width >= host.height) {
                 if (value <= 0.001f) {
@@ -249,7 +254,7 @@ object IosNotificationCenterHook {
         after(keyguard.getDeclaredMethod("setQsExpansion", java.lang.Float.TYPE)) { _, arg ->
             val wasOpen = qs > 0.001f
             qs = (arg as? Float)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-            if (qs > 0.001f) release()
+            if (qs > 0.001f) release(resume = true)
             else if (wasOpen) controller.get()?.let { render?.invoke(it) }
         }
         // 分离式控制中心单独发送展开进度。
@@ -258,7 +263,7 @@ object IosNotificationCenterHook {
             after(separate.getDeclaredMethod("setRawFraction", java.lang.Float.TYPE)) { _, arg ->
                 val wasOpen = separateQs > 0.001f
                 separateQs = (arg as? Float)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-                if (separateQs > 0.001f) release()
+                if (separateQs > 0.001f) release(resume = true)
                 else if (wasOpen) controller.get()?.let { render?.invoke(it) }
             }
         }.onFailure { Lg.i(TAG, "separate controls unavailable ${it.javaClass.simpleName}") }
@@ -283,6 +288,8 @@ object IosNotificationCenterHook {
             if (controller.get() !== owner) controller = WeakReference(owner)
             render?.invoke(owner)
         }
+        handles.add(IosShadePager.install(api, loader, { active }) { release(resume = true) })
+        handles.add(IosShadeDesktop.install(api, loader) { active && scene?.closed == false })
         handles.add(IosShadeScroll.install(api, loader) { scene?.scroll })
         active = true
         Lg.i(TAG, "mounted heightArgs=${height.parameterCount}")

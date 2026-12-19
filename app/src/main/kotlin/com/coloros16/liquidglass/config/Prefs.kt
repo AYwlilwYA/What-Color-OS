@@ -615,6 +615,7 @@ object Prefs {
 
     /** 当前息屏样式 id（AodStyleCatalog 稳定 id）；按 [KEY_ALIVE_AOD_STYLE] 门控生效。 */
     const val KEY_ALIVE_AOD_STYLE_ID = "alive_aod_style_id"
+    const val KEY_ALIVE_AOD_SKETCH = "alive_aod_sketch"
     /** 息屏样式 id 默认值（启航）。 */
     const val DEFAULT_ALIVE_AOD_STYLE_ID = "aod.sail"
 

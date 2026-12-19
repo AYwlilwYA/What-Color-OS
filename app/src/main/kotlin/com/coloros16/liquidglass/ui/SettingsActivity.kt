@@ -89,6 +89,7 @@ import com.coloros16.liquidglass.log.Lg
 import com.coloros16.liquidglass.sf.SfGlassChannel
 import com.coloros16.liquidglass.log.LogCapture
 import com.coloros16.liquidglass.provider.AodPhotoChannel
+import com.coloros16.liquidglass.engine.AodWallpaperImages
 import com.coloros16.liquidglass.ui.aod.AodConfigsController
 import com.coloros16.liquidglass.ui.aod.LockWallpaperSeparator
 import com.coloros16.liquidglass.ui.aod.AodConfigStore
@@ -4464,10 +4465,12 @@ class SettingsActivity : AppCompatActivity() {
 
     /** 效果配置写入：本地权威 + 框架在线同步（配置文本与布尔总闸一次写完）。 */
     private fun writeEffectSettings(settings: EffectSettings) {
+        val photoChanged = EffectConfigStore.read(Prefs.read(this)).aodPhoto != settings.aodPhoto
         EffectConfigStore.write(Prefs.read(this), settings)
         val fw = frameworkPrefs() ?: return
         try {
             EffectConfigStore.write(fw, settings)
+            if (photoChanged) contentResolver.notifyChange(Uri.parse(Prefs.SYSTEM_UI_FEATURES_URI), null, 0)
         } catch (t: Throwable) {
             Lg.w(TAG, "effect config push failed", t)
         }
@@ -5011,6 +5014,8 @@ class SettingsActivity : AppCompatActivity() {
     private fun applySystemWallpaper(uri: Uri, flag: Int, label: String) {
         val follow = readEffectSettings().homeFollowLock
         Thread {
+            var lockImage: String? = null
+            var homeImage: String? = null
             val ok = try {
                 val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
                 if (bmp == null) {
@@ -5037,9 +5042,16 @@ class SettingsActivity : AppCompatActivity() {
                             bmp.recycle()
                             false
                         } else {
-                            WallpaperManager.getInstance(this).setBitmap(bmp, null, true, flags)
-                            bmp.recycle()
-                            true
+                            try {
+                                val id = WallpaperManager.getInstance(this).setBitmap(bmp, null, true, flags)
+                                val lock = flags and WallpaperManager.FLAG_LOCK != 0
+                                val home = flags and WallpaperManager.FLAG_SYSTEM != 0
+                                if (id > 0 && lock) lockImage = AodPhotoChannel.saveWallpaper(this, AodWallpaperImages.LOCK, bmp)
+                                if (id > 0 && home) homeImage = AodPhotoChannel.saveWallpaper(this, AodWallpaperImages.HOME, bmp)
+                                id > 0 && (!lock || lockImage != null) && (!home || homeImage != null)
+                            } finally {
+                                bmp.recycle()
+                            }
                         }
                     }
                 }
@@ -5048,6 +5060,12 @@ class SettingsActivity : AppCompatActivity() {
                 false
             }
             runOnUiThread {
+                if (lockImage != null || homeImage != null) {
+                    val before = AodWallpaperImages.parse(xmlPrefs.getString(AodWallpaperImages.KEY, "").orEmpty())
+                    val saved = AodWallpaperImages(lockImage ?: before.lock, homeImage ?: before.home)
+                    writePrefString(AodWallpaperImages.KEY, saved.text())
+                    (aodDisplayView?.tag as? AodDisplayController)?.refresh()
+                }
                 Lg.i(TAG, "wallpaper apply state=$label ok=$ok follow=$follow")
                 Toast.makeText(
                     this,
@@ -6298,6 +6316,8 @@ class SettingsActivity : AppCompatActivity() {
         try {
             write(fw.edit())
             if (key == Prefs.KEY_IOS_NOTIFICATION_CENTER || key == Prefs.KEY_NOTIF_CLOCK_SCALE ||
+                key == AodWallpaperImages.KEY || key == Prefs.KEY_ALIVE_AOD_STYLE ||
+                key == Prefs.KEY_ALIVE_AOD_SKETCH || key == Prefs.KEY_ALIVE_AOD_STYLE_ID ||
                 key == Prefs.KEY_RIGHT_BACK_SIDEBAR || key == Prefs.KEY_MASTER) {
                 runCatching {
                     contentResolver.notifyChange(android.net.Uri.parse(Prefs.SYSTEM_UI_FEATURES_URI), null, 0)

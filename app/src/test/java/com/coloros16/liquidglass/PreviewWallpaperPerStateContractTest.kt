@@ -17,16 +17,20 @@ class PreviewWallpaperPerStateContractTest {
         assertTrue("按 id 判断是否分设锁屏壁纸", c.contains("getWallpaperId(WallpaperManager.FLAG_LOCK)"))
         assertTrue("桌面侧取系统壁纸 id", c.contains("getWallpaperId(WallpaperManager.FLAG_SYSTEM)"))
         assertTrue("未分设锁屏壁纸时回退桌面壁纸", c.contains("?: home"))
-        assertTrue("两张一起交给预览", c.contains("preview.setWallpapers(set.lock, set.home)"))
+        assertTrue("两张一起交给预览", c.contains("preview.setWallpapers(set.lock, set.home, set.sources)"))
         assertFalse("不得再只读一张默认壁纸", c.contains("wm.getDrawable()"))
     }
 
     @Test
-    fun controllerRefreshesWhenWallpaperIdsChange() {
+    fun controllerRefreshesOnlyWhenModuleImagesChange() {
         val c = src("ui/aod/AodDisplayController.kt")
-        assertTrue("换样式/回页时核对壁纸 id", c.contains("refreshWallpapersIfChanged()"))
-        assertTrue("id 比对后重读", c.contains("homeId == loadedHomeId && lockId == loadedLockId"))
-        assertTrue("重读走统一入口", c.contains("reloadWallpaper()"))
+        val refresh = c.substringAfter("private fun refreshWallpapersIfChanged()").substringBefore("private fun obtainWallpaperAccess")
+        assertTrue("换样式或回页时核对模块图源", refresh.contains("loadedImages == imageSources()"))
+        assertFalse("已有模块图时不再跟随系统壁纸编号", refresh.contains("getWallpaperId"))
+        assertTrue("重读走统一入口", refresh.contains("reloadWallpaper()"))
+        val read = c.substringAfter("private fun readWallpapers(")
+        assertTrue("模块图存在时在系统读取前返回",
+            read.indexOf("return WallpaperSet(lock, home, images.lock") in 0 until read.indexOf("WallpaperManager.getInstance(context)"))
     }
 
     @Test

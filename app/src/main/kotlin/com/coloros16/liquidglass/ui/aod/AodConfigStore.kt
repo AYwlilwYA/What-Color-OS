@@ -11,6 +11,7 @@ data class AodConfig(
     val id: String,
     val name: String,
     val styleId: String,
+    val sketch: String = "",
 )
 
 /** 配置列表的本地存储（只进模块 XML，不写框架侧）。 */
@@ -26,7 +27,7 @@ class AodConfigStore(private val prefs: SharedPreferences) {
                     val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
                     val name = item.optString("name").takeIf { it.isNotBlank() } ?: continue
                     val styleId = item.optString("style").takeIf { AodStyleCatalog.find(it).id == it } ?: continue
-                    add(AodConfig(id, name, styleId))
+                    add(AodConfig(id, name, styleId, item.optString("sketch", "")))
                 }
             }
         } catch (t: Throwable) {
@@ -34,8 +35,8 @@ class AodConfigStore(private val prefs: SharedPreferences) {
         }
     }
 
-    fun add(styleId: String, name: String): AodConfig {
-        val config = AodConfig(UUID.randomUUID().toString().substring(0, 8), name, styleId)
+    fun add(styleId: String, name: String, sketch: String = ""): AodConfig {
+        val config = AodConfig(UUID.randomUUID().toString().substring(0, 8), name, styleId, sketch)
         save(list() + config)
         return config
     }
@@ -57,7 +58,8 @@ class AodConfigStore(private val prefs: SharedPreferences) {
                 JSONObject()
                     .put("id", config.id)
                     .put("name", config.name)
-                    .put("style", config.styleId),
+                    .put("style", config.styleId)
+                    .put("sketch", config.sketch),
             )
         }
         prefs.edit().putString(Prefs.KEY_ALIVE_AOD_CONFIGS, array.toString()).apply()

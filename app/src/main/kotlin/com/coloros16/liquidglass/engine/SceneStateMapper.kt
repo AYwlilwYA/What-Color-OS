@@ -70,4 +70,19 @@ object SceneStateMapper {
         }
         return transitionEdgeOf(from, to)
     }
+
+    // 同一次熄屏过程中锁屏可见性变化不改变已确定的起点。
+    fun retainOrigin(edge: TransitionEdge?, from: String?, to: String?, elapsed: Long): Boolean =
+        edge?.to == SceneState.AOD && isAmbiguousStart(from) &&
+            fromTransitionStateName(to) == SceneState.AOD && elapsed in 0..1500L
+
+    // 同步的锁屏回调不能重新启动正在播放的直接转场。
+    fun suppressDuplicate(edge: TransitionEdge?, signal: TransitionEdge, elapsed: Long): Boolean {
+        if (elapsed !in 0..1500L) return false
+        return when (signal) {
+            TransitionEdge.HOME_TO_LOCK -> edge?.to == SceneState.AOD || edge == TransitionEdge.AOD_TO_LOCK
+            TransitionEdge.LOCK_TO_HOME -> edge == TransitionEdge.AOD_TO_HOME
+            else -> false
+        }
+    }
 }

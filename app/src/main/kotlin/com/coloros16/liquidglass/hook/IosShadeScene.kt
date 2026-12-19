@@ -189,7 +189,7 @@ internal class IosShadeScene(
         collapsing = closing
         val moving = settle.animating
         val now = android.os.SystemClock.uptimeMillis()
-        val visual = drag.follow(frame, finger, held && !closing && last?.interactive != true, now)
+        val visual = drag.follow(frame, finger, held && !closing, now, settle.landed)
         val next = settle.resolve(visual, held, closing, now)
         if (!moving && settle.animating)
             Lg.i(IosNotificationCenterHook.TAG, "wall transition offset=${frame.offset} held=$held closing=$closing")
@@ -318,6 +318,7 @@ internal class IosShadeScene(
         var clockLimit = 0f
         var clockPercent = 100
         private var loggedPercent = -1
+        private var fadeSource: Bitmap? = null
         @Volatile var wallpaper: Bitmap? = null
         var failed = false
             private set
@@ -343,6 +344,17 @@ internal class IosShadeScene(
             val save = canvas.save()
             try {
                 val image = AodWorldLayer.wallpaperOrNull() ?: WallpaperEffectHook.latestFrame()?.takeIf { !it.isRecycled }
+                val source = if (f.wallpaper < 1f || image == null) IosNotificationCenterHook.background(width, height, opened) else null
+                if (f.wallpaper == 0f) fadeSource = source
+                if (f.wallpaper >= 1f) fadeSource = null
+                if (f.wallpaper > 0f && f.wallpaper < 1f) {
+                    val underlay = fadeSource?.takeUnless { it.isRecycled } ?: source
+                    if (underlay != null) {
+                        rect.set(0f, 0f, w, h)
+                        paint.alpha = (255f * IosNotificationMotion.underlay(f.wallpaper)).toInt()
+                        canvas.drawBitmap(underlay, null, rect, paint)
+                    }
+                }
                 if (image != null && f.wallpaper > 0f) {
                     val z = maxOf(w / image.width, h / image.height)
                     val dx = (w - image.width * z) / 2f
@@ -352,7 +364,6 @@ internal class IosShadeScene(
                     canvas.drawBitmap(image, null, rect, paint)
                 }
                 if (f.wallpaper > 0f) canvas.drawARGB(((if (image == null) 96 else 40) * f.wallpaper).toInt(), 0, 0, 0)
-                val source = if (f.wallpaper < 1f || image == null) IosNotificationCenterHook.background(width, height, opened) else null
                 if (!loggedSource && source != null) {
                     loggedSource = true
                     Lg.i(IosNotificationCenterHook.TAG, "drag source=${source.width}x${source.height} offset=${f.offset}")

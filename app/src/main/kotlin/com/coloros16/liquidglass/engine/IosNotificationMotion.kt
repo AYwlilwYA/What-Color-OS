@@ -26,48 +26,39 @@ object IosNotificationMotion {
             buttons, smooth(t, .08f, .25f), false, smooth(t, 0f, .07f))
     }
 
-    // 手指松开且面板落位后才开始壁纸过渡。
+    // 首次下拉落位才淡入，之后只按面板实际收回距离淡出。
     class Settle {
         private var started = -1L
-        private var from = 0f
-        private var target = 0f
+        var landed = false
+            private set
         var animating = false
             private set
 
-        private fun blend(now: Long): Float {
-            if (!animating) return target
-            val duration = if (target == 1f) 150f else 90f
-            val u = ((now - started) / duration).coerceIn(0f, 1f)
-            if (u >= 1f) {
-                animating = false
-                return target
-            }
-            return from + (target - from) * smooth(u, 0f, 1f)
-        }
-
         fun resolve(input: Frame, tracking: Boolean, collapsing: Boolean, now: Long): Frame {
             if (!input.visible) {
-                target = 0f
+                landed = false
                 animating = false
                 return input
             }
-            val progress = blend(now)
             val atRest = input.offset >= -.005f && !tracking && !collapsing
-            val next = when {
-                collapsing || input.offset < -.025f -> 0f
-                atRest -> 1f
-                else -> target
-            }
-            if (next != target) {
+            if (!landed && atRest) {
                 started = now
-                from = progress
-                target = next
-                animating = from != target
+                landed = true
             }
-            return input.copy(wallpaper = progress, glass = input.glass * (1f - progress),
-                interactive = atRest && progress >= 1f)
+            if (!landed) return input
+            val elapsed = (now - started).coerceAtLeast(0L)
+            animating = elapsed < 225L
+            val fade = smooth(elapsed.toFloat(), 0f, 225f)
+            val reveal = smooth(-input.offset, .10f, .68f)
+            val wall = fade * (1f - reveal)
+            return input.copy(wallpaper = wall, glass = input.glass * (1f - wall),
+                interactive = atRest && !animating)
         }
     }
+
+    // 渐变中段保留应用底图，首尾平滑交还实时窗口。
+    fun underlay(wallpaper: Float): Float =
+        smooth(wallpaper, 0f, .25f) * (1f - smooth(wallpaper, .8f, 1f))
 
     // 跟手时用触点约束下沿，松开后把差值连续归还系统进度。
     class Drag {
@@ -76,7 +67,13 @@ object IosNotificationMotion {
         var settling = false
             private set
 
-        fun follow(input: Frame, finger: Float?, held: Boolean, now: Long): Frame {
+        fun follow(input: Frame, finger: Float?, held: Boolean, now: Long, landed: Boolean = false): Frame {
+            if (landed) {
+                correction = 0f
+                settling = false
+                released = -1L
+                return input
+            }
             if (held && finger != null && finger.isFinite()) {
                 correction = finger.coerceIn(0f, 1f) - 1f - input.offset
                 released = -1L
@@ -86,9 +83,15 @@ object IosNotificationMotion {
                 val mix = smooth((now - released).toFloat(), 0f, 105f)
                 settling = mix < 1f
                 if (!settling) correction = 0f
-                return input.copy(offset = (input.offset + correction * (1f - mix)).coerceIn(-1f, 0f))
+                return corrected(input, correction * (1f - mix))
             }
-            return input.copy(offset = (input.offset + correction).coerceIn(-1f, 0f))
+            return corrected(input, correction)
+        }
+
+        private fun corrected(input: Frame, adjustment: Float): Frame {
+            if (adjustment == 0f) return input
+            val t = (1f + input.offset + adjustment).coerceIn(0f, 1f)
+            return frame(t, 0, 0f, false)
         }
     }
 

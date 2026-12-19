@@ -15,6 +15,10 @@ internal object SystemUiFeatureObserver {
     private var resolver: ContentResolver? = null
     private val update = Runnable {
         if (resolver == null) return@Runnable
+        runCatching { com.coloros16.liquidglass.hook.aod.AodStageHook.refreshStyle() }
+            .onFailure { Lg.w(TAG, "aod style refresh failed", it) }
+        runCatching { WallpaperEffectHook.refreshImages() }
+            .onFailure { Lg.w(TAG, "wallpaper refresh failed", it) }
         runCatching { IosNotificationCenterHook.refreshSettings() }
             .onFailure { Lg.w(TAG, "shade refresh failed", it) }
         runCatching { RightBackSidebarHook.refreshSettings() }

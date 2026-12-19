@@ -17,6 +17,9 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.MotionEvent
 import com.coloros16.liquidglass.config.EffectConfigStore
+import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.engine.AodWallpaperImages
+import com.coloros16.liquidglass.hook.aod.AodImageCache
 import com.coloros16.liquidglass.engine.effect.EffectCapabilities
 import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.effect.EffectParams
@@ -233,6 +236,9 @@ internal object WallpaperEffectHook {
 
     /** 每个引擎最近一次判面结果：两面交替绘制时不重复刷日志。 */
     private val engineSources = java.util.WeakHashMap<Any, Int>()
+    private val imageEngines = java.util.WeakHashMap<Any, Boolean>()
+    private class Crop(val source: Bitmap, val width: Int, val height: Int, val result: Bitmap)
+    private val crops = java.util.WeakHashMap<Any, Crop>()
 
     @Volatile private var lockIndependentCache = false
 
@@ -278,63 +284,77 @@ internal object WallpaperEffectHook {
             api.hook(draw)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    try {
-                        val engine = chain.getThisObject()
-                        val args = chain.getArgs()
-                        val original = args.getOrNull(0) as? Bitmap
-                        // 面判定：桌面壁纸引擎不应用锁屏效果，直接放行原图。
-                        if (engine != null && sourceFlagOf(engine) != SOURCE_FLAG_LOCK) {
-                            return@intercept chain.proceed()
-                        }
-                        val slot = currentSlot()
-                        if (slot?.specialId == EffectCatalog.LOCK_SP_LENTICULAR) {
-                            // 素材文本可能已更新：先刷新版次，否则缓存键不变、重建永不发生。
-                            RasterMediaStore.read(api)
-                        }
-                        if (slot?.specialId != null) {
-                            // 蒙版/图案文本同理：先刷新版次，缓存键才会随素材变化失效。
-                            SpecialAssetStore.read(api)
-                        }
-                        if (engine != null && original != null && slot != null &&
-                            original.width > 0 && original.height > 0
+                    if (!installed) return@intercept chain.proceed()
+                    val engine = chain.getThisObject() ?: return@intercept chain.proceed()
+                    val args = chain.getArgs()
+                    val system = args.getOrNull(0) as? Bitmap ?: return@intercept chain.proceed()
+                    synchronized(imageEngines) { imageEngines[engine] = true }
+                    if (!Prefs.masterEnabled(api)) return@intercept chain.proceed()
+                    AodImageCache.ensure(api, engine = true, ready = ::redrawImages)
+                    val selected = AodImageCache.images
+                    if (!AodWallpaperImages.custom(selected.home) && sourceFlagOf(engine) != SOURCE_FLAG_LOCK) {
+                        return@intercept chain.proceed()
+                    }
+                    val lockEngine = sourceFlagOf(engine) == SOURCE_FLAG_LOCK
+                    val home = !lockEngine || sharesWithHome()
+                    val face = if (home) selected.home else selected.lock
+                    val replacement = if (AodWallpaperImages.custom(face)) {
+                        AodImageCache.bitmap(home)?.let { cropFor(engine, it, system) }
+                    } else null
+                    if (!lockEngine) {
+                        if (replacement == null) return@intercept chain.proceed()
+                        return@intercept chain.proceed(arrayOf<Any?>(replacement))
+                    }
+                    val original = if (AodWallpaperImages.custom(selected.lock)) {
+                        if (home) AodImageCache.bitmap(false)?.let { cropFor(engine, it, system) } else replacement
+                    } else system
+                    val slot = currentSlot()
+                    if (slot?.specialId == EffectCatalog.LOCK_SP_LENTICULAR) {
+                        // 素材文本可能已更新：先刷新版次，否则缓存键不变、重建永不发生。
+                        RasterMediaStore.read(api)
+                    }
+                    if (slot?.specialId != null) {
+                        // 蒙版/图案文本同理：先刷新版次，缓存键才会随素材变化失效。
+                        SpecialAssetStore.read(api)
+                    }
+                    if (original != null && slot != null &&
+                        original.width > 0 && original.height > 0
+                    ) {
+                        engineRef = WeakReference(engine)
+                        // 壁纸代在入口取一次快照：worker 在途换图时，这一轮必须仍按旧代记账。
+                        val wallpaperId = wallpaperId()
+                        val key = keyOf(slot, original.width, original.height, wallpaperId)
+                        val frame = frameOf(engine)
+                        val cached = frame.bitmap
+                        if (cached != null && !cached.isRecycled &&
+                            (frame.key == key || isRasterFrameCurrent(slot, frame.key, cached) ||
+                                isLiquidFrameCurrent(slot, frame.key, cached) ||
+                                isFlashFrameCurrent(slot, frame.key, cached))
                         ) {
-                            engineRef = WeakReference(engine)
-                            // 壁纸代在入口取一次快照：worker 在途换图时，这一轮必须仍按旧代记账。
-                            val wallpaperId = wallpaperId()
-                            val key = keyOf(slot, original.width, original.height, wallpaperId)
-                            val frame = frameOf(engine)
-                            val cached = frame.bitmap
-                            if (cached != null && !cached.isRecycled &&
-                                (frame.key == key || isRasterFrameCurrent(slot, frame.key, cached) ||
-                                    isLiquidFrameCurrent(slot, frame.key, cached) ||
-                                    isFlashFrameCurrent(slot, frame.key, cached))
-                            ) {
-                                // 命中也是这一帧正在画：派生帧必须回到当前引擎，不能留在上次构建的引擎。
-                                if (slot.specialId != null) frameOwner = WeakReference(engine)
-                                if (!sharesWithHome()) {
-                                    val replaced = args.toTypedArray()
-                                    replaced[0] = cached
-                                    logThrottled(
-                                        "wallpaper-effect-hit",
-                                        "replace engine=${System.identityHashCode(engine)} " +
-                                            "src=${sourceFlagOf(engine)} ${cached.width}x${cached.height}",
-                                    )
-                                    return@intercept chain.proceed(replaced)
-                                }
-                                // 跟随桌面时换图会串到桌面：引擎始终画原图，效果帧交给锁屏舞台。
+                            // 命中也是这一帧正在画：派生帧必须回到当前引擎，不能留在上次构建的引擎。
+                            if (slot.specialId != null) frameOwner = WeakReference(engine)
+                            if (!sharesWithHome()) {
+                                val replaced = args.toTypedArray()
+                                replaced[0] = cached
                                 logThrottled(
-                                    "wallpaper-effect-shared",
-                                    "跟随桌面：引擎保留原图，效果帧由舞台叠加 " +
-                                        "${cached.width}x${cached.height}",
+                                    "wallpaper-effect-hit",
+                                    "replace engine=${System.identityHashCode(engine)} " +
+                                        "src=${sourceFlagOf(engine)} ${cached.width}x${cached.height}",
                                 )
-                                return@intercept chain.proceed()
+                                return@intercept chain.proceed(replaced)
                             }
+                            // 共享引擎只接收桌面底图，锁屏效果交给舞台。
+                            logThrottled(
+                                "wallpaper-effect-shared",
+                                "跟随桌面：引擎保留原图，效果帧由舞台叠加 " +
+                                    "${cached.width}x${cached.height}",
+                            )
+                            if (replacement == null) return@intercept chain.proceed()
+                        } else {
                             requestBuild(slot, original, key, engine, wallpaperId)
                         }
-                    } catch (t: Throwable) {
-                        logThrottled("wallpaper-effect-intercept", "拦截失败 ${t.javaClass.simpleName}")
                     }
-                    chain.proceed()
+                    if (replacement == null) chain.proceed() else chain.proceed(arrayOf<Any?>(replacement))
                 }
             Lg.i(TAG, "mounted: ImageWallpaper\$CanvasEngine#drawFrameOnCanvas")
         } catch (t: Throwable) {
@@ -344,9 +364,49 @@ internal object WallpaperEffectHook {
         registerScreenReceiver()
     }
 
+    // 只在配置变更或图片解码完成时请求已有的静态引擎重绘。
+    fun refreshImages() {
+        if (!installed) return
+        val before = AodImageCache.images
+        AodImageCache.ensure(api, engine = true, force = true, ready = ::redrawImages)
+        if (before != AodImageCache.images || synchronized(crops) { crops.isNotEmpty() }) {
+            synchronized(crops) { crops.clear() }
+            slotReadAt = 0L
+            lockIndependentReadAt = 0L
+            if (AodImageCache.images.empty || AodImageCache.bitmap(false) != null ||
+                AodImageCache.bitmap(true) != null) redrawImages()
+        }
+    }
+
+    private fun redrawImages() {
+        if (!installed) return
+        val targets = synchronized(imageEngines) { imageEngines.keys.toList() }
+        targets.forEach { triggerRedraw(it) }
+        frameListener?.invoke()
+    }
+
+    // 系统引擎会拉伸整张图片到画布，先居中裁到画布宽高比。
+    private fun cropFor(engine: Any, image: Bitmap, original: Bitmap): Bitmap {
+        val frame = (engine as? android.service.wallpaper.WallpaperService.Engine)?.surfaceHolder?.surfaceFrame
+        val w = frame?.width()?.takeIf { it > 0 } ?: original.width
+        val h = frame?.height()?.takeIf { it > 0 } ?: original.height
+        val cached = synchronized(crops) { crops[engine] }
+        if (cached != null && cached.source === image && cached.width == w && cached.height == h) return cached.result
+        val width = minOf(image.width, (image.height.toLong() * w / h).toInt()).coerceAtLeast(1)
+        val height = minOf(image.height, (image.width.toLong() * h / w).toInt()).coerceAtLeast(1)
+        val result = Bitmap.createBitmap(image, (image.width - width) / 2, (image.height - height) / 2, width, height)
+        synchronized(crops) { crops[engine] = Crop(image, w, h, result) }
+        return result
+    }
+
     /** 热重载停机点：清缓存与广播，避免逐代堆叠。 */
     fun shutdownForHotReload() {
         installed = false
+        val restore = !AodImageCache.images.empty
+        AodImageCache.clear()
+        val targets = synchronized(imageEngines) { imageEngines.keys.toList().also { imageEngines.clear() } }
+        if (restore) targets.forEach { triggerRedraw(it) }
+        synchronized(crops) { crops.clear() }
         synchronized(engineFrames) { engineFrames.clear() }
         synchronized(engineSources) { engineSources.clear() }
         lockIndependentReadAt = 0L
@@ -563,12 +623,14 @@ internal object WallpaperEffectHook {
         return frameKey == flashFrameKey(slot, cached.width, cached.height)
     }
 
-    private fun wallpaperId(): Int = try {
+    private fun wallpaperId(): Int {
+        val selected = AodImageCache.images.lock
+        if (AodWallpaperImages.custom(selected)) return selected.hashCode()
         val ctx = Lg.processContext() ?: return 0
-        val wm = WallpaperManager.getInstance(ctx)
-        wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) * 31 + wm.getWallpaperId(WallpaperManager.FLAG_LOCK)
-    } catch (t: Throwable) {
-        0
+        return runCatching {
+            val wm = WallpaperManager.getInstance(ctx)
+            wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) * 31 + wm.getWallpaperId(WallpaperManager.FLAG_LOCK)
+        }.getOrDefault(0)
     }
 
     /**

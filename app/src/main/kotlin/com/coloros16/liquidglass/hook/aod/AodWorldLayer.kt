@@ -11,10 +11,13 @@ import com.coloros16.liquidglass.engine.AodBodyScene
 import com.coloros16.liquidglass.engine.AodClockEntry
 import com.coloros16.liquidglass.engine.AodDrift
 import com.coloros16.liquidglass.engine.BackdropFit
+import com.coloros16.liquidglass.engine.AodWallpaperImages
 import com.coloros16.liquidglass.engine.BackdropSourcePolicy
 import com.coloros16.liquidglass.engine.ExitFadeState
 import com.coloros16.liquidglass.engine.FadeSlew
 import com.coloros16.liquidglass.engine.HandPaintGeometry
+import com.coloros16.liquidglass.engine.AodSketch
+import com.coloros16.liquidglass.engine.GalaxyLight
 import com.coloros16.liquidglass.engine.HandPaintSilk
 import com.coloros16.liquidglass.engine.HandPaintSource
 import com.coloros16.liquidglass.engine.HandPaintTimeline
@@ -182,6 +185,7 @@ object AodWorldLayer {
     @Volatile private var handPaintSide = 0
     private val handPaintLoading = AtomicBoolean(false)
     private val handPaintPlay = HandPaintTimeline.Play()
+    private var drawingSketch: List<HandPaintSilk>? = null
     private var handPaintDoneStyle = -1
     private var handPaintDoneOrigin = Long.MIN_VALUE
 
@@ -253,12 +257,14 @@ object AodWorldLayer {
 
     /** 已解码的锁屏静态壁纸；独立锁屏图有效，跟随桌面的旧图在换动态壁纸后作废。 */
     fun wallpaperOrNull(): Bitmap? {
+        if (AodImageCache.images.lock.isNotEmpty()) return AodImageCache.bitmap(home = false)
         if (liveWallpaper && wallpaperFlag == WallpaperManager.FLAG_SYSTEM) return null
         return wallpaper?.takeIf { !it.isRecycled }
     }
 
     /** 已解码的桌面静态壁纸；桌面为动态壁纸时为 null。 */
     fun homeWallpaperOrNull(): Bitmap? {
+        if (AodImageCache.images.home.isNotEmpty()) return AodImageCache.bitmap(home = true)
         if (liveWallpaper) return null
         return homeWallpaper?.takeIf { !it.isRecycled }
     }
@@ -328,7 +334,7 @@ object AodWorldLayer {
     /**
      * 跟随壁纸样式的 AOD 底图：与预览 drawMoonScene 同策略。
      *
-     * 只看壁纸，不吃用户照片/场景底图：桌面源=桌面图（动态壁纸时为 null ⇒ 月球），
+     * 桌面源优先模块桌面图，缺失时使用首次同步的桌面图。
      * 锁屏/两者源=锁屏图（缺独立锁屏图回落桌面）。
      * 源图取不到必须返回 null 交给调用方落月球——回落四路策略会命中场景天空，
      * 而场景天空是模块自带的银河素材，与「跟随壁纸」语义相反，且会永久挡住月球。
@@ -359,7 +365,8 @@ object AodWorldLayer {
     }
 
     /** 已解码的用户照片；未选或尚未解码时为 null。 */
-    fun stylePhotoOrNull(): Bitmap? = stylePhoto?.takeIf { !it.isRecycled }
+    fun stylePhotoOrNull(): Bitmap? = AodImageCache.lookup(stylePhotoOrigin)
+        ?: stylePhoto?.takeIf { !it.isRecycled && stylePhotoUri == stylePhotoOrigin }
 
     /** 已解码的相框前景照片；未选或尚未解码时为 null。 */
     fun framePhotoOrNull(): Bitmap? = framePhotoBitmap?.takeIf { !it.isRecycled }
@@ -374,6 +381,9 @@ object AodWorldLayer {
      * 「跟随壁纸」样式走 [aodBaseOrNull]，不要在这里叠来源分支（两处会漂）。
      */
     fun backdropOrNull(useSystemWallpaper: Boolean): Bitmap? {
+        val home = frameEdge?.from == SceneState.HOME
+        val selected = if (home) AodImageCache.images.home else AodImageCache.images.lock
+        if (AodWallpaperImages.custom(selected)) AodImageCache.bitmap(home)?.let { return it }
         // 边内底图取源态那张：桌面起手用桌面图，其余（息屏/锁屏）用锁屏图。
         val wall = if (frameEdge?.from == SceneState.HOME) {
             homeWallpaperOrNull() ?: wallpaperOrNull()
@@ -491,6 +501,7 @@ object AodWorldLayer {
      * 由挂载/换样式/壁纸变更事件调用，解码在后台单飞，完成回调重绘。
      */
     fun ensureWallpaper(onReady: () -> Unit) {
+        if (AodImageCache.ensure(api, ready = onReady)) return
         val wm = runCatching {
             val ctx = Lg.processContext() ?: return
             WallpaperManager.getInstance(ctx)
@@ -613,6 +624,12 @@ object AodWorldLayer {
      * 提供方是模块 App 进程，App 被强停时读不到，等它起来后应能自行恢复。
      */
     fun ensureStylePhoto(uri: String, onReady: () -> Unit) {
+        if (AodImageCache.contains(uri)) {
+            stylePhotoOrigin = uri
+            stylePhotoUri = RETRY_PENDING
+            if (stylePhoto != null) releaseStylePhoto()
+            return
+        }
         if (uri == stylePhotoUri) return
         if (uri != stylePhotoOrigin) {
             stylePhotoOrigin = uri
@@ -632,6 +649,7 @@ object AodWorldLayer {
             return
         }
         decodeUserPhoto(uri, "stylephoto", stylePhotoLoading, onReady, { bmp ->
+            if (uri != stylePhotoOrigin || AodImageCache.contains(uri)) return@decodeUserPhoto
             releaseStylePhoto()
             stylePhoto = bmp
             stylePhotoFails = 0
@@ -1433,6 +1451,7 @@ object AodWorldLayer {
             return false
         }
         val bmp = backdropOrNull(useSystemWallpaper)
+            ?: if (photo.id == 5 && edge == null && state == SceneState.AOD) PhotoSceneRenderer.emptyGalaxySource else null
         if (bmp == null) {
             logThrottled(
                 "world-nosource",
@@ -1495,6 +1514,7 @@ object AodWorldLayer {
                 revealPhoto = reveal,
                 centerDx = photoOffset.dx,
                 centerDy = photoOffset.dy,
+                galaxy = GalaxyLight.weight(photo.id, photoValues.ratios[SceneState.AOD.ordinal]),
             )
         }.onFailure {
             logThrottled("world-draw-fail", "照片绘制失败 ${it.javaClass.simpleName}")
@@ -1623,18 +1643,28 @@ object AodWorldLayer {
     ): Boolean {
         val requested = spec.handPaintStyle
         if (requested <= 0 || width <= 0f || height <= 0f) return false
-        // 设备当前款优先：镜像里就是厂商正在放的那一份，装载完成后按它的款号记名。
-        val style = if (handPaintSilks != null && handPaintLoadedStyle > 0) handPaintLoadedStyle else requested
+        val sketch = AodSketch.active
+        if (drawingSketch !== sketch) {
+            drawingSketch = sketch
+            handPaintPlay.reset()
+            handPaintRenderer?.close()
+            handPaintRenderer = null
+            handPaintSide = 0
+            Lg.i(TAG, "world-sketch strokes=${sketch?.size ?: 0}")
+        }
+        val style = if (sketch == null && handPaintSilks != null && handPaintLoadedStyle > 0) handPaintLoadedStyle else requested
         frameEdge = edge
         frameT = t
         val ctx = Lg.processContext() ?: run {
             logThrottled("world-noctx", "进程 context 为空，世界层不画")
             return false
         }
-        val silks = handPaintSilks ?: run {
+        val silks = sketch ?: handPaintSilks ?: run {
             requestHandPaint(requested, ctx, onFrameReady)
             logThrottled("world-handpaint-pending", "手绘轨迹未就绪 style=$requested")
-            return false
+            if (aodAlpha < 1f) drawWallpaperBase(canvas, width, height, dim, wallpaperScale, useSystemWallpaper, onBackdrop)
+            canvas.drawColor(AodSketch.shade(aodAlpha) shl 24)
+            return true
         }
         val silk = silks.firstOrNull() ?: return false
         val density = runCatching { ctx.resources.displayMetrics.density }.getOrDefault(1f)
@@ -1677,9 +1707,11 @@ object AodWorldLayer {
                     "p=${"%.3f".format(progress)} still=$still",
             )
         }
-        val base = drawWallpaperBase(
+        val shade = AodSketch.shade(aodAlpha)
+        val base = shade < 255 && drawWallpaperBase(
             canvas, width, height, dim, wallpaperScale, useSystemWallpaper, onBackdrop,
         )
+        canvas.drawColor(shade shl 24)
         logThrottled(
             "world-handpaint-base",
             "style=$style base=$base zoom=${"%.3f".format(wallpaperScale)} dim=${"%.2f".format(dim)} " +
@@ -1727,7 +1759,7 @@ object AodWorldLayer {
 
     /** 手绘播放是否还在推进：供挂载方决定要不要续帧（播完且补画完即停）。 */
     fun handPaintPlaying(): Boolean {
-        if (handPaintSilks == null) return false
+        if (AodSketch.active == null && handPaintSilks == null) return false
         if ((handPaintRenderer?.pending() ?: 0) > 0) return true
         return HandPaintTimeline.needsFrame(handPaintPlay, SystemClock.uptimeMillis())
     }
@@ -1739,7 +1771,7 @@ object AodWorldLayer {
      */
     fun handPaintClockFade(state: SceneState, edge: TransitionEdge?): Float {
         if (edge != null || state != SceneState.AOD) return 1f
-        if (handPaintSilks == null || !handPaintPlay.running) return 1f
+        if (!handPaintPlay.running) return 1f
         val elapsed = SystemClock.uptimeMillis() - handPaintPlay.originMs
         return HandPaintSource.clockFadeAt(elapsed)
     }
@@ -1755,11 +1787,10 @@ object AodWorldLayer {
                 try {
                     val device = runCatching { DeviceHandPaint.obtainDevice() }.getOrNull()
                     val silks = device ?: DeviceHandPaint.obtain(style, dir)
-                    if (silks != null) {
-                        handPaintSilks = silks
-                        handPaintLoadedStyle = if (device != null) HandPaintSource.DEVICE_STYLE else style
-                    }
+                    handPaintSilks = silks?.takeIf { it.isNotEmpty() } ?: AodSketch.sample
+                    handPaintLoadedStyle = if (device != null) HandPaintSource.DEVICE_STYLE else style
                 } catch (t: Throwable) {
+                    handPaintSilks = AodSketch.sample
                     Lg.w(TAG, "world-handpaint-load-fail style=$style ${t.javaClass.simpleName}")
                 } finally {
                     handPaintLoading.set(false)
@@ -1835,6 +1866,7 @@ object AodWorldLayer {
         revealCache = null
         revealKey = null
         runCatching { handPaintRenderer?.close() }
+        drawingSketch = null
         handPaintRenderer = null
         handPaintSide = 0
         handPaintSilks = null

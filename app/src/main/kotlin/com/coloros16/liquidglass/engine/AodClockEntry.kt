@@ -8,6 +8,14 @@ package com.coloros16.liquidglass.engine
  */
 object AodClockEntry {
 
+    // 两端字体不同时在转场中段交叉淡化。
+    fun faceBlend(edge: TransitionEdge?, t: Float): Float {
+        if (edge == null || edge.from == SceneState.HOME || edge.to == SceneState.HOME || !t.isFinite()) return 0f
+        val p = ((t - .3f) / .4f).coerceIn(0f, 1f)
+        val weight = p * p * (3f - 2f * p)
+        return minOf(weight, 1f - weight)
+    }
+
     /** 该边是否有时钟进场（终点为息屏的两条边）。 */
     fun entering(edge: TransitionEdge): Boolean = edge.to == SceneState.AOD
 

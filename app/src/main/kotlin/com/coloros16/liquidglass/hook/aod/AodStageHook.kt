@@ -1677,7 +1677,9 @@ object AodStageHook {
             sceneLayers.wallpaperScale,
         )
         releaseContentLayers(layer, keepClocks = true)
-        if (state == SceneState.AOD && hostSurface(layer) != SceneState.AOD) {
+        if (state == SceneState.AOD && hostSurface(layer) != SceneState.AOD &&
+            !AodContentClearance.panoramic(layer) && !bouncerVisible && displayDozing()
+        ) {
             hiddenLockPose.set(0f, 1f, 0f, 0f)
             ContentLayerApply.apply(findLockRoot(layer), SceneState.LOCK, hiddenLockPose)
             ContentLayerApply.apply(findLockNotifications(layer), SceneState.LOCK, hiddenLockPose)
@@ -2002,7 +2004,11 @@ object AodStageHook {
         val lockNotifs = findLockNotifications(layer)
         ContentLayerApply.apply(aodContainer, SceneState.AOD, contentPoses.aod)
         ContentLayerApply.apply(lockContainer, SceneState.LOCK, contentPoses.lock)
-        ContentLayerApply.apply(lockNotifs, SceneState.LOCK, contentPoses.lock)
+        if (edge != null && AodStaticSurfacePolicy.edgeHitsAod(edge) && AodContentClearance.panoramic(layer)) {
+            ContentLayerApply.restore(lockNotifs, SceneState.LOCK)
+        } else {
+            ContentLayerApply.apply(lockNotifs, SceneState.LOCK, contentPoses.lock)
+        }
         if (contentPoses.home.identity.not() && !homeLogged) {
             homeLogged = true
             Lg.i(TAG, "stage-content-home: 桌面容器在 Launcher 进程，本进程不写")
@@ -2020,7 +2026,10 @@ object AodStageHook {
             DesktopClockAnchorBridge.releaseHandoff("teardown")
         }
         PillPlacementApply.restoreAll(layer.rootView)
-        if (!keepClocks) widgetLayer?.release()
+        if (!keepClocks) {
+            widgetLayer?.release()
+            layer.releaseAodLayout()
+        }
     }
 
     /** 两面时钟各自还原：只撤本件写过的那一面，另一面不受影响。 */
@@ -3060,6 +3069,11 @@ object AodStageHook {
      *
      * 样式开关关闭时回默认样式（与预览侧同一口径：未启用样式即按默认样式的时长走）。
      */
+    fun refreshStyle() {
+        styleCache = null
+        styleId()
+    }
+
     private fun styleId(): String {
         val now = SystemClock.uptimeMillis()
         val cached = styleCache
@@ -3068,6 +3082,10 @@ object AodStageHook {
         val next = try {
             val prefs = Prefs.read(a)
             val on = prefs.getBoolean(Prefs.KEY_ALIVE_AOD_STYLE, false)
+            val sketch = prefs.getString(Prefs.KEY_ALIVE_AOD_SKETCH, "").orEmpty()
+            if (com.coloros16.liquidglass.engine.AodSketch.applied != sketch) {
+                com.coloros16.liquidglass.engine.AodSketch.applied = sketch
+            }
             val id = prefs.getString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)
             if (on && !id.isNullOrEmpty()) id else Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
         } catch (t: Throwable) {
@@ -3352,19 +3370,20 @@ object AodStageHook {
             clockDoneEdge = edge
             Lg.i(TAG, "stage-clock-anchors: $anchorLine")
         }
-        val surface = surfaceOverride ?: surfaceOf(layer)
-        val host = clockHostOf(surface)
+        val hostSurface = surfaceOverride ?: surfaceOf(layer)
+        val host = clockHostOf(hostSurface)
         val entry = AodClockEntry.entryFor(
-            surface == EditSurface.AOD, systemScale, AodClockEntry.weightOf(edge, t, SceneState.AOD),
+            SELF_DRAW_CLOCK || hostSurface == EditSurface.AOD, systemScale, driftWeight,
         )
         val handoffAlpha = handoffAlphaOf(edge, t)
+        val surface = if (!driveSystemClock && driftWeight > 0f) EditSurface.AOD else hostSurface
         val clockOffset = clockElementOffsetAt(edge, t, surface)
         val base = ClockAnchor(
             pose.centerX + clockOffset.dx, pose.centerY + clockOffset.dy,
             pose.scale * entry, pose.alpha * handoffAlpha, pose.rotationDeg,
             pose.stretchX, pose.stretchY, pose.tiltX, pose.tiltY, pose.perspective,
         )
-        val state = clockStateOf(surface, edge)
+        val state = clockStateOf(hostSurface, edge)
         if (state != host) {
             logThrottled(
                 "stage-clock-target",
@@ -3392,7 +3411,7 @@ object AodStageHook {
         surfaceOverride: EditSurface? = null,
         driveSystemClock: Boolean = true,
     ): ClockAnchor? {
-        val applied = evaluateClockAnchor(layer, edge, t, systemScale, surfaceOverride, driveSystemClock)
+        val applied = evaluateClockAnchor(layer, edge, t, systemScale, surfaceOverride, driveSystemClock && !SELF_DRAW_CLOCK)
             ?: return null
         val surface = surfaceOverride ?: surfaceOf(layer)
         val state = clockStateOf(surface, edge)
@@ -3477,6 +3496,7 @@ object AodStageHook {
             val allowHide = !TransitionSignalBus.gateOpen() || surface == EditSurface.AOD
             syncLockClockHidden(layer, active = clock != null, allowHide = allowHide)
         }
+        layer.observeAodLayout(driveSystemViews && edge == null && state == SceneState.AOD && surface == EditSurface.AOD)
         // 像素由本层画：系统时钟 alpha 归零防重影
         return if (clock != null) pose.copy(alpha = 0f) else pose
     }
@@ -3598,7 +3618,18 @@ object AodStageHook {
         edge: TransitionEdge?,
         t: Float,
     ): SelfDrawnClock? {
-        val style = layoutFor(EditSurface.AOD).clock
+        val clockState = when {
+            edge == null -> state
+            edge.from == SceneState.HOME -> edge.to
+            edge.to == SceneState.HOME -> edge.from
+            t < .5f -> edge.from
+            else -> edge.to
+        }
+        val style = layoutFor(if (clockState == SceneState.LOCK) EditSurface.LOCK else EditSurface.AOD).clock
+        val blend = AodClockEntry.faceBlend(edge, t)
+        val otherStyle = if (blend > 0f) layoutFor(
+            if (clockState == SceneState.LOCK) EditSurface.AOD else EditSurface.LOCK,
+        ).clock else null
         val ctx = clockDrawContext()
         // 手绘款按官方版式：息屏（含进出边）时钟取 ClockPGX 的 330 字重（TimeView textWidget）
         val handPaintFace = (worldSpec()?.handPaintStyle ?: 0) > 0 &&
@@ -3636,10 +3667,14 @@ object AodStageHook {
             tiltY = tiltY,
             perspective = perspective,
             color = selfClockColor(style, state, edge, t),
-            letterSpacing = style.letterSpacing,
+            letterSpacing = style.letterSpacing + ((otherStyle?.letterSpacing ?: style.letterSpacing) - style.letterSpacing) * blend,
             info = style.info,
             timeTypeface = timeTypeface,
             dateTypeface = ClockTypefaces.date(),
+            otherFace = if (!handPaintFace && ctx != null && otherStyle != null &&
+                (otherStyle.weight != style.weight || otherStyle.fontFamily != style.fontFamily)
+            ) ClockTypefaces.timeOf(ctx, otherStyle) else null,
+            otherWeight = blend,
             glassBackdrop = glassBackdrop,
             glassTint = glassOn && style.glassTint,
             handPaint = if (handPaintFace) {
@@ -3714,7 +3749,7 @@ object AodStageHook {
      * 有状态栏时钟也照飞——那是用户点名的第二优先终点。
      */
     private fun handoffAlphaOf(edge: TransitionEdge, t: Float): Float {
-        if (!DesktopClockAnchorBridge.moduleTranslates()) return 1f
+        if (!SELF_DRAW_CLOCK && !DesktopClockAnchorBridge.moduleTranslates()) return 1f
         if (!ClockHandoffPolicy.handsOff(edge)) return 1f
         return ClockHandoffPolicy.alphaOf(
             ClockHandoffPolicy.Side.SYSTEM_CLOCK, ClockHandoffPolicy.progress(edge, t),
@@ -3904,8 +3939,12 @@ object AodStageHook {
         syncClockAnchors(machine)
         val anchor = machine.anchorOf(SceneState.AOD)
         val visible = clockVisibility(surface, 1f)
-        val scaled = anchor.copy(scale = anchor.scale * scale, alpha = anchor.alpha * visible)
-        val posed = withDrift(scaled)
+        val offset = clockElementOffset(surface)
+        val scaled = anchor.copy(
+            centerX = anchor.centerX + offset.dx, centerY = anchor.centerY + offset.dy,
+            scale = anchor.scale * scale, alpha = anchor.alpha * visible,
+        )
+        val posed = withHandPaintFade(withDrift(scaled), SceneState.AOD, null)
         val applied = syncSelfClock(layer, surface, SceneState.AOD, posed)
         val clock = findAodClock(stage) ?: run {
             logThrottled("stage-tail-noclock", "补尾缩放未找到息屏时钟")
@@ -4063,8 +4102,19 @@ object AodStageHook {
      *
      * 小组件是本模块能力，系统锁屏无对应容器，故自绘不去找系统容器。
      */
+    private val pendingWidgetMounts = WeakHashMap<AodTransitionLayer, Boolean>()
+
     private fun applyWidgets(layer: AodTransitionLayer) {
         val surface = surfaceOf(layer)
+        if (surface == EditSurface.AOD) {
+            layer.bindLockWidgets(null)
+            releaseWidgets()
+            val aod = if (surfaceGate(SceneState.AOD)) layoutFor(surface) else null
+            val configured = aod?.takeIf { it.widgets().any { item -> item.enabled } }
+            layer.bindAodWidgets(configured) { typeId -> widgetName(layer, typeId) }
+            return
+        }
+        layer.releaseAodLayout()
         val mount = LockOnlyLayerPolicy.shouldMount(
             LockOnlyLayerPolicy.Kind.WIDGETS,
             surface,
@@ -4095,6 +4145,17 @@ object AodStageHook {
             logThrottled("stage-widget-nohost", "锁屏根未就绪，小组件层不挂")
             return
         }
+        if (host.isInLayout) {
+            if (pendingWidgetMounts.put(layer, true) == null) {
+                mainHandler.post {
+                    pendingWidgetMounts.remove(layer)
+                    if (layer.isAttachedToWindow && mounted.containsValue(layer) && !layer.isInLayout) {
+                        applyWidgets(layer)
+                    }
+                }
+            }
+            return
+        }
         if (widgetLayer != null && widgetLayer?.parent !== host) releaseWidgets()
         val existing = findWidgetLayer(host)
         val target = existing ?: run {
@@ -4117,15 +4178,13 @@ object AodStageHook {
             created
         }
         widgetLayer = target
-        widgetOnAod = surface == EditSurface.AOD
+        widgetOnAod = false
         syncPanelExtras()
         target.alpha = if (bouncerVisible) 0f else 1f
-        // 息屏面用息屏配置、锁屏面用锁屏配置：两者各有一套摆放，混用会让息屏照搬锁屏位置
-        val lock = surface == EditSurface.LOCK
-        val changed = target.bind(layout, lock) { typeId -> widgetName(host, typeId) }
-        val custom = lock && layer.selfClockBound
+        val changed = target.bind(layout, true) { typeId -> widgetName(host, typeId) }
+        val custom = layer.selfClockBound
         layer.bindLockWidgets(if (custom) target else null, changed)
-        if (lock && !custom) {
+        if (!custom) {
             val clock = findLockClock(host)
             val pos = IntArray(2)
             host.getLocationOnScreen(pos)
@@ -4222,9 +4281,15 @@ object AodStageHook {
     /** 撤小组件层：清空内容并从宿主摘除。 */
     private fun releaseWidgets() {
         val target = widgetLayer ?: return
-        target.release()
-        (target.parent as? ViewGroup)?.removeView(target)
         widgetLayer = null
+        target.release()
+        val host = target.parent as? ViewGroup ?: return
+        if (host.isInLayout) {
+            target.tag = null
+            mainHandler.post { if (target.parent === host && widgetLayer !== target) host.removeView(target) }
+        } else {
+            host.removeView(target)
+        }
     }
 
     /**

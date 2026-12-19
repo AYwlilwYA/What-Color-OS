@@ -58,8 +58,10 @@ class LockWidgetLayer(context: Context) : View(context) {
     private var gridWidth = 0f
     private var gridHeight = 0f
 
+    internal var aodOwner: View? = null
+
     private val onFeedChange: () -> Unit = {
-        if (isAttachedToWindow) invalidate()
+        if (isAttachedToWindow) invalidate() else aodOwner?.invalidate()
     }
 
     init {
@@ -85,6 +87,7 @@ class LockWidgetLayer(context: Context) : View(context) {
     }
 
     fun release() {
+        aodOwner = null
         if (widgets.isEmpty() && !feedsBound) return
         widgets = emptyList()
         header = null
@@ -155,30 +158,36 @@ class LockWidgetLayer(context: Context) : View(context) {
 
     // 布局与绘制复用同一组矩形，时钟优先于小组件。
     fun arrange(w: Float, h: Float, clockBottom: Float, safeTop: Float): Float {
-        if (!lockFace || widgets.isEmpty()) return clockBottom
+        if (widgets.isEmpty()) return clockBottom
         solveGrid(w, h)
         if (clockEdge == clockBottom && notificationEdge == safeTop && header != null) return idealBottom
         clockEdge = clockBottom
         notificationEdge = safeTop
         val next = LockHeaderLayout.solve(boxes, w, h, clockBottom, safeTop)
-        idealBottom = if (safeTop > 0f) LockHeaderLayout.solve(boxes, w, h, clockBottom).bottom else next.bottom
+        idealBottom = if (lockFace && safeTop > 0f) LockHeaderLayout.solve(boxes, w, h, clockBottom).bottom else next.bottom
         val old = header
         header = next
-        if (old == null || old.slots.size != next.slots.size || old.bottom != next.bottom) {
+        if (old == null || old.slots.size != next.slots.size || (lockFace && old.bottom != next.bottom)) {
             Lg.i(TAG, "widget-layout clock=$clockBottom safe=$safeTop bottom=${next.bottom} kept=${next.slots.size}")
         }
-        invalidate()
+        if (lockFace) invalidate()
         return idealBottom
     }
 
+    // 息屏直接复用舞台画布，避免附着到透明的锁屏根。
+    internal fun drawAod(canvas: Canvas, w: Float, h: Float, clockBottom: Float, safeTop: Float) {
+        if (lockFace || widgets.isEmpty() || w <= 0f || h <= 0f) return
+        arrange(w, h, clockBottom, safeTop)
+        drawSlots(canvas)
+    }
+
     override fun onDraw(canvas: Canvas) {
-        if (widgets.isEmpty() || width <= 0 || height <= 0) return
-        val slots = if (lockFace) {
-            header?.slots ?: return
-        } else {
-            solveGrid(width.toFloat(), height.toFloat())
-            PaintOccupancy.accept(boxes).map { LockHeaderLayout.Slot(it, boxes[it]) }
-        }
+        if (!lockFace || widgets.isEmpty() || width <= 0 || height <= 0) return
+        drawSlots(canvas)
+    }
+
+    private fun drawSlots(canvas: Canvas) {
+        val slots = header?.slots ?: return
         plate.shader = null
         for ((i, box) in slots) {
             val widget = widgets[i]

@@ -215,6 +215,10 @@ object KeyguardEdgeHook {
     }
 
     private fun fire(edge: TransitionEdge, reason: String) {
+        if (AodHandoffHook.ownsKeyguardSignal(edge)) {
+            logThrottled("kgd-coalesced", "保留系统转场 edge=$edge")
+            return
+        }
         when (edge) {
             TransitionEdge.HOME_TO_LOCK -> AodHandoffHook.noteScene(SceneState.LOCK)
             TransitionEdge.LOCK_TO_HOME -> AodHandoffHook.noteScene(SceneState.HOME)

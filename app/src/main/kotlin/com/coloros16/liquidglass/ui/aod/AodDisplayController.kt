@@ -33,6 +33,8 @@ import com.coloros16.liquidglass.engine.SystemSceneMotion
 import com.coloros16.liquidglass.engine.TransitionClock
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.WallpaperAccessPolicy
+import com.coloros16.liquidglass.engine.AodWallpaperImages
+import com.coloros16.liquidglass.provider.AodPhotoChannel
 import com.coloros16.liquidglass.engine.effect.EffectSettings
 import com.coloros16.liquidglass.engine.edit.EditSurface
 import com.coloros16.liquidglass.engine.edit.ElementLayout
@@ -116,11 +118,12 @@ class AodDisplayController(
     private var draftId = Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
     private var appliedId = Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
     private var draftConfigId: String? = null
+    private var draftSketch = ""
     private var appliedConfigId: String? = null
     private var appliedEnabled = false
     private var wallpaperLoaded = false
-    private var loadedLockId = Int.MIN_VALUE
-    private var loadedHomeId = Int.MIN_VALUE
+    private var loadedImages: AodWallpaperImages? = null
+    private var imageRequest = 0
     private var wallpaperAccessRequested = false
     private var wallpaperUnreadableNotified = false
     private var playing = false
@@ -234,8 +237,10 @@ class AodDisplayController(
         ).id
         draftId = appliedId
         draftConfigId = appliedConfigId
+        draftSketch = appliedSketch()
         appliedEnabled = readBoolean(Prefs.KEY_ALIVE_AOD_STYLE, Prefs.DEFAULT_ALIVE_AOD_STYLE)
 
+        preview.setSketch(draftSketch)
         preview.style = styleOf(draftId)
         bar.listener = this
         bar.setActive(0)
@@ -289,6 +294,7 @@ class AodDisplayController(
         if (wasClean) {
             draftId = newApplied
             draftConfigId = newConfigId
+            draftSketch = appliedSketch()
         }
         appliedEnabled = readBoolean(Prefs.KEY_ALIVE_AOD_STYLE, Prefs.DEFAULT_ALIVE_AOD_STYLE)
         updateUi()
@@ -482,6 +488,7 @@ class AodDisplayController(
         if (elementEdit) exitElementEdit()
         refreshWallpapersIfChanged()
         val style = styleOf(draftId)
+        preview.setSketch(draftSketch)
         preview.style = style
         preview.useSystemWallpaper = readBoolean(
             Prefs.KEY_ALIVE_AOD_WALLPAPER,
@@ -555,6 +562,7 @@ class AodDisplayController(
     }
 
     private fun applyDraft() {
+        if (draftId == AodStyleCatalog.ID_HANDPAINT) writeString(Prefs.KEY_ALIVE_AOD_SKETCH, draftSketch)
         writeString(Prefs.KEY_ALIVE_AOD_STYLE_ID, draftId)
         writeBoolean(Prefs.KEY_ALIVE_AOD_STYLE, true)
         val configId = draftConfigId
@@ -575,6 +583,7 @@ class AodDisplayController(
     private fun cancelDraft() {
         draftId = appliedId
         draftConfigId = appliedConfigId
+        draftSketch = appliedSketch()
         updateUi()
         toast(context.getString(R.string.settings_aod_restored))
         Lg.i(TAG, "cancel draft -> $appliedId config=$appliedConfigId")
@@ -597,16 +606,38 @@ class AodDisplayController(
     private fun pickConfig(config: AodConfig) {
         draftId = config.styleId
         draftConfigId = config.id
+        draftSketch = config.sketch
         updateUi()
+        if (draftId == AodStyleCatalog.ID_HANDPAINT || draftId == AodStyleCatalog.ID_GALAXY) onTap(SceneState.AOD.ordinal)
         Lg.i(TAG, "pick config=${config.id} style=$draftId")
     }
 
+    private fun appliedSketch(): String {
+        if (appliedId != AodStyleCatalog.ID_HANDPAINT) return ""
+        return store.find(appliedConfigId)?.sketch ?: readString(Prefs.KEY_ALIVE_AOD_SKETCH, "")
+    }
+
+    // 保存为独立草稿，应用前保留当前生效的原图。
+    private fun editSketch(initial: String) {
+        AodSketchPad(context, initial).show { value ->
+            val style = styleOf(AodStyleCatalog.ID_HANDPAINT)
+            if (value != initial || draftId != style.id || draftConfigId == null) {
+                pickConfig(store.add(style.id, nextConfigName(style), value))
+            } else {
+                onTap(SceneState.AOD.ordinal)
+            }
+            Lg.i(TAG, "sketch saved config=$draftConfigId size=${value.length}")
+        }
+    }
+
     private fun pickTemplate(style: AodStyle) {
+        if (style.id == AodStyleCatalog.ID_HANDPAINT) {
+            editSketch("")
+            return
+        }
         val name = nextConfigName(style)
         val config = store.add(style.id, name)
-        draftId = style.id
-        draftConfigId = config.id
-        updateUi()
+        pickConfig(config)
         Lg.i(TAG, "pick template=${style.id} new config=${config.id} name=$name")
     }
 
@@ -793,6 +824,7 @@ class AodDisplayController(
         if (com.coloros16.liquidglass.engine.effect.StyleFamilyMap.familyOf(draftId) ==
             com.coloros16.liquidglass.engine.effect.EffectFamily.SCENE_3D
         ) return true
+        if (loadedImages?.home?.isNotEmpty() == true) return false
         val now = android.os.SystemClock.uptimeMillis()
         if (now - scene3dCheckedAt < 1000L) return scene3dActive
         scene3dCheckedAt = now
@@ -810,7 +842,8 @@ class AodDisplayController(
      * 编辑态换成元素 chips + 重置；chip 选中态与选框联动。
      */
     private fun rebuildDock() {
-        val key = "$current|$elementEdit"
+        val showSketch = current == SceneState.AOD && draftId == AodStyleCatalog.ID_HANDPAINT
+        val key = "$current|$elementEdit|$showSketch"
         if (!::dockBar.isInitialized || dockKey == key) return
         dockKey = key
         dockBar.removeAllViews()
@@ -866,9 +899,10 @@ class AodDisplayController(
             Lg.i(TAG, "dock rebuilt state=$current mode=elements chips=${elementSpecs.size}")
             return
         }
-        val pages = AodSettingsPages.categoriesOf(current)
+        val pages = AodSettingsPages.categoriesOf(current) + if (showSketch) listOf("sketch") else emptyList()
         for (pageId in pages) {
-            val label = context.getString(AodSettingsPages.categoryLabel(pageId))
+            val pad = pageId == "sketch"
+            val label = if (pad) "画板" else context.getString(AodSettingsPages.categoryLabel(pageId))
             val item = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
@@ -876,12 +910,12 @@ class AodDisplayController(
                 setBackgroundResource(R.drawable.bg_aod_dock_press)
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { openCategory(pageId) }
+                setOnClickListener { if (pad) editSketch(draftSketch) else openCategory(pageId) }
             }
             item.addView(
                 android.widget.ImageView(context).apply {
                     setBackgroundResource(R.drawable.bg_aod_dock)
-                    setImageResource(AodSettingsPages.categoryIcon(pageId))
+                    setImageResource(if (pad) R.drawable.ic_row_image else AodSettingsPages.categoryIcon(pageId))
                     setColorFilter(0xF2FFFFFF.toInt())
                     setPadding(dpi(10f), dpi(10f), dpi(10f), dpi(10f))
                     contentDescription = label
@@ -1012,7 +1046,7 @@ class AodDisplayController(
     private fun loadStylePhoto(uri: String) {
         if (uri == stylePhotoUri) return
         stylePhotoUri = uri
-        if (uri.isBlank()) {
+        if (uri.isBlank() || uri == loadedImages?.lock || uri == loadedImages?.home) {
             preview.stylePhoto = null
             return
         }
@@ -1027,7 +1061,7 @@ class AodDisplayController(
                 null
             }
             if (bitmap != null) {
-                preview.post { preview.stylePhoto = bitmap }
+                preview.post { if (stylePhotoUri == uri) preview.stylePhoto = bitmap }
             }
         }.apply { name = "aod-style-photo"; isDaemon = true }.start()
     }
@@ -1063,23 +1097,39 @@ class AodDisplayController(
         }.apply { name = "aod-frame-photo"; isDaemon = true }.start()
     }
 
+    private fun imageSources(): AodWallpaperImages {
+        val raw = localPrefs.getString(AodWallpaperImages.KEY, "").orEmpty()
+        return AodWallpaperImages.parse(raw).resolve(readSettings().aodPhoto)
+    }
+
     private fun loadWallpaper() {
         if (wallpaperLoaded) return
         wallpaperLoaded = true
+        val images = imageSources()
+        loadedImages = images
+        val request = ++imageRequest
         Thread {
-            val set = readWallpapers()
-            loadedLockId = set.lockId
-            loadedHomeId = set.homeId
-            if (set.lock != null || set.home != null) {
-                Lg.i(
-                    TAG,
-                    "wallpaper loaded lockId=${set.lockId} homeId=${set.homeId} " +
-                        "lock=${set.lock?.width}x${set.lock?.height} home=${set.home?.width}x${set.home?.height} " +
-                        "lockSig=${wallpaperSig(set.lock)} homeSig=${wallpaperSig(set.home)}",
-                )
-                preview.post { preview.setWallpapers(set.lock, set.home) }
-            } else {
-                preview.post { obtainWallpaperAccess() }
+            val set = readWallpapers(images)
+            preview.post {
+                if (request != imageRequest || images != imageSources()) return@post
+                if (set.lock == null && set.home == null) {
+                    if (images.empty && !set.live) obtainWallpaperAccess()
+                    else if (!images.empty) Lg.w(TAG, "wallpaper saved image unavailable")
+                    return@post
+                }
+                if (images.empty && !set.sources.empty) {
+                    loadedImages = set.sources
+                    writeString(AodWallpaperImages.KEY, set.sources.text())
+                }
+                Lg.i(TAG, "wallpaper loaded lockId=${set.lockId} homeId=${set.homeId} " +
+                    "lock=${set.lock?.width}x${set.lock?.height} home=${set.home?.width}x${set.home?.height} " +
+                    "lockSig=${wallpaperSig(set.lock)} homeSig=${wallpaperSig(set.home)}")
+                preview.setWallpapers(set.lock, set.home, set.sources)
+                val photo = stylePhotoUri
+                if (!photo.isNullOrBlank()) {
+                    if (photo == set.sources.lock) preview.stylePhoto = set.lock
+                    else if (photo == set.sources.home) preview.stylePhoto = set.home
+                }
             }
         }.apply { name = "aod-wallpaper"; isDaemon = true }.start()
     }
@@ -1089,17 +1139,36 @@ class AodDisplayController(
         val home: Bitmap?,
         val lockId: Int,
         val homeId: Int,
+        val sources: AodWallpaperImages,
+        val live: Boolean = false,
     )
 
-    /** 锁屏侧与桌面侧各取一张：息屏/锁屏跟锁屏壁纸，未分设锁屏壁纸时回退桌面壁纸。 */
-    private fun readWallpapers(): WallpaperSet {
+    private fun readWallpapers(images: AodWallpaperImages): WallpaperSet {
+        if (!images.empty) {
+            fun read(source: String): Bitmap? {
+                if (source.isEmpty()) return null
+                return runCatching {
+                    context.contentResolver.openInputStream(android.net.Uri.parse(source))?.use {
+                        android.graphics.BitmapFactory.decodeStream(it)
+                    }
+                }.getOrNull()
+            }
+            val lock = read(images.lock)
+            val home = if (images.lock == images.home) lock else read(images.home)
+            return WallpaperSet(lock, home, images.lock.hashCode(), images.home.hashCode(), images)
+        }
         val wm = runCatching { WallpaperManager.getInstance(context) }.getOrNull()
-            ?: return WallpaperSet(null, null, -1, -1)
+            ?: return WallpaperSet(null, null, -1, -1, images)
         val homeId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
         val lockId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) }.getOrDefault(-1)
-        val home = readWallpaperDrawable(wm, WallpaperManager.FLAG_SYSTEM)
+        val live = runCatching { wm.wallpaperInfo != null }.getOrDefault(false)
+        val home = if (live) null else readWallpaperDrawable(wm, WallpaperManager.FLAG_SYSTEM)
         val lock = if (lockId > 0) readWallpaperDrawable(wm, WallpaperManager.FLAG_LOCK) ?: home else home
-        return WallpaperSet(lock, home, lockId, homeId)
+        val h = home?.let { AodPhotoChannel.saveWallpaper(context, AodWallpaperImages.INITIAL_HOME, it) }.orEmpty()
+        val l = if (lock === home) h else lock?.let {
+            AodPhotoChannel.saveWallpaper(context, AodWallpaperImages.INITIAL_LOCK, it)
+        }.orEmpty()
+        return WallpaperSet(lock, home, lockId, homeId, AodWallpaperImages(l, h), live)
     }
 
     /** 8×8 降采样均值签名：诊断两张壁纸是不是同一张，不参与渲染。 */
@@ -1148,14 +1217,9 @@ class AodDisplayController(
         null
     }
 
-    /** 壁纸 id 变了才重读；换样式/回页时核对，不轮询。 */
+    // 模块图片有变时重读，不再跟随系统壁纸编号刷新。
     private fun refreshWallpapersIfChanged() {
-        if (!bound || !wallpaperLoaded) return
-        val wm = runCatching { WallpaperManager.getInstance(context) }.getOrNull() ?: return
-        val homeId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
-        val lockId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) }.getOrDefault(-1)
-        if (homeId == loadedHomeId && lockId == loadedLockId) return
-        Lg.i(TAG, "wallpaper changed lock=$loadedLockId->$lockId home=$loadedHomeId->$homeId")
+        if (!bound || !wallpaperLoaded || loadedImages == imageSources()) return
         reloadWallpaper()
     }
 

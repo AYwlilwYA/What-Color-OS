@@ -27,6 +27,9 @@ import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.AodClockEntry
 import com.coloros16.liquidglass.engine.AodDrift
 import com.coloros16.liquidglass.engine.AodInfoRow
+import com.coloros16.liquidglass.engine.AodContentPolicy
+import com.coloros16.liquidglass.engine.SailLensMotion
+import com.coloros16.liquidglass.engine.edit.LockLayoutSettings
 import com.coloros16.liquidglass.ui.aod.ClockGlass
 import com.coloros16.liquidglass.ui.aod.ClockGlassShader
 import com.coloros16.liquidglass.ui.aod.ClockGlyphPainter
@@ -233,6 +236,7 @@ class AodTransitionLayer(context: Context) : View(context) {
     var surface: SceneState = SceneState.AOD
         set(value) {
             if (field == SceneState.LOCK && value != field) releaseLockLayout()
+            if (field == SceneState.AOD && value != field) releaseAodLayout()
             field = value
         }
 
@@ -423,6 +427,7 @@ class AodTransitionLayer(context: Context) : View(context) {
         aodStartY = Float.NaN
         aodStartScale = Float.NaN
         releaseLockLayout()
+        releaseAodLayout()
         if (had) invalidate()
     }
 
@@ -468,6 +473,57 @@ class AodTransitionLayer(context: Context) : View(context) {
         if (next == notifSafeTopPx) return
         notifSafeTopPx = next
         invalidate()
+    }
+
+    private var aodWidgets: LockWidgetLayer? = null
+    private var clearance: AodContentPolicy.Snapshot? = null
+    private var clearanceObserver: android.view.ViewTreeObserver? = null
+    private val clearanceListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+        if (surface == SceneState.AOD && clearanceObserver != null) refreshAodClearance()
+    }
+
+    private fun refreshAodClearance() {
+        val next = AodContentClearance.read(this)
+        if (next == clearance) return
+        clearance = next
+        invalidate()
+    }
+
+    // 静止息屏仅在原生布局变更时重新量取可见内容。
+    internal fun observeAodLayout(enabled: Boolean) {
+        if (!enabled) {
+            val old = clearanceObserver
+            if (old != null && old.isAlive) old.removeOnGlobalLayoutListener(clearanceListener)
+            clearanceObserver = null
+            if (clearance != null) {
+                clearance = null
+                invalidate()
+            }
+            return
+        }
+        if (!isAttachedToWindow || clearanceObserver?.isAlive == true) return
+        clearanceObserver = viewTreeObserver.also { it.addOnGlobalLayoutListener(clearanceListener) }
+        refreshAodClearance()
+    }
+
+    internal fun bindAodWidgets(settings: LockLayoutSettings?, nameOf: (String) -> String = { it }) {
+        if (settings == null) {
+            val previous = aodWidgets ?: return
+            aodWidgets = null
+            previous.release()
+            invalidate()
+            return
+        }
+        val painter = aodWidgets ?: LockWidgetLayer(context).also {
+            it.aodOwner = this
+            aodWidgets = it
+        }
+        if (painter.bind(settings, false, nameOf)) invalidate()
+    }
+
+    internal fun releaseAodLayout() {
+        observeAodLayout(false)
+        bindAodWidgets(null)
     }
 
     private var lockWidgets: LockWidgetLayer? = null
@@ -551,10 +607,14 @@ class AodTransitionLayer(context: Context) : View(context) {
 
     /** 时钟画在本层最上：世界层与压暗都已画完，系统时钟由挂载方置零。 */
     private fun drawSelfClock(canvas: Canvas, w: Float, h: Float) {
-        val clock = selfClock ?: return
+        val clock = selfClock ?: run {
+            drawAodWidgets(canvas, w, h, 0f)
+            return
+        }
         val a = clock.alpha.coerceIn(0f, 1f)
         if (a <= 0.002f) {
             if (!lockLayoutTransition) releaseLockLayout()
+            if (worldEdge == null) drawAodWidgets(canvas, w, h, 0f)
             return
         }
         tickClockText()
@@ -587,8 +647,12 @@ class AodTransitionLayer(context: Context) : View(context) {
         }
         val infoExtra = AodInfoFeed.text(clock.info)
         val infoLine = if (infoBattery) AodInfoRow.text(AodBatteryState.percent, infoExtra) else infoExtra
-        val infoIcon = if (infoNotificationIcon) AodInfoIconState.icon else null
+        val aod = if (surface == SceneState.AOD) clearance else null
+        val infoIcon = if (surface == SceneState.AOD && infoNotificationIcon && aod?.nativeNotifications != true)
+            AodInfoIconState.icon else null
+        val sceneCapsule = if (infoScene && surface == SceneState.AOD) AodSceneInfoFeed.capsule() else null
         var fitScale = 1f
+        var widgetTop = 0f
         if (surface == SceneState.LOCK) {
             val target = if (lockLayoutTransition) lockLayoutAnchor else null
             val lockFont = if (target != null) ClockLayout.fontPx(w, h, target.scale) else fontPx
@@ -614,6 +678,14 @@ class AodTransitionLayer(context: Context) : View(context) {
                 fitScale = LockHeaderLayout.clockScale(lockHalf, notifSafeTopPx)
                 if (fitScale < 1f) cy = notifSafeTopPx * 0.5f
             }
+        } else if (surface == SceneState.AOD && (aodWidgets != null || aod?.safeTop?.let { it > 0f } == true)) {
+            val half = lockHalfHeight(clock, null, fontPx, infoLine != null || infoIcon != null || sceneCapsule != null)
+            val limit = aod?.safeTop ?: 0f
+            if (limit > 0f && cy + half > limit) {
+                fitScale = LockHeaderLayout.clockScale(half, limit)
+                cy = limit - half * fitScale
+            }
+            widgetTop = cy + half * fitScale
         }
         val layer = if (a < 0.999f) canvas.saveLayerAlpha(0f, 0f, w, h, (a * 255f).toInt()) else -1
         val rotated = if (clock.rotationDeg != 0f || fitScale != 1f) {
@@ -624,19 +696,41 @@ class AodTransitionLayer(context: Context) : View(context) {
         } else {
             -1
         }
-        val sceneCapsule = if (infoScene && surface == SceneState.AOD) AodSceneInfoFeed.capsule() else null
-        ClockGlyphPainter.draw(
-            canvas, cx, cy, fontPx, selfClockTime, selfClockDate,
-            clock.color, EditChromePainter.DATE_COLOR, clock.timeTypeface, clock.dateTypeface,
-            clock.letterSpacing, clock.info, clockPaint, clockSubPaint, clockBounds, PAD_PX,
-            clock.stretchX, clock.stretchY, infoLine, infoIcon, sceneCapsule,
-            ClockPerspective.Tilt(clock.tiltX, clock.tiltY, clock.perspective),
-            glass = glassOf(clock, fontPx, w, h),
-            handPaint = clock.handPaint,
-        )
+        fun glyphs(face: android.graphics.Typeface, weight: Float) {
+            val save = if (weight >= .999f) -1 else canvas.saveLayerAlpha(0f, 0f, w, h, (weight * 255f).toInt())
+            ClockGlyphPainter.draw(
+                canvas, cx, cy, fontPx, selfClockTime, selfClockDate,
+                clock.color, EditChromePainter.DATE_COLOR, face, clock.dateTypeface,
+                clock.letterSpacing, clock.info, clockPaint, clockSubPaint, clockBounds, PAD_PX,
+                clock.stretchX, clock.stretchY, infoLine, infoIcon, sceneCapsule,
+                ClockPerspective.Tilt(clock.tiltX, clock.tiltY, clock.perspective),
+                glass = glassOf(clock, fontPx, w, h),
+                handPaint = clock.handPaint,
+            )
+            if (save >= 0) canvas.restoreToCount(save)
+        }
+        val other = clock.otherFace
+        if (other == null || other === clock.timeTypeface) glyphs(clock.timeTypeface, 1f)
+        else {
+            glyphs(clock.timeTypeface, 1f - clock.otherWeight)
+            glyphs(other, clock.otherWeight)
+        }
         if (rotated >= 0) canvas.restoreToCount(rotated)
         if (layer >= 0) canvas.restoreToCount(layer)
+        drawAodWidgets(canvas, w, h, widgetTop)
         logSelfClock(fontPx, cx, cy, a)
+    }
+
+    // 按息屏内容轨道淡入淡出，小组件不继承时钟自身的隐藏设置。
+    private fun drawAodWidgets(canvas: Canvas, w: Float, h: Float, bottom: Float) {
+        val painter = aodWidgets ?: return
+        if (surface != SceneState.AOD) return
+        val alpha = if (worldEdge == null) 1f else worldAodAlpha.coerceIn(0f, 1f) *
+            if (worldSpec?.lens == true) SailLensMotion.aodWidgetVisibility(worldEdge, worldT, 1f) else 1f
+        if (alpha <= .002f) return
+        val saved = if (alpha < .999f) canvas.saveLayerAlpha(0f, 0f, w, h, (alpha * 255).toInt()) else -1
+        painter.drawAod(canvas, w, h, bottom, clearance?.safeTop ?: 0f)
+        if (saved >= 0) canvas.restoreToCount(saved)
     }
 
     /** 人像款时钟中心：官方左上布局按实际字形量取居中。 */
@@ -842,6 +936,7 @@ class AodTransitionLayer(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         releaseLockLayout()
+        releaseAodLayout()
         tickReceiver?.let { runCatching { context.unregisterReceiver(it) } }
         tickReceiver = null
         stopDepthSensor()

@@ -28,6 +28,8 @@ class SelfDrawnClock(
     val info: ClockInfo,
     val timeTypeface: Typeface,
     val dateTypeface: Typeface,
+    val otherFace: Typeface? = null,
+    val otherWeight: Float = 0f,
     val glassBackdrop: Bitmap? = null,
     val glassTint: Boolean = false,
     val handPaint: ClockGlyphPainter.HandPaintRows? = null,
@@ -40,7 +42,7 @@ class SelfDrawnClock(
             stretchX != other.stretchX || stretchY != other.stretchY || color != other.color ||
             tiltX != other.tiltX || tiltY != other.tiltY || perspective != other.perspective ||
             letterSpacing != other.letterSpacing || info != other.info ||
-            timeTypeface !== other.timeTypeface ||
+            timeTypeface !== other.timeTypeface || otherFace !== other.otherFace || otherWeight != other.otherWeight ||
             glassBackdrop !== other.glassBackdrop || glassTint != other.glassTint ||
             handPaint != other.handPaint
 }

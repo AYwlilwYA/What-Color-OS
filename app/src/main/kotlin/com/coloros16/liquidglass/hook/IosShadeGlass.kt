@@ -78,7 +78,8 @@ internal class IosShadeGlass(private val density: Float) {
             paint.style = Paint.Style.FILL
             paint.shader = fx
             paint.alpha = (frame.glass * 255f).toInt()
-            canvas.drawRect(box, paint)
+            val front = height * (1f + frame.offset)
+            canvas.drawRect(0f, maxOf(0f, front - corner - 24f * density), width, front, paint)
             paint.shader = null
         }
         val save = canvas.save()
@@ -114,32 +115,22 @@ internal class IosShadeGlass(private val density: Float) {
             half4 screenGlass(float2 p) {
                 float dp = movement.z;
                 float2 size = box.zw * 2.0;
-                float2 unit = p / size;
                 float front = size.y + movement.x;
-                float2 corner = float2(abs(p.x - box.x) - box.z + lens.x, p.y - front + lens.x);
-                float2 radial = max(corner, float2(0.0));
-                float delta = (length(radial) + min(max(corner.x, corner.y), 0.0) - lens.x) / dp;
-                float crest = 1.0 - smoothstep(0.0, 26.0, abs(delta));
-                float wake = 1.0 - smoothstep(0.0, 96.0, abs(delta + 20.0));
-                float2 q = abs(p - box.xy) - box.zw + lens.x;
-                float2 outside = max(q, float2(0.0));
-                float depth = (lens.x - length(outside) - min(max(q.x,q.y), 0.0)) / dp;
-                float edge = 1.0 - smoothstep(.0, 16.0, max(depth, .0));
-                float2 normal = sign(p - box.xy) * outside / max(length(outside), .001);
-                float2 travel = float2(sign(p.x - box.x), 1.0) * radial / max(length(radial), .001);
-                float2 bend = normal * edge + travel * crest;
-                float2 drift = (unit - .5) * (1.6 + wake * 3.0);
-                float2 uv = p - dp * (drift + bend * 9.0 + travel * wake * 1.7);
-                float3 rgb = screenSample(uv);
-                float shine = max(crest, edge);
-                if (shine > .01) {
-                    float2 split = bend * dp * 3.2;
-                    rgb.r = screenSample(uv - split).r;
-                    rgb.b = screenSample(uv + split).b;
-                }
-                float line = 1.0 - smoothstep(0.0, 1.3, abs(delta));
-                float glint = .045 * shine + .11 * line + .06 * edge;
-                float alpha = min(.98, .155 + .16 * wake + .68 * shine);
+                float r = lens.x;
+                float x = max(0.0, abs(p.x - box.x) - box.z + r);
+                float y = sqrt(max(0.0, r * r - x * x));
+                float depth = (front - r + y - p.y) / dp;
+                if (depth < 0.0 || depth >= 24.0) return half4(0.0);
+                float2 n = float2(sign(p.x - box.x) * x, y) / max(r, .001);
+                float bevel = 1.0 - smoothstep(.0, 18.0, depth);
+                float2 uv = p - n * (dp * 8.5 * bevel);
+                float2 spread = float2(dp * (.65 + 1.6 * bevel), 0.0);
+                float3 rgb = .44 * screenSample(uv) + .14 * (
+                    screenSample(uv + spread) + screenSample(uv - spread) +
+                    screenSample(uv + spread.yx) + screenSample(uv - spread.yx));
+                float rim = 1.0 - smoothstep(.0, 1.35, depth);
+                float glint = rim * (.21 + .18 * abs(dot(n, float2(-.53,.848)))) + .045 * bevel;
+                float alpha = .91 * (1.0 - smoothstep(.0, 24.0, depth));
                 return half4(clamp(rgb + glint, 0.0, 1.0) * alpha, alpha);
             }
 

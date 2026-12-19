@@ -1,9 +1,10 @@
 package com.coloros16.liquidglass.ui.aod
 
+import com.coloros16.liquidglass.engine.AodSketch
+
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
@@ -190,7 +191,7 @@ class AodStyleSheet(
         recentConfigs.forEach { config ->
             val style = AodStyleCatalog.find(config.styleId)
             inner.addView(
-                card(style, config.name, config.id == selectedConfigId) {
+                card(style, config.name, config.id == selectedConfigId, config.sketch) {
                     onPickConfig(config)
                     dialog?.dismiss()
                 },
@@ -225,7 +226,7 @@ class AodStyleSheet(
         addView(inner)
     }
 
-    private fun card(style: AodStyle, label: String, selected: Boolean, onClick: () -> Unit): View {
+    private fun card(style: AodStyle, label: String, selected: Boolean, sketch: String = "", onClick: () -> Unit): View {
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dpi(6f), dpi(6f), dpi(6f), dpi(6f))
@@ -238,7 +239,10 @@ class AodStyleSheet(
             setOnClickListener { onClick() }
         }
         card.addView(
-            AodStyleThumbView(context).apply { this.style = style },
+            AodStyleThumbView(context).apply {
+                this.style = style
+                if (style.id == AodStyleCatalog.ID_HANDPAINT) drawing = AodSketch.decode(sketch)
+            },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dpi(100f)),
         )
         card.addView(
@@ -283,6 +287,12 @@ class AodStyleThumbView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     var style: AodStyle = AodStyleCatalog.find(null)
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    internal var drawing: List<AodSketch.Stroke> = emptyList()
         set(value) {
             field = value
             invalidate()
@@ -412,18 +422,30 @@ class AodStyleThumbView @JvmOverloads constructor(
                 radial(canvas, w / 2f, h * 0.58f, w * 0.32f, 0x8CC4B4E0.toInt(), 0x00C4B4E0)
             }
             AodStyleCatalog.ID_HANDPAINT -> {
-                stroke.color = 0x73E8D8B0
-                stroke.pathEffect = DashPathEffect(floatArrayOf(dp(5f), dp(4f)), 0f)
-                canvas.drawRoundRect(
-                    r(w / 2f - dp(27f), h / 2f - dp(30f), w / 2f + dp(27f), h / 2f + dp(30f)),
-                    dp(14f), dp(14f), stroke,
-                )
-                stroke.pathEffect = null
-                fill.color = 0xD1FFFFFF.toInt()
-                canvas.drawRoundRect(
-                    r(w / 2f - dp(13f), h * 0.46f, w / 2f + dp(13f), h * 0.46f + dp(3f)),
-                    dp(2f), dp(2f), fill,
-                )
+                canvas.drawColor(0xFF000000.toInt())
+                val snapshot = canvas.save()
+                val scale = minOf(w, h) * .84f / AodSketch.SIDE
+                canvas.translate((w - scale * AodSketch.SIDE) / 2f, (h - scale * AodSketch.SIDE) / 2f)
+                canvas.scale(scale, scale)
+                stroke.strokeCap = Paint.Cap.ROUND
+                stroke.strokeJoin = Paint.Join.ROUND
+                if (drawing.isEmpty()) {
+                    stroke.color = AodSketch.colors[1]
+                    stroke.strokeWidth = 32f
+                    canvas.drawLine(320f, 512f, 704f, 512f, stroke)
+                    canvas.drawLine(512f, 320f, 512f, 704f, stroke)
+                }
+                drawing.forEach { line ->
+                    stroke.color = AodSketch.colors[line.color]
+                    stroke.strokeWidth = AodSketch.widths[line.width].toFloat()
+                    val first = line.points.first()
+                    path.rewind()
+                    path.moveTo(first.x.toFloat(), first.y.toFloat())
+                    line.points.forEach { path.lineTo(it.x.toFloat(), it.y.toFloat()) }
+                    if (line.points.size == 1) canvas.drawPoint(first.x.toFloat(), first.y.toFloat(), stroke)
+                    else canvas.drawPath(path, stroke)
+                }
+                canvas.restoreToCount(snapshot)
             }
             AodStyleCatalog.ID_STARMOON -> {
                 fill.color = 0xD9FFFFFF.toInt()

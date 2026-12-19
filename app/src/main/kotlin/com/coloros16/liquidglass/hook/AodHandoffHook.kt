@@ -134,6 +134,12 @@ object AodHandoffHook {
 
     /** 最近一次由确定来源（完整转场 / 锁屏边沿）记录的真实态；起点名不具判定力时兜底。 */
     @Volatile private var lastRealScene: SceneState? = null
+    @Volatile private var edgeStartAt = 0L
+
+    fun ownsKeyguardSignal(signal: TransitionEdge): Boolean =
+        !instanceGuard.isDone() && SceneStateMapper.suppressDuplicate(
+            currentEdge, signal, SystemClock.uptimeMillis() - edgeStartAt,
+        )
     @Volatile private var lastUuid = "?"
     @Volatile private var lastProgress = Float.NaN
     @Volatile private var lastState = "?"
@@ -351,8 +357,13 @@ object AodHandoffHook {
         if (to != null) lastTo = to
         lastProgress = normalizeProgress(stepValueGetter?.invoke(step) as? Float ?: Float.NaN)
         lastState = stateName
-        val edge = resolveEdge()
+        val previousEdge = currentEdge
+        val now = SystemClock.uptimeMillis()
+        val edge = if (SceneStateMapper.retainOrigin(previousEdge, lastFrom, lastTo, now - edgeStartAt)) {
+            previousEdge
+        } else resolveEdge()
         if (currentEdge != edge) {
+            edgeStartAt = now
             currentEdge = edge
             if (edge != null) {
                 logThrottled("aod-edge-${edge.name}", "edge=$edge from=$lastFrom to=$lastTo src=emit${fallbackTag()}")
@@ -556,6 +567,7 @@ object AodHandoffHook {
             replayDrops.incrementAndGet()
         }
         val edge = resolveEdge()
+        edgeStartAt = SystemClock.uptimeMillis()
         if (currentEdge != edge) {
             currentEdge = edge
             if (edge != null) {

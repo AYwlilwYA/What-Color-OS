@@ -76,8 +76,8 @@ class IosNotificationMotionTest {
         val released = settle.resolve(bottom, false, false, 3100L)
         assertEquals(0f, released.wallpaper, 0f)
         assertTrue(settle.animating)
-        assertEquals(.5f, settle.resolve(bottom, false, false, 3175L).wallpaper, .001f)
-        val full = settle.resolve(bottom, false, false, 3250L)
+        assertEquals(.5f, settle.resolve(bottom, false, false, 3212L).wallpaper, .005f)
+        val full = settle.resolve(bottom, false, false, 3325L)
         assertEquals(1f, full.wallpaper, 0f)
         assertEquals(0f, full.glass, 0f)
         assertTrue(full.interactive)
@@ -95,16 +95,44 @@ class IosNotificationMotionTest {
         assertFalse(settle.animating)
     }
 
-    @Test fun reversingTheLastBeatDoesNotFlash() {
+    @Test fun touchingTheClockCannotRestartOpening() {
         val settle = Motion.Settle()
         val end = Motion.frame(1f, 0, 0f, false)
-        val pulling = Motion.frame(.92f, 0, 0f, false)
+        val drag = Motion.Drag()
         settle.resolve(end, false, false, 0L)
-        val interrupted = settle.resolve(pulling, true, false, 75L)
-        assertEquals(.5f, interrupted.wallpaper, .001f)
-        assertEquals(.25f, settle.resolve(pulling, true, false, 120L).wallpaper, .001f)
-        assertEquals(0f, settle.resolve(pulling, true, false, 165L).wallpaper, 0f)
-        assertFalse(settle.animating)
+        val touch = Motion.frame(.94f, 0, 0f, false)
+        assertTrue(settle.landed)
+        assertTrue(settle.resolve(touch, true, false, 120L).wallpaper > .5f)
+        for (i in 0..30) {
+            val held = drag.follow(touch, .1f + i * .01f, true, 300L + i, settle.landed)
+            val frame = settle.resolve(held, true, false, 300L + i)
+            assertEquals(-.06f, frame.offset, .001f)
+            assertEquals(1f, frame.wallpaper, 0f)
+            assertEquals(0f, frame.glass, 0f)
+        }
+        assertTrue(settle.resolve(end, false, false, 380L).interactive)
+    }
+
+    @Test fun wallpaperFadesContinuouslyAndReversesAtTheSamePosition() {
+        val settle = Motion.Settle()
+        val end = Motion.frame(1f, 0, 0f, false)
+        val fade = (0L..240L step 8).map { settle.resolve(end, false, false, it).wallpaper }
+        assertTrue(fade.zipWithNext().all { (a, b) -> b >= a && b - a < .06f })
+        fun at(i: Int) = settle.resolve(Motion.frame(i / 100f, 0, 0f, false), true, false, 300).wallpaper
+        val values = (1..100).map(::at)
+        assertTrue(values.zipWithNext().all { (a, b) -> b >= a && b - a < .03f })
+        assertEquals(values.reversed(), (100 downTo 1).map(::at))
+        assertEquals(0f, at(20), 0f)
+        assertEquals(1f, at(94), 0f)
+        settle.resolve(Motion.frame(0f, 0, 0f, false), false, true, 500L)
+        assertFalse(settle.landed)
+    }
+
+    @Test fun underlayIsOnlyUsedDuringTheFade() {
+        assertEquals(0f, Motion.underlay(0f), 0f)
+        assertEquals(1f, Motion.underlay(.5f), 0f)
+        assertEquals(0f, Motion.underlay(1f), 0f)
+        assertTrue((0..100).all { Motion.underlay(it / 100f) in 0f..1f })
     }
 
     @Test fun reservesSeparateRowsForControlsAndMedia() {

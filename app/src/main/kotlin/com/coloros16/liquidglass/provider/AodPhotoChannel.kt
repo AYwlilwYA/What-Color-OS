@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import com.coloros16.liquidglass.engine.AodWallpaperImages
 import com.coloros16.liquidglass.log.Lg
 import java.io.File
 import java.io.FileOutputStream
@@ -35,7 +36,8 @@ object AodPhotoChannel {
 
     /** 槽位白名单（写入与 provider 出图共用，杜绝任意路径）。 */
     fun slotOf(raw: String?): String? = when (raw) {
-        SLOT_STYLE, SLOT_FRAME -> raw
+        SLOT_STYLE, SLOT_FRAME, AodWallpaperImages.LOCK, AodWallpaperImages.HOME,
+        AodWallpaperImages.INITIAL_LOCK, AodWallpaperImages.INITIAL_HOME -> raw
         else -> null
     }
 
@@ -57,6 +59,30 @@ object AodPhotoChannel {
     fun dir(context: Context): File = File(context.filesDir, DIR)
 
     fun fileFor(context: Context, slot: String): File = File(dir(context), "$slot.jpg")
+
+    // 后台写入分面壁纸，完成后用带版本号的只读地址通知系统进程。
+    @Synchronized
+    internal fun saveWallpaper(context: Context, slot: String, bitmap: Bitmap): String? {
+        if (slotOf(slot) == null || slot == SLOT_STYLE || slot == SLOT_FRAME) return null
+        val file = fileFor(context, slot)
+        val tmp = File(dir(context), "$slot.tmp")
+        return runCatching {
+            dir(context).mkdirs()
+            val stamp = maxOf(file.lastModified() + 1, System.currentTimeMillis())
+            val edge = maxOf(bitmap.width, bitmap.height)
+            val image = if (edge <= 2560) bitmap else Bitmap.createScaledBitmap(
+                bitmap, (bitmap.width * 2560L / edge).toInt().coerceAtLeast(1),
+                (bitmap.height * 2560L / edge).toInt().coerceAtLeast(1), true,
+            )
+            try {
+                FileOutputStream(tmp).use { check(image.compress(Bitmap.CompressFormat.JPEG, 95, it)) }
+                check(tmp.renameTo(file))
+                uriString(context.packageName, slot, stamp)
+            } finally {
+                if (image !== bitmap) image.recycle()
+            }
+        }.onFailure { Lg.w(TAG, "wallpaper save failed slot=$slot ${it.javaClass.simpleName}") }.getOrNull()
+    }
 
     /**
      * 把用户选的照片采样压缩落盘，返回给 hook 读的 content URI；失败返回 null。

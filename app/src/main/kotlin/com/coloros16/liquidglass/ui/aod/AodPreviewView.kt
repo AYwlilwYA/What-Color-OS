@@ -37,6 +37,7 @@ import com.coloros16.liquidglass.engine.AodDrift
 import com.coloros16.liquidglass.engine.AodMotionWindow
 import com.coloros16.liquidglass.engine.AodSpinGate
 import com.coloros16.liquidglass.engine.BackdropFit
+import com.coloros16.liquidglass.engine.AodWallpaperImages
 import com.coloros16.liquidglass.engine.BrightnessGrid
 import com.coloros16.liquidglass.engine.ClockAnchor
 import com.coloros16.liquidglass.engine.ContentAnchor
@@ -81,6 +82,8 @@ import com.coloros16.liquidglass.engine.SceneSkyMath
 import com.coloros16.liquidglass.engine.ContentWindow
 import com.coloros16.liquidglass.engine.SceneSample
 import com.coloros16.liquidglass.engine.HandPaintGeometry
+import com.coloros16.liquidglass.engine.AodSketch
+import com.coloros16.liquidglass.engine.GalaxyLight
 import com.coloros16.liquidglass.engine.HandPaintSource
 import com.coloros16.liquidglass.engine.HandPaintTimeline
 import com.coloros16.liquidglass.engine.Scene3DKind
@@ -678,6 +681,7 @@ class AodPreviewView @JvmOverloads constructor(
     private val src = Rect()
     private var wallpaper: Bitmap? = null
     private var homeWallpaper: Bitmap? = null
+    private var wallpaperImages = AodWallpaperImages()
     private var sceneSky: Bitmap? = null
     private var sceneSkyLoading = false
     private var uiScale = 1f
@@ -907,7 +911,22 @@ class AodPreviewView @JvmOverloads constructor(
         com.coloros16.liquidglass.hook.DesktopClockAnchorBridge.anchorOrNull()
             ?: ClockAnchorMapper.HOME_PREVIEW_DEMO
 
-    /** 手绘样式切换：换款清渲染器与轨迹，非手绘款释放离屏画布。 */
+    private var sketchValue = ""
+    private var sketchSilks: List<com.coloros16.liquidglass.engine.HandPaintSilk>? = null
+
+    fun setSketch(value: String) {
+        if (value == sketchValue) return
+        sketchValue = value
+        sketchSilks = AodSketch.decode(value).takeIf { it.isNotEmpty() }?.let(AodSketch::silks)
+        handPaintPlay.reset()
+        handPaintRenderer?.close()
+        handPaintRenderer = null
+        handPaintSide = -1
+        handPaintRequested = -1
+        if (style.id == AodStyleCatalog.ID_HANDPAINT) syncHandPaintStyle(style.id)
+        invalidate()
+    }
+
     private fun syncHandPaintStyle(styleId: String) {
         val style = AodSceneCatalog.handPaintOf(styleId)
         if (style <= 0) {
@@ -923,7 +942,7 @@ class AodPreviewView @JvmOverloads constructor(
         handPaintRequested = style
         handPaintSilks = null
         handPaintPlay.reset()
-        requestHandPaint(style)
+        if (sketchSilks == null) requestHandPaint(style)
     }
 
     /** 轨迹后台单飞解析：设备原件不随包分发，就绪后重绘。 */
@@ -940,7 +959,7 @@ class AodPreviewView @JvmOverloads constructor(
             post {
                 handPaintLoading = false
                 if (handPaintRequested != style) return@post
-                handPaintSilks = silks
+                handPaintSilks = silks?.takeIf { it.isNotEmpty() } ?: AodSketch.sample
                 if (silks == null) {
                     Lg.w(TAG, "handpaint unavailable style=$style 设备无轨迹")
                 } else {
@@ -1034,7 +1053,10 @@ class AodPreviewView @JvmOverloads constructor(
     fun setWallpaper(bitmap: Bitmap?) = setWallpapers(bitmap, bitmap)
 
     /** 锁屏侧与桌面侧各一张系统壁纸：息屏/锁屏用锁屏壁纸，桌面用桌面壁纸。 */
-    fun setWallpapers(lock: Bitmap?, home: Bitmap?) {
+    fun setWallpapers(lock: Bitmap?, home: Bitmap?) = setWallpapers(lock, home, AodWallpaperImages())
+
+    internal fun setWallpapers(lock: Bitmap?, home: Bitmap?, images: AodWallpaperImages) {
+        wallpaperImages = images
         wallpaper = lock ?: home
         homeWallpaper = home ?: lock
         effectLayerKey = ""
@@ -1061,6 +1083,7 @@ class AodPreviewView @JvmOverloads constructor(
     private var liveWallpaperValue = false
 
     private fun homeIsLiveWallpaper(): Boolean {
+        if (wallpaperImages.home.isNotEmpty()) return false
         val now = SystemClock.uptimeMillis()
         if (now - liveWallpaperCheckedAt < 1000L) return liveWallpaperValue
         liveWallpaperCheckedAt = now
@@ -1130,6 +1153,8 @@ class AodPreviewView @JvmOverloads constructor(
 
     /** 底图优先级走共用策略件，与 hook 侧同口径；三者皆无时兜底用原壁纸。 */
     private fun backdropSource(hasSceneSky: Boolean = true): Bitmap? {
+        val selected = if ((effEdgeNow()?.from ?: scene) == SceneState.HOME) wallpaperImages.home else wallpaperImages.lock
+        if (AodWallpaperImages.custom(selected)) backdropWallpaper()?.let { return it }
         val wallpaperHere = if (useSystemWallpaper) backdropWallpaper() else null
         return when (
             com.coloros16.liquidglass.engine.BackdropSourcePolicy.backdropKind(
@@ -1242,7 +1267,11 @@ class AodPreviewView @JvmOverloads constructor(
     private fun syncLensSource() {
         lensRenderer.setSource(lensSource(), PREVIEW_ASPECT)
         val photo = photoStyle ?: return
-        photoRenderer.setSource(lensSource(), PREVIEW_ASPECT, photo.blur)
+        if (photo.id == 5 && lensSource() == null) {
+            photoRenderer.setSource(PhotoSceneRenderer.emptyGalaxySource, PREVIEW_ASPECT, photo.blur)
+        } else {
+            photoRenderer.setSource(lensSource(), PREVIEW_ASPECT, photo.blur)
+        }
     }
 
     /** 内联编辑委托：布局配置与回调由预览控制器接线。 */
@@ -2099,18 +2128,25 @@ class AodPreviewView @JvmOverloads constructor(
      */
     private fun drawHandPaintScene(canvas: Canvas, w: Float, h: Float, u: Float, spec: AodSceneSpec) {
         val effEdge = if (scrubP >= 0f) scrubEdge else edge
-        val backdrop = backdropSource()
-        logBackdrop("handpaint", backdrop)
-        drawEffectBackdrop(canvas, w, h, backdrop, effEdge, if (scrubP >= 0f) scrubT else t)
+        val shade = AodSketch.shade(layers.aodAlpha)
+        if (shade < 255) {
+            val backdrop = backdropSource()
+            logBackdrop("handpaint", backdrop)
+            drawEffectBackdrop(canvas, w, h, backdrop, effEdge, if (scrubP >= 0f) scrubT else t)
+            fill.style = Paint.Style.FILL
+            fill.shader = null
+            fill.color = alphaColor(0xFF02040A.toInt(), layers.dim)
+            canvas.drawRect(0f, 0f, w, h, fill)
+        }
         fill.style = Paint.Style.FILL
         fill.shader = null
-        fill.color = alphaColor(0xFF02040A.toInt(), layers.dim)
+        fill.color = shade shl 24
         canvas.drawRect(0f, 0f, w, h, fill)
 
         val now = SystemClock.uptimeMillis()
         val playing = effEdge == null && scrubP < 0f && scene == SceneState.AOD
         val style = spec.handPaintStyle
-        val silks = handPaintSilks
+        val silks = sketchSilks ?: handPaintSilks
         val silk = silks?.firstOrNull()
         var handPaintPending = 0
         if (silk == null) {
@@ -2651,6 +2687,7 @@ class AodPreviewView @JvmOverloads constructor(
                 revealPhoto = reveal,
                 centerDx = photoOff.dx,
                 centerDy = photoOff.dy,
+                galaxy = GalaxyLight.weight(photo.id, photoMotion.ratios[SceneState.AOD.ordinal]),
             )
             values[PhotoStyle.SLOT_ROTATION] = savedRotation
         }

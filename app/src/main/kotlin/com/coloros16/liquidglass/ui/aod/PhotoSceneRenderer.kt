@@ -67,10 +67,11 @@ class PhotoSceneRenderer(context: Context) {
         sourceKey = bitmap
         sourceAspect = aspect
         sourceBlur = blurPx
-        val built = runCatching { AodBitmap.cover(bitmap, aspect) }.getOrNull() ?: return
+        val built = if (bitmap === emptyGalaxySource) bitmap
+            else runCatching { AodBitmap.cover(bitmap, aspect) }.getOrNull() ?: return
         cover = built
         coverShader = BitmapShader(built, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        if (blurPx >= 1f) {
+        if (blurPx >= 1f && bitmap !== emptyGalaxySource) {
             soft = runCatching { AodBitmap.blur(built, 1, 12, passes = 3) }.getOrNull()
             heavy = runCatching { AodBitmap.blur(built, 8, 12, passes = 3) }.getOrNull()
         } else {
@@ -103,6 +104,7 @@ class PhotoSceneRenderer(context: Context) {
         revealPhoto: Bitmap? = null,
         centerDx: Float = 0f,
         centerDy: Float = 0f,
+        galaxy: Float = 0f,
     ) {
         if (width <= 0f || height <= 0f) return
         val shader = program ?: return
@@ -123,6 +125,7 @@ class PhotoSceneRenderer(context: Context) {
             shader.setInputBuffer("uContentHeavy", heavyShader ?: content)
             shader.setInputBuffer("uReveal", revealSh ?: content)
             shader.setFloatUniform("uPhotoAlpha", photoAlpha)
+            shader.setFloatUniform("uGalaxy", galaxy)
             shader.setFloatUniform("uSize", width, height)
             shader.setFloatUniform(
                 "uRevealSize",
@@ -216,8 +219,11 @@ class PhotoSceneRenderer(context: Context) {
         return frameShader
     }
 
-    private companion object {
-        const val SHADER = """
+    companion object {
+        internal val emptyGalaxySource: Bitmap by lazy {
+            Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply { eraseColor(0xFF000000.toInt()) }
+        }
+        private const val SHADER = """
 uniform shader uFrame;
 uniform shader uContent;
 uniform shader uContentSoft;
@@ -225,6 +231,7 @@ uniform shader uContentHeavy;
 uniform shader uPairPhoto;
 uniform shader uReveal;
 uniform float uPhotoAlpha;
+uniform float uGalaxy;
 uniform vec2 uSize;
 uniform vec2 uRevealSize;
 uniform float uSide;
@@ -289,6 +296,11 @@ vec4 main(vec2 coord) {
         if (mask.r > 0.0) {
             rearColor = uPairPhoto.eval(rearUv(local) * uPairSize).rgb;
         }
+    }
+    if (uGalaxy > 0.0) {
+        vec3 starlight = mix(uAccent, vec3(1.0), smoothstep(0.2, 0.95, mask.g));
+        content = mix(content, max(content, starlight * 0.86), uGalaxy);
+        mask.g = mix(mask.g, sqrt(clamp(mask.g, 0.0, 1.0)), uGalaxy);
     }
     vec3 color = vec3(0.0);
     color = mix(color, rearColor, clamp(mask.r, 0.0, 1.0));

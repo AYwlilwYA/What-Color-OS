@@ -44,6 +44,15 @@ class GlassFirstFrameTest {
     }
 
     @Test
+    fun notificationFirstAndCachedFramesUseTheSameWallpaperMapping() {
+        val source = File("src/main/kotlin/com/coloros16/liquidglass/hook/BlurDrawHook.kt").readText()
+        assertTrue(source.contains("if (notification) notificationBackdrop(screenRegionMap[id]) else null"))
+        assertTrue(source.contains("val liveSnapshot = notificationBackdrop(entry) ?: screenSnapshot"))
+        assertTrue(source.contains("resolveLiveSrcRect(entry, bounds, cg, liveSnapshot)"))
+        assertTrue(source.contains("val currentBitmap = liveSnapshot?.bitmap"))
+    }
+
+    @Test
     fun notificationBuildUsesUncroppedCoordinatesBeforeClamp() {
         val source = File("src/main/kotlin/com/coloros16/liquidglass/hook/BlurDrawHook.kt").readText()
         assertTrue(source.contains("if (bounds == null || !bounds.isEmpty) return bounds"))

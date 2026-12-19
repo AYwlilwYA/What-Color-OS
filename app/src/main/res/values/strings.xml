@@ -519,6 +519,8 @@
     <string name="settings_gallery_glass_desc">视图背景模糊接管成液态玻璃</string>
     <string name="settings_calculator_glass">计算器</string>
     <string name="settings_calculator_glass_desc">对话框与弹出菜单背景接管</string>
+    <string name="settings_right_back_sidebar">右边缘停留打开侧边栏</string>
+    <string name="settings_right_back_sidebar_desc">从屏幕右边缘向内滑，返回箭头出现后停留 2 秒，显示当前应用和最近任务。</string>
     <string name="settings_smart_sidebar_glass">智能侧边栏</string>
     <string name="settings_smart_sidebar_glass_desc">面板与卡片背景接管</string>
     <string name="settings_calendar_glass">日历</string>
@@ -1434,4 +1436,6 @@
     <string name="mount_title">管理系统挂载</string>
     <string name="mount_enable">启用挂载</string>
     <string name="mount_disable">停用挂载</string>
+    <string name="ios_notification_center">启用 iOS 下滑通知中心</string>
+    <string name="ios_notification_center_desc">解锁后从顶部下拉，显示锁屏样式的通知中心。收起后返回原应用。</string>
 </resources>

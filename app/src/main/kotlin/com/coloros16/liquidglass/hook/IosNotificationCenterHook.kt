@@ -1,0 +1,216 @@
+package com.coloros16.liquidglass.hook
+
+import android.app.KeyguardManager
+import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.engine.IosNotificationMotion
+import com.coloros16.liquidglass.log.Lg
+import io.github.libxposed.api.XposedInterface
+import java.lang.ref.WeakReference
+import java.lang.reflect.Method
+
+object IosNotificationCenterHook {
+    internal const val TAG = "LgIosShade"
+    private val main = Handler(Looper.getMainLooper())
+    private val handles = mutableListOf<() -> Unit>()
+    private var settings: SharedPreferences? = null
+    private var listener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    private var refreshNow: (() -> Unit)? = null
+    @Volatile private var scene: IosShadeScene? = null
+    private var separateQs = 0f
+
+    // 只共享已在完全展开的通知面板画出的壁纸。
+    fun notificationWallpaper(): Bitmap? = scene?.wallpaper?.takeUnless { it.isRecycled }
+
+    private var qs = 0f
+    private var active = false
+    private var controller = WeakReference<Any>(null)
+    private var render: ((Any) -> Unit)? = null
+
+    fun install(api: XposedInterface, classLoader: ClassLoader) {
+        if (listener != null) return
+        val prefs = Prefs.read(api)
+        fun refresh() {
+            if (settings !== prefs) return
+            val enabled = runCatching {
+                val current = Prefs.read(api)
+                val master = current.getBoolean(Prefs.KEY_MASTER, false)
+                val shade = current.getBoolean(Prefs.KEY_IOS_NOTIFICATION_CENTER, false)
+                Lg.i(TAG, "switch master=$master shade=$shade")
+                master && shade
+            }.getOrElse {
+                Lg.w(TAG, "switch unavailable ${it.javaClass.simpleName}")
+                false
+            }
+            if (!enabled) {
+                unmount()
+                return
+            }
+            if (!active) runCatching { mount(api, classLoader) }.onFailure {
+                unmount()
+                Lg.e(TAG, "mount failed ${it.javaClass.simpleName}: ${it.message}", it)
+            }
+        }
+        val watcher = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == Prefs.KEY_MASTER || key == Prefs.KEY_IOS_NOTIFICATION_CENTER)
+                main.post { refresh() }
+        }
+        settings = prefs
+        refreshNow = ::refresh
+        listener = watcher
+        runCatching { prefs.registerOnSharedPreferenceChangeListener(watcher) }.onFailure {
+            Lg.w(TAG, "listener unavailable ${it.javaClass.simpleName}")
+        }
+        main.post { refresh() }
+    }
+
+    // 设置页写入完成后由系统侧观察者在主线程触发。
+    fun refreshSettings() {
+        refreshNow?.invoke()
+    }
+
+    fun shutdownForHotReload() {
+        refreshNow = null
+        listener?.let { runCatching { settings?.unregisterOnSharedPreferenceChangeListener(it) } }
+        listener = null
+        settings = null
+        if (Looper.myLooper() == Looper.getMainLooper()) unmount() else main.post { unmount() }
+    }
+
+    private fun unmount() {
+        active = false
+        release()
+        controller.clear()
+        render = null
+        qs = 0f
+        separateQs = 0f
+        handles.forEach { runCatching { it() } }
+        handles.clear()
+    }
+
+    private fun release() {
+        val last = scene ?: return
+        scene = null
+        last.close()
+        Lg.i(TAG, "released")
+    }
+
+    private fun mount(api: XposedInterface, loader: ClassLoader) {
+        fun type(name: String) = Class.forName("com.android.systemui.$name", false, loader)
+        fun after(method: Method, run: (Any, Any?) -> Unit) {
+            val hook = api.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    val owner = chain.thisObject
+                    if (active && owner != null && Looper.myLooper() == Looper.getMainLooper()) {
+                        try {
+                            run(owner, chain.getArg(0))
+                        } catch (failure: Throwable) {
+                            active = false
+                            main.post { unmount() }
+                            Lg.e(TAG, "restoring shade ${failure.javaClass.simpleName}: ${failure.message}", failure)
+                        }
+                    }
+                    result
+                }
+            handles.add { hook.unhook() }
+        }
+        val panel = type("shade.NotificationPanelViewController")
+        val view = panel.getDeclaredField("mView").apply { isAccessible = true }
+        val state = panel.getDeclaredField("mBarState").apply { isAccessible = true }
+        val fraction = panel.getDeclaredField("mExpandedFraction").apply { isAccessible = true }
+        val split = runCatching { panel.getDeclaredField("mSplitShadeEnabled").apply { isAccessible = true } }.getOrNull()
+        val quick = runCatching { panel.getDeclaredField("mQsController").apply { isAccessible = true } }.getOrNull()
+        val expanded = runCatching { quick?.type?.getMethod("getExpanded") }.getOrNull()
+        val height = runCatching {
+            panel.getDeclaredMethod("setExpandedHeightInternal", java.lang.Float.TYPE, java.lang.Boolean::class.java)
+        }.recoverCatching {
+            panel.getDeclaredMethod("setExpandedHeightInternal", java.lang.Float.TYPE)
+        }.getOrElse {
+            panel.getDeclaredMethod("setExpandedHeightInternal", java.lang.Float.TYPE, java.lang.Boolean.TYPE)
+        }
+        val scroller = runCatching {
+            panel.getDeclaredField("mNotificationStackScrollLayoutController").apply { isAccessible = true }
+        }.getOrNull()
+        val stackView = runCatching { scroller?.type?.getDeclaredField("mView")?.apply { isAccessible = true } }.getOrNull()
+        var lastBlock = ""
+        fun blocked(reason: String) {
+            if (reason != lastBlock) Lg.i(TAG, "blocked $reason")
+            lastBlock = reason
+            release()
+        }
+        render = render@{ owner ->
+            val value = fraction.getFloat(owner)
+            val host = view.get(owner) as? FrameLayout
+            val barState = state.getInt(owner)
+            val splitEnabled = split?.getBoolean(owner) == true
+            val qsExpanded = quick?.get(owner)?.let { expanded?.invoke(it) } == true
+            val frame = IosNotificationMotion.frame(value, barState, maxOf(qs, separateQs), splitEnabled || qsExpanded)
+            if (!frame.visible || host == null || !host.isAttachedToWindow || host.width >= host.height) {
+                if (value <= 0.001f) {
+                    lastBlock = ""
+                    release()
+                } else blocked(when {
+                    barState != 0 -> "bar=$barState"
+                    splitEnabled -> "split"
+                    qsExpanded -> "qs-expanded"
+                    maxOf(qs, separateQs) > 0.001f -> "qs-moving"
+                    host == null || !host.isAttachedToWindow -> "host"
+                    else -> "size=${host.width}x${host.height}"
+                })
+                return@render
+            }
+            if (scene?.host !== host || scene?.closed == true) {
+                release()
+                if (host.context.getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+                    return@render blocked("keyguard")
+                val stack = scroller?.get(owner)?.let { stackView?.get(it) as? ViewGroup }
+                    ?: host.resources.getIdentifier("notification_stack_scroller", "id", "com.android.systemui")
+                        .takeIf { it != 0 }?.let { host.findViewById<ViewGroup>(it) }
+                if (stack == null) return@render blocked("stack")
+                lastBlock = ""
+                val created = IosShadeScene(host, stack, api)
+                scene = created
+                created.open()
+                Lg.i(TAG, "opened ${host.width}x${host.height} stack=${stack.width}x${stack.height}")
+            }
+            scene?.applyFrame(frame)
+        }
+        val bar = type("statusbar.StatusBarStateControllerImpl")
+        val current = bar.getMethod("getState")
+        after(bar.getDeclaredMethod("setState", java.lang.Integer.TYPE, java.lang.Boolean.TYPE)) { owner, _ ->
+            if (current.invoke(owner) != 0) {
+                controller.clear()
+                release()
+            }
+        }
+        val keyguard = type("statusbar.phone.StatusBarKeyguardViewManager")
+        after(keyguard.getDeclaredMethod("setQsExpansion", java.lang.Float.TYPE)) { _, arg ->
+            val wasOpen = qs > 0.001f
+            qs = (arg as? Float)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+            if (qs > 0.001f) release()
+            else if (wasOpen) controller.get()?.let { render?.invoke(it) }
+        }
+        // 分离式控制中心单独发送展开进度。
+        runCatching {
+            val separate = Class.forName("com.oplus.systemui.plugins.qs.animator.QSPanelExpandFraction", false, loader)
+            after(separate.getDeclaredMethod("setRawFraction", java.lang.Float.TYPE)) { _, arg ->
+                val wasOpen = separateQs > 0.001f
+                separateQs = (arg as? Float)?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+                if (separateQs > 0.001f) release()
+                else if (wasOpen) controller.get()?.let { render?.invoke(it) }
+            }
+        }.onFailure { Lg.i(TAG, "separate controls unavailable ${it.javaClass.simpleName}") }
+        after(height) { owner, _ ->
+            if (controller.get() !== owner) controller = WeakReference(owner)
+            render?.invoke(owner)
+        }
+        active = true
+        Lg.i(TAG, "mounted heightArgs=${height.parameterCount}")
+    }
+}

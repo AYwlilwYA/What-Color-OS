@@ -31,6 +31,10 @@ object Prefs {
     // ---------- 总开关 ----------
     /** 模块总开关，默认关闭（false = 模块完全不生效） */
     const val KEY_MASTER = "master_enabled"
+    const val KEY_RIGHT_BACK_SIDEBAR = "right_back_sidebar_enabled"
+    const val SYSTEM_UI_FEATURES_URI = "content://com.coloros16.liquidglass.sfbridge/ui-features"
+    const val KEY_IOS_NOTIFICATION_CENTER = "ios_notification_center_enabled"
+    const val DEFAULT_IOS_NOTIFICATION_CENTER = false
     const val KEY_LIST_FOLD_ENABLE = "list_fold_enable"
     const val KEY_ICON_ORBIT_ENABLE = "icon_orbit_enable"
     const val KEY_ICON_GRAVITY_ENABLE = "icon_gravity_enable"

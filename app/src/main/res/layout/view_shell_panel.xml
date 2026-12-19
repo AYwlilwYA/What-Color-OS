@@ -34,6 +34,25 @@
                 android:padding="16dp">
 
                 <com.coloros16.liquidglass.ui.LgSwitch
+                    android:id="@+id/switchIosNotificationCenter"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/ios_notification_center"
+                    android:thumb="@drawable/lg_sw_thumb"
+                    android:track="@drawable/lg_sw_track"
+                    android:textSize="15sp"
+                    android:textColor="@color/lg_ink_100"
+                    android:minHeight="48dp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="14dp"
+                    android:text="@string/ios_notification_center_desc"
+                    android:textAppearance="?attr/textAppearanceBodySmall"
+                    android:textColor="?android:attr/textColorSecondary" />
+
+                <com.coloros16.liquidglass.ui.LgSwitch
                     android:id="@+id/switchNotificationDissolve"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

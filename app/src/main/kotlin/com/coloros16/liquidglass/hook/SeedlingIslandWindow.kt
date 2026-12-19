@@ -192,7 +192,7 @@ object SeedlingIslandWindow {
         override fun run() {
             tickScheduled = false
             val v = islandView ?: return
-            if (!attached || v.bodyAlpha <= 0.01f) return
+            if (!attached || !isIslandVisible()) return
             val act = activity ?: return
             if (needsSlowTick(act)) {
                 v.invalidate()
@@ -226,8 +226,7 @@ object SeedlingIslandWindow {
     /** 仅在可见且处于走时态时排一次 250ms 刷新。 */
     private fun scheduleTickIfNeeded() {
         val act = activity ?: return
-        val v = islandView ?: return
-        if (!attached || v.bodyAlpha <= 0.01f) return
+        if (!attached || !isIslandVisible()) return
         if (!tickScheduled && needsSlowTick(act)) {
             tickScheduled = true
             mainHandler.postDelayed(tickRunnable, TICK_INTERVAL_MS)
@@ -1058,11 +1057,18 @@ object SeedlingIslandWindow {
     fun isIslandVisible(): Boolean {
         val v = islandView ?: return false
         return try {
-            v.isAttachedToWindow && v.visibility == View.VISIBLE && v.width > 0 && v.bodyAlpha > 0.01f && !recallOnlyMode
+            v.isAttachedToWindow && v.isShown && v.windowVisibility == View.VISIBLE &&
+                v.width > 0 && v.height > 0 && v.alpha > 0.01f && v.bodyAlpha > 0.01f && !recallOnlyMode
         } catch (_: Throwable) {
             false
         }
     }
+
+    // 旧窗口未被回收时也识别为岛宿主。
+    internal fun isIslandHost(view: View): Boolean = view is IslandView
+
+    // 只让当前可见且启用玻璃的岛消费背景。
+    internal fun consumesBackground(): Boolean = isIslandVisible() && SeedlingTakeoverHook.takeoverGlassEnabled()
 
     /** 返回岛本体、副岛及竖排副卡的屏幕区域并集。 */
     fun captureBoundsScreen(): RectF? {
@@ -1932,7 +1938,8 @@ object SeedlingIslandWindow {
                 }
 
                 drawSatellites(canvas, left, top, w.toFloat(), h.toFloat(), glassOn)
-                BlurDrawHook.startIslandRegionCapture()
+                if (glassOn) BlurDrawHook.startIslandRegionCapture()
+                scheduleTickIfNeeded()
                 logThrottled(
                     "island-view-draw",
                     "seedling-island: draw w=$w h=$h morph=$morphU left=${left.toInt()} top=${top.toInt()} act=${act?.id} sats=${satelliteRects.size} opStack=$opStackActive",
@@ -2744,14 +2751,14 @@ object SeedlingIslandWindow {
             return true
         }
 
-        override fun onAttachedToWindow() {
-            super.onAttachedToWindow()
-            BlurDrawHook.startIslandRegionCapture()
-        }
-
         override fun onWindowVisibilityChanged(visibility: Int) {
             super.onWindowVisibilityChanged(visibility)
-            if (visibility == VISIBLE) BlurDrawHook.startIslandRegionCapture()
+            if (visibility == VISIBLE) {
+                scheduleTickIfNeeded()
+                BlurDrawHook.startIslandRegionCapture()
+            } else {
+                cancelSlowTick()
+            }
         }
 
         fun lastBodyScreenRect(originX: Int, originY: Int): RectF {

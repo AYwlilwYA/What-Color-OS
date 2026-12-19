@@ -245,8 +245,8 @@ class PanelCaptureGateContractTest {
         val resolve = body(hook(), "resolveRenderSource")
         assertTrue(
             "拒绝后走整屏快照请求",
-            resolve.contains("val regionSnap = regionRenderSourceSnapshot(id, screenRegion)") &&
-                resolve.contains("val snap = regionSnap ?: requestScreenSnapshotAsync()"),
+            resolve.contains("val regionSnap = if (wallpaper == null) regionRenderSourceSnapshot(id, screenRegion) else null") &&
+                resolve.contains("val snap = wallpaper ?: regionSnap ?: requestScreenSnapshotAsync()"),
         )
     }
 
@@ -300,11 +300,13 @@ class PanelCaptureGateContractTest {
         val src = body(hook(), "resolveRenderSource")
         assertTrue(
             "区域命中与整屏回退分开取",
-            src.contains("val regionSnap = regionRenderSourceSnapshot(id, screenRegion)"),
+            src.contains("val regionSnap = if (wallpaper == null) regionRenderSourceSnapshot(id, screenRegion) else null"),
         )
         assertTrue(
             "来源由区域命中判定",
-            src.contains("val sourceKind = if (regionSnap != null) \"region\" else \"full\""),
+            src.contains("wallpaper != null -> \"shade-wallpaper\"") &&
+                src.contains("regionSnap != null -> \"region\"") &&
+                src.contains("else -> \"full\""),
         )
         assertTrue("三条出口都带真实来源", Regex("""sourceKind = sourceKind""").findAll(src).count() >= 3)
         assertTrue("来源翻转有独立日志", hook().contains("resolve: srcKind="))

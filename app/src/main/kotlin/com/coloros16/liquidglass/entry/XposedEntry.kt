@@ -115,6 +115,9 @@ class XposedEntry : XposedModule() {
         // 注意：HotReloadingParam **不**继承 ModuleLoadedParam，只暴露 extras/savedState，拿不到 processName
         Lg.i(TAG, "hot-reload: approving (old-class callback)")
         try {
+            com.coloros16.liquidglass.hook.SystemUiFeatureObserver.shutdown()
+            com.coloros16.liquidglass.hook.RightBackSidebarHook.shutdownForHotReload()
+            com.coloros16.liquidglass.hook.IosNotificationCenterHook.shutdownForHotReload()
             BlurDrawHook.shutdownForHotReload()
         } catch (t: Throwable) {
             Lg.w(TAG, "hot-reload: shutdown step failed", t)
@@ -373,6 +376,9 @@ class XposedEntry : XposedModule() {
         // Hook A（BlurService 端原图注入）已随 [2026-08-13 用户决定] 全移除——系统模糊管线原样，
         // 玻璃源 = SystemUI 端每元素背景源（BlurDrawHook 内 captureDisplay）。
         installStep("BlurDrawHook") { BlurDrawHook.install(this, classLoader) }
+        installStep("IosNotificationCenter") { com.coloros16.liquidglass.hook.IosNotificationCenterHook.install(this, classLoader) }
+        installStep("RightBackSidebar") { com.coloros16.liquidglass.hook.RightBackSidebarHook.install(this, classLoader) }
+        installStep("SystemUiFeatures") { com.coloros16.liquidglass.hook.SystemUiFeatureObserver.install() }
         // 锁屏玻璃（时钟/卡片/圆钮）：PR #3 DreamGlass 方案，RenderEffect 合成期挂载
         installStep("KeyguardGlassHook") { KeyguardGlassHook.install(this, classLoader) }
         // [spec/81 2026-09-17 停用] 锁屏时钟玻璃化：真机品红二分实证 `View.draw` hook 未命中

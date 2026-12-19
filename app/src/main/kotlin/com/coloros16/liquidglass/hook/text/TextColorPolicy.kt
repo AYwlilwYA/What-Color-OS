@@ -115,6 +115,27 @@ object TextColorPolicy {
         val l = screenX - w / 2
         val t = screenY - h / 2
         if (panelText) {
+            val wallpaper = com.coloros16.liquidglass.hook.IosNotificationCenterHook.notificationWallpaper()
+            if (wallpaper != null && wallpaper.config != android.graphics.Bitmap.Config.HARDWARE) {
+                val root = textView.rootView
+                val rw = root.width
+                val rh = root.height
+                if (rw > 0 && rh > rw && screenX in 0 until rw && screenY in 0 until rh) {
+                    val scale = maxOf(rw.toFloat() / wallpaper.width, rh.toFloat() / wallpaper.height)
+                    val luma = runCatching {
+                        var sum = 0
+                        // 在文字框内取九点，按下拉壁纸的压暗比例估算亮度。
+                        for (j in -1..1) for (i in -1..1) {
+                            val x = (wallpaper.width * .5f + (screenX + i * w / 3f - rw * .5f) / scale).toInt()
+                            val y = (wallpaper.height * .5f + (screenY + j * h / 3f - rh * .5f) / scale).toInt()
+                            val c = wallpaper.getPixel(x.coerceIn(0, wallpaper.width - 1), y.coerceIn(0, wallpaper.height - 1))
+                            sum += (c shr 16 and 255) * 77 + (c shr 8 and 255) * 150 + (c and 255) * 29
+                        }
+                        sum * 215 / (9 * 256 * 255)
+                    }.getOrNull()
+                    if (luma != null) return luma
+                }
+            }
             val v = BlurDrawHook.visibleBrightnessInRect(l, t, l + w, t + h)
             if (v >= 0) return v
             // 面板刚打开、含 shade 的可见图还没回来：先按面板底下那层内容判。

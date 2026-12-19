@@ -1403,6 +1403,7 @@ class SettingsActivity : AppCompatActivity() {
         bindGlassSwitch(view, R.id.switchQuickSearchGlass, Prefs.KEY_QUICK_SEARCH_GLASS, Prefs.DEFAULT_QUICK_SEARCH_GLASS)
         bindGlassSwitch(view, R.id.switchCalculatorGlass, Prefs.KEY_CALCULATOR_GLASS, Prefs.DEFAULT_CALCULATOR_GLASS)
         bindGlassSwitch(view, R.id.switchSmartSidebarGlass, Prefs.KEY_SMART_SIDEBAR_GLASS, Prefs.DEFAULT_SMART_SIDEBAR_GLASS)
+        bindGlassSwitch(view, R.id.switchRightBackSidebar, Prefs.KEY_RIGHT_BACK_SIDEBAR, false)
         bindGlassSwitch(view, R.id.switchCalendarGlass, Prefs.KEY_CALENDAR_GLASS, Prefs.DEFAULT_CALENDAR_GLASS)
         bindGlassSwitch(view, R.id.switchNoteGlass, Prefs.KEY_NOTE_GLASS, Prefs.DEFAULT_NOTE_GLASS)
         bindGlassSwitch(view, R.id.switchWeatherGlass, Prefs.KEY_WEATHER_GLASS, Prefs.DEFAULT_WEATHER_GLASS)
@@ -3647,6 +3648,7 @@ class SettingsActivity : AppCompatActivity() {
         bindGlassSwitch(view, R.id.switchGalleryGlass, Prefs.KEY_GALLERY_GLASS, Prefs.DEFAULT_GALLERY_GLASS)
         bindGlassSwitch(view, R.id.switchCalculatorGlass, Prefs.KEY_CALCULATOR_GLASS, Prefs.DEFAULT_CALCULATOR_GLASS)
         bindGlassSwitch(view, R.id.switchSmartSidebarGlass, Prefs.KEY_SMART_SIDEBAR_GLASS, Prefs.DEFAULT_SMART_SIDEBAR_GLASS)
+        bindGlassSwitch(view, R.id.switchRightBackSidebar, Prefs.KEY_RIGHT_BACK_SIDEBAR, false)
         bindGlassSwitch(view, R.id.switchAssistantScreenGlass, Prefs.KEY_ASSISTANT_SCREEN_GLASS, Prefs.DEFAULT_ASSISTANT_SCREEN_GLASS)
         bindGlassSwitch(view, R.id.switchQuickSearchGlass, Prefs.KEY_QUICK_SEARCH_GLASS, Prefs.DEFAULT_QUICK_SEARCH_GLASS)
         bindGlassSwitch(view, R.id.switchCalendarGlass, Prefs.KEY_CALENDAR_GLASS, Prefs.DEFAULT_CALENDAR_GLASS)
@@ -4031,6 +4033,10 @@ class SettingsActivity : AppCompatActivity() {
 
     /** 面板效果：通知 / 控制中心 / 音量面板。 */
     private fun bindPanel(view: View) {
+        bindGlassSwitch(
+            view, R.id.switchIosNotificationCenter,
+            Prefs.KEY_IOS_NOTIFICATION_CENTER, Prefs.DEFAULT_IOS_NOTIFICATION_CENTER,
+        )
         bindNotificationDissolve(view)
         bindNotifTiltControls(view)
         bindGlassSwitch(
@@ -6270,6 +6276,11 @@ class SettingsActivity : AppCompatActivity() {
         }
         try {
             write(fw.edit())
+            if (key == Prefs.KEY_IOS_NOTIFICATION_CENTER || key == Prefs.KEY_RIGHT_BACK_SIDEBAR || key == Prefs.KEY_MASTER) {
+                runCatching {
+                    contentResolver.notifyChange(android.net.Uri.parse(Prefs.SYSTEM_UI_FEATURES_URI), null, 0)
+                }.onFailure { Lg.w(TAG, "ui-feature notify failed", it) }
+            }
         } catch (t: Throwable) {
             Lg.w(TAG, "put $key push failed", t)
         }

@@ -11573,7 +11573,7 @@ object BlurDrawHook {
         val host = cardBackgroundActiveHost?.get() ?: return false
         return try {
             // width/height 瞬态 0 不算 gone（实测 gone 后岛仍可见 ⇒ 排除归零自抓屏）；detach/不可见才停
-            host.isAttachedToWindow && host.visibility == View.VISIBLE
+            host.isAttachedToWindow && host.isShown && host.windowVisibility == View.VISIBLE
         } catch (t: Throwable) {
             false
         }
@@ -11586,61 +11586,38 @@ object BlurDrawHook {
      * 本线程零阻塞；pending 去重单通道）。停止：卡片收起/窗口销毁（[isCardBackgroundHostActive] false）
      * → 退出（零后台耗电）；锁屏期间不启动/退出。与 heads-up / simple-banner 持续源独立。
      */
-    /**
-     * 接管态小岛显示期启动区域抓屏 worker（岛 + 副岛 bbox，恒定 30FPS）。
-     * 与展开大卡共用同一 worker 与单通道队列，靠 [transientRegionBBox] 判活跃，岛消失即停。
-     */
+    // 岛和通知共享抓屏调度，区域源未启用时不再生产无人读取的区域快照。
     internal fun startIslandRegionCapture() {
-        if (CapturePolicy.captureMode() == Prefs.BG_CAPTURE_MODE_STATIC) {
-            logThrottled("island-region-skip", Log.INFO) { "seedling-island: region capture skip static-mode" }
-            return
-        }
-        if (islandRegionCaptureRunning) return
-        if (isKeyguardLockedNow()) {
-            logThrottled("island-region-skip", Log.INFO) { "seedling-island: region capture skip keyguard" }
-            return
-        }
-        islandRegionCaptureRunning = true
-        Lg.i(TAG, "seedling-island: region capture start hz=30 visible=${SeedlingIslandWindow.isIslandVisible()}")
-        Thread {
-            var idleTicks = 0
-            try {
-                while (!isKeyguardLockedNow()) {
-                    val bounds = SeedlingIslandWindow.captureBoundsScreen()
-                    if (bounds == null) {
-                        // 首帧布局前 width=0 属正常，给若干拍宽限；持续不可见才停
-                        if (++idleTicks > ISLAND_CAPTURE_IDLE_TICKS) break
-                    } else {
-                        idleTicks = 0
-                        markContentChanged()
-                        triggerRegionCapture()
-                        logThrottledOpt("island-region-capture", Log.INFO) {
-                            transientRegionBBox()?.let { "seedling-island: region tick bbox=${it.toShortString()} island=${bounds.toShortString()}" }
-                        }
-                    }
-                    try {
-                        Thread.sleep(CapturePolicy.transientCaptureIntervalMs())
-                    } catch (ignored: InterruptedException) {
-                    }
-                }
-            } finally {
-                islandRegionCaptureRunning = false
-                Lg.i(TAG, "seedling-island: region capture stopped idleTicks=$idleTicks")
-            }
-        }.start()
+        if (!periodicCapturePosted && SeedlingIslandWindow.consumesBackground()) kickPeriodicCapture()
     }
 
-    @Volatile
-    private var islandRegionCaptureRunning = false
+    private fun islandNeedsCapture(): Boolean = SeedlingIslandWindow.consumesBackground() &&
+        (posteffectArchProbed == PosteffectArch.PRE_AGSL || !SfGlassChannel.submitRegions(api))
 
-    /** 岛不可见的宽限拍数（首帧布局前 width=0；30FPS 下约 1s）。 */
-    private const val ISLAND_CAPTURE_IDLE_TICKS = 30
+    private fun islandRegionActive(): Boolean =
+        islandNeedsCapture() && CapturePolicy.regionCaptureExperimentalEnabled() &&
+            CapturePolicy.captureMode() != Prefs.BG_CAPTURE_MODE_STATIC && !isKeyguardLockedNow()
+
+    // 在主线程排队前确认窗口和祖先可见，排除召回热区和已替换的旧岛。
+    private fun consumesPeriodicBackground(view: View): Boolean {
+        if (!view.isAttachedToWindow || !view.isShown || view.windowVisibility != View.VISIBLE) return false
+        if (SeedlingIslandWindow.isIslandHost(view)) {
+            return view === SeedlingIslandWindow.islandRootView() && islandNeedsCapture()
+        }
+        return true
+    }
+
+    @Synchronized
+    private fun hasPeriodicHost(excludeIsland: Boolean = false): Boolean = registeredHostViews.values.any {
+        val view = it.ref.get()
+        view != null && (!excludeIsland || !SeedlingIslandWindow.isIslandHost(view)) && consumesPeriodicBackground(view)
+    }
 
     /** 原生胶囊岛（投屏/通话等）活跃判定：宿主已登记且可见。 */
     private fun isCapsuleHostActive(): Boolean {
         val v = capsuleGlassHost?.get() ?: return false
         return try {
-            v.isAttachedToWindow && v.visibility == View.VISIBLE && v.width > 0
+            v.isAttachedToWindow && v.isShown && v.windowVisibility == View.VISIBLE && v.width > 0
         } catch (t: Throwable) {
             false
         }
@@ -11671,7 +11648,7 @@ object BlurDrawHook {
             try {
                 while (!isKeyguardLockedNow()) {
                     if (!isCapsuleHostActive()) {
-                        if (++idle > ISLAND_CAPTURE_IDLE_TICKS) break
+                        if (++idle > CAPSULE_CAPTURE_IDLE_TICKS) break
                     } else {
                         idle = 0
                         ticks++
@@ -11737,6 +11714,7 @@ object BlurDrawHook {
     private const val CAPSULE_CAPTURE_PAD_DP = 6f
 
     /** 胶囊 worker 自报帧率的统计窗口（拍数）。 */
+    private const val CAPSULE_CAPTURE_IDLE_TICKS = 30
     private const val CAPSULE_RATE_WINDOW_TICKS = 30
 
     private fun startCardBackgroundContinuousCapture() {
@@ -12546,7 +12524,7 @@ object BlurDrawHook {
     private fun isSimpleBannerHostActive(): Boolean {
         val host = simpleBannerActiveHost?.get() ?: return false
         return try {
-            host.isAttachedToWindow
+            host.isAttachedToWindow && host.isShown && host.windowVisibility == View.VISIBLE
         } catch (t: Throwable) {
             false
         }
@@ -13117,6 +13095,10 @@ object BlurDrawHook {
 
 
     /** [spec/21 修复] 快照更新（worker → 主线程 post）后全量重采样已登记 TextView（兜底 onDraw 未覆盖场景）。 */
+    internal fun refreshShadeText() {
+        if (textContrastEnabled) mainHandler().post { resampleAllTextContrast() }
+    }
+
     private fun resampleAllTextContrast() {
         try {
             // textContrastCache = WeakHashMap<TextView, _>：key 即 TextView（弱键自动清理失效项），无需 .get()
@@ -13747,7 +13729,10 @@ object BlurDrawHook {
         val exist = registeredHostViews[key]
         if (exist != null) {
             val cur = exist.ref.get()
-            if (cur === view) return  // 已登记（原「两遍全表扫查同身份」的等价短路）
+            if (cur === view) {
+                if (!periodicCapturePosted && consumesPeriodicBackground(view)) kickPeriodicCapture()
+                return
+            }
             if (cur == null) {
                 registeredHostViews.remove(key)  // 弱引用已死 → 原地替换
             } else {
@@ -13857,7 +13842,8 @@ object BlurDrawHook {
                 continue
             }
             try {
-                v.invalidate()
+                if (v.isAttachedToWindow && v.isShown && v.windowVisibility == View.VISIBLE &&
+                    (!SeedlingIslandWindow.isIslandHost(v) || SeedlingIslandWindow.isIslandVisible())) v.invalidate()
             } catch (t: Throwable) {
                 Lg.e(TAG, "taskG: invalidate host view failed", t)
             }
@@ -14019,7 +14005,13 @@ object BlurDrawHook {
             (preAgsPanelOpen || isShadeActiveNow())
         val displayIdle = isDisplayIdleForCapture()
         try {
-            if (CapturePolicy.isPeriodicCaptureEnabled()) {
+            if (isPowerSaveGlassOff() || !hasPeriodicHost()) {
+                logThrottled("periodic-no-host", Log.DEBUG) { "lg-batt: periodic stopped, no visible glass host" }
+                return@Runnable
+            }
+            val island = !displayIdle && islandRegionActive()
+            val periodic = CapturePolicy.isPeriodicCaptureEnabled()
+            if (periodic || island) {
                 // 熄屏 / 息屏显示（Dozing）跳过：屏幕不可交互时无玻璃消费背景源，整屏抓屏纯耗电。
                 // 必须先于 forceCaptureScene 判定——AOD 通知图标宿主可能让 isHeadsUpHostActive 为真，
                 // 走高频续跑（~33ms）会把核吃满。
@@ -14040,7 +14032,7 @@ object BlurDrawHook {
                         isCardBackgroundHostActive() ||
                         isSimpleBannerHostActive() ||
                         isVolumeHostActive()
-                    if (forceCaptureScene) {
+                    if (forceCaptureScene || island) {
                         // 面板自身在渲染时让路（面板有它自己的抓屏通道覆盖），其余一律强制抓；
                         // 区域级抓屏开关开 → 只抓瞬态元素并集 bbox（存独立缓冲），否则整屏
                         if (!isShadeActiveNow() || preAgsShadeCapture) {
@@ -14050,9 +14042,12 @@ object BlurDrawHook {
                                 val nowMs = SystemClock.uptimeMillis()
                                 val fullDue = CapturePolicy.captureMode() == Prefs.BG_CAPTURE_MODE_IMMEDIATE ||
                                     nowMs - lastRegionFullCaptureAtMs >= CapturePolicy.periodicCaptureIntervalMs()
-                                if (fullDue) {
+                                if (periodic && fullDue) {
                                     lastRegionFullCaptureAtMs = nowMs
-                                    CaptureEngine.triggerBackgroundCapture(contentChange = false)
+                                    // 仅有可用区域快照的岛时无需额外整屏源。
+                                    if (!island || regionSnapshot == null || hasPeriodicHost(excludeIsland = true)) {
+                                        CaptureEngine.triggerBackgroundCapture(contentChange = false)
+                                    }
                                 }
                             } else {
                                 CaptureEngine.triggerBackgroundCapture(contentChange = false)
@@ -14085,15 +14080,10 @@ object BlurDrawHook {
     private fun kickPeriodicCapture(highRate: Boolean = false) {
         // 省电开启 → 不启动周期抓屏（省电下玻璃已关，抓屏纯耗电）
         if (isPowerSaveGlassOff()) return
-        if (!CapturePolicy.isPeriodicCaptureEnabled()) return
         if (periodicCapturePosted) return
-        var hasLive = false
-        synchronized(this) {
-            for (entry in registeredHostViews.values) {
-                if (entry.ref.get() != null) { hasLive = true; break }
-            }
-        }
-        if (!hasLive) return
+        val island = islandRegionActive()
+        if (!CapturePolicy.isPeriodicCaptureEnabled() && !island) return
+        if (!hasPeriodicHost()) return
         // 续跑间隔：强制抓场景（瞬态三场景活跃）→ 面板同款速率（continuousCaptureIntervalMs）；
         // 即时模式 → 固定 1000/panel_capture_hz（取消 idle-skip，静止也按速抓）；
         // 变化模式 → 兜底间隔（bg_periodic_capture_interval_ms，默认 500ms）。
@@ -14101,6 +14091,7 @@ object BlurDrawHook {
             // 熄屏 / 息屏显示：长间隔只为等亮屏；ACTION_SCREEN_ON 会立即重排回正常速率
             isDisplayIdleForCapture() -> DISPLAY_IDLE_CAPTURE_INTERVAL_MS
             highRate -> CapturePolicy.continuousCaptureIntervalMs()
+            island -> CapturePolicy.transientCaptureIntervalMs()
             CapturePolicy.captureMode() == Prefs.BG_CAPTURE_MODE_IMMEDIATE -> {
                 val hz = CapturePolicy.panelCaptureHz().coerceAtLeast(1)
                 (1000.0 / hz).toLong().coerceIn(4L, 1000L)
@@ -14125,7 +14116,7 @@ object BlurDrawHook {
         val headsUp = isHeadsUpHostActive()
         val card = isCardBackgroundHostActive()
         val banner = isSimpleBannerHostActive()
-        val island = SeedlingIslandWindow.isIslandVisible()
+        val island = islandNeedsCapture()
         val capsule = isCapsuleHostActive()
         if (!headsUp && !card && !banner && !island && !capsule) return null
         var left = Float.MAX_VALUE
@@ -14199,7 +14190,7 @@ object BlurDrawHook {
         val active = when {
             name == NOTIF_CARD_HOST_NAME -> isHeadsUpHostActive()
             name.startsWith(SEEDLING_CARDVIEW_TAG) -> isCardBackgroundHostActive()
-            name.startsWith(SEEDLING_TAKEOVER_TAG) -> SeedlingIslandWindow.isIslandVisible()
+            name.startsWith(SEEDLING_TAKEOVER_TAG) -> SeedlingIslandWindow.consumesBackground()
             name.startsWith(SEEDLING_HEURISTIC_TAG) -> isCapsuleHostActive()
             name.startsWith(SIMPLE_BANNER_TAG) -> isSimpleBannerHostActive()
             else -> false
@@ -16654,7 +16645,8 @@ object BlurDrawHook {
             if (cg.bodyRect != wantBody) {
                 submitGeometryCompute(id, bounds, force = true)
             }
-            val srcRect = resolveLiveSrcRect(id, entry, bounds, cg) ?: return true
+            val liveSnapshot = notificationBackdrop(entry) ?: screenSnapshot
+            val srcRect = resolveLiveSrcRect(entry, bounds, cg, liveSnapshot) ?: return true
             // [doc/spec/100 方案2] metaball uniform 输入（cg.bodyRect==null → null → shader 零变化）
             val mbNow = resolveMetaBalls(entry, cg.bodyRect, cg.viewport)
             val applied = appliedUniformsMap[id]
@@ -16663,7 +16655,7 @@ object BlurDrawHook {
             val tiltNow = notifTiltAngleFor(entry?.hostViewRef?.get())
             val frame = cg.frame
             // 源变化判断用主线程【当前】快照实例 id（后台计算后快照可能换新 → 立即重建绑定新图，玻璃内容不冻结）
-            val currentBitmap = screenSnapshot?.bitmap
+            val currentBitmap = liveSnapshot?.bitmap
             val viewport = cg.viewport
             val bindBitmap = currentBitmap
             val bindSrcRect = srcRect
@@ -16907,7 +16899,7 @@ object BlurDrawHook {
      * - 快照缺失 → 异步请求抓屏 + 返回 null（保持上次 uniform，下帧快照就绪自动恢复）。
      * 主线程/渲染线程调用（getLocationOnScreen 必须主线程）。
      */
-    private fun resolveLiveSrcRect(id: Int, entry: RegionEntry?, bounds: Rect, cg: ComputedGeometry): RectF? {
+    private fun resolveLiveSrcRect(entry: RegionEntry?, bounds: Rect, cg: ComputedGeometry, snap: ElementBackground?): RectF? {
         val hostView = entry?.hostViewRef?.get()
         val renderRegion: RectF
         if (hostView != null) {
@@ -16926,15 +16918,14 @@ object BlurDrawHook {
             // hostView 弱引用已回收 → 回退注册 region + bounds delta 对齐（旧逻辑兜底，位置静止可接受）
             renderRegion = applyContainerTransform(reconcileRegion(entry, bounds), null)
         }
-        return resolveSrcRectFromRegion(renderRegion)
+        return resolveSrcRectFromRegion(renderRegion, snap)
     }
 
     /**
      * [doc/spec/32] region → 整屏快照坐标折算（复用 [resolveRenderSource] 的 srcRect 公式，主线程实时算）。
      * 快照缺失 → 异步请求抓屏（不阻塞渲染线程）+ null（保持上次 uniform，下帧恢复）。
      */
-    private fun resolveSrcRectFromRegion(renderRegion: RectF): RectF? {
-        val snap = screenSnapshot
+    private fun resolveSrcRectFromRegion(renderRegion: RectF, snap: ElementBackground?): RectF? {
         if (snap == null || snap.bitmap.width <= 0 || snap.bitmap.height <= 0 || snap.region.width() <= 0f) {
             requestScreenSnapshotAsync()
             return null
@@ -17137,7 +17128,7 @@ object BlurDrawHook {
             applyContainerTransform(reconcileRegion(entry, bounds), null)
         }
         // 通知卡按快照交集判断可见性。
-        val notification = entry.sourceTag == "notifCard"
+        val notification = entry.sourceTag == "notifCard" || entry.hostViewName == NOTIF_CARD_HOST_NAME
         if (liveRegion.top < 0f && !notification) {
             logThrottled("liquid-not-settled", Log.DEBUG) {
                 "liquid: skip build —— liveRegion.top=${liveRegion.top} id=$id view=${entry.hostViewName}"
@@ -17320,6 +17311,24 @@ object BlurDrawHook {
 
     // ------------------------------------------------------------ 坐标映射查表（R3）
 
+    // 通知卡按下拉壁纸的居中裁剪位置取样。
+    private fun notificationBackdrop(entry: RegionEntry?): ElementBackground? {
+        if (entry == null || (entry.sourceTag != "notifCard" && entry.hostViewName != NOTIF_CARD_HOST_NAME)) return null
+        val bitmap = IosNotificationCenterHook.notificationWallpaper() ?: return null
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+        val root = entry.hostViewRef?.get()?.rootView ?: return null
+        val width = root.width.toFloat()
+        val height = root.height.toFloat()
+        if (width <= 0f || height <= width) return null
+        val scale = maxOf(width / bitmap.width, height / bitmap.height)
+        val x = (width - bitmap.width * scale) * .5f
+        val y = (height - bitmap.height * scale) * .5f
+        logThrottled("shade-wallpaper", Log.INFO, 2000L) {
+            "shade-wallpaper: source=${bitmap.width}x${bitmap.height} viewport=${width}x$height"
+        }
+        return ElementBackground(bitmap, RectF(x, y, width - x, height - y))
+    }
+
     /**
      * [整屏快照 doc/spec/07 + 2026-08-13 组合方案] 解析渲染背景源：
      * - 共享整屏快照（captureDisplay 整屏排除 shade + 0.5 降采样，[screenSnapshot]）。
@@ -17333,9 +17342,14 @@ object BlurDrawHook {
      */
     private fun resolveRenderSource(id: Int, screenRegion: RectF, notification: Boolean = false): RenderSource? {
         // 区域模式命中（瞬态元素 + 区域快照覆盖）→ 采样区域快照；否则整屏快照（srcRect 折算公式一致）
-        val regionSnap = regionRenderSourceSnapshot(id, screenRegion)
-        val snap = regionSnap ?: requestScreenSnapshotAsync()
-        val sourceKind = if (regionSnap != null) "region" else "full"
+        val wallpaper = if (notification) notificationBackdrop(screenRegionMap[id]) else null
+        val regionSnap = if (wallpaper == null) regionRenderSourceSnapshot(id, screenRegion) else null
+        val snap = wallpaper ?: regionSnap ?: requestScreenSnapshotAsync()
+        val sourceKind = when {
+            wallpaper != null -> "shade-wallpaper"
+            regionSnap != null -> "region"
+            else -> "full"
+        }
         if (snap != null && snap.bitmap.width > 0 && snap.bitmap.height > 0 && snap.region.width() > 0f) {
             if (lastSrcKindById.size >= 128) lastSrcKindById.clear()
             if (lastSrcKindById.put(id, sourceKind) != sourceKind) {
@@ -18439,7 +18453,7 @@ object BlurDrawHook {
     private fun isHeadsUpHostActive(): Boolean {
         val host = headsUpActiveHost?.get() ?: return false
         return try {
-            host.isAttachedToWindow && isHeadsUpRootView(host.rootView)
+            host.isAttachedToWindow && host.isShown && host.windowVisibility == View.VISIBLE && isHeadsUpRootView(host.rootView)
         } catch (t: Throwable) {
             false
         }
@@ -18792,7 +18806,7 @@ object BlurDrawHook {
                 regionCaptureAttempts++
                 // 区域快照用独立指纹比对：内容未变丢弃本帧，不驱动重绘
                 val regionFp = snapshotContentFingerprint(bg.bitmap)
-                if (regionFp != 0 && regionFp == lastRegionSnapshotFingerprint) {
+                if (regionFp != 0 && regionFp == lastRegionSnapshotFingerprint && regionSnapshot?.region == bg.region) {
                     logThrottled("region-snapshot-unchanged", Log.DEBUG) {
                         "bg-element: region snapshot unchanged, frame dropped"
                     }

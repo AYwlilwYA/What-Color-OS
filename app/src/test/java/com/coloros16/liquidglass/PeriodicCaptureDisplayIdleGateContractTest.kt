@@ -98,4 +98,27 @@ class PeriodicCaptureDisplayIdleGateContractTest {
         assertTrue("不得短于 500ms（否则退化成高频空转）", v >= 500L)
         assertTrue("不得长于 5000ms（亮屏广播缺失时恢复过慢）", v <= 5000L)
     }
+
+    @Test
+    fun hiddenIslandStopsAndCanResumeOnRedraw() {
+        val src = hook()
+        val block = runnableBlock(src)
+        assertTrue(block.contains("isPowerSaveGlassOff() || !hasPeriodicHost()"))
+        assertTrue(src.contains("!view.isShown || view.windowVisibility != View.VISIBLE"))
+        assertTrue(src.contains("view === SeedlingIslandWindow.islandRootView() && islandNeedsCapture()"))
+        assertTrue(src.contains("!periodicCapturePosted && consumesPeriodicBackground(view)"))
+        val island = File("src/main/kotlin/com/coloros16/liquidglass/hook/SeedlingIslandWindow.kt").readText()
+        assertTrue(island.contains("v.bodyAlpha > 0.01f && !recallOnlyMode"))
+        assertTrue(island.contains("isIslandVisible() && SeedlingTakeoverHook.takeoverGlassEnabled()"))
+    }
+
+    @Test
+    fun islandReusesNotificationSchedulerAndMovesEvenOnSolidBackground() {
+        val src = hook()
+        assertFalse(src.contains("islandRegionCaptureRunning"))
+        assertTrue(src.contains("islandNeedsCapture() && CapturePolicy.regionCaptureExperimentalEnabled()"))
+        assertTrue(src.contains("island -> CapturePolicy.transientCaptureIntervalMs()"))
+        assertTrue(src.contains("!island || regionSnapshot == null || hasPeriodicHost(excludeIsland = true)"))
+        assertTrue(src.contains("regionSnapshot?.region == bg.region"))
+    }
 }

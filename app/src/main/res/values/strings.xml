@@ -60,7 +60,9 @@
     <string name="settings_func_sidebar">侧边栏</string>
     <string name="settings_func_sidebar_desc">左右任一侧滑出返回箭头，停留半秒，变成四格后松手</string>
     <string name="settings_func_launcher">桌面 Launcher</string>
-    <string name="settings_func_launcher_desc">图标旋转聚散 · 重力图标 · 列表折叠 · 应用动画</string>
+    <string name="settings_func_launcher_desc">图标旋转聚散 · 重力图标 · 应用动画</string>
+    <string name="settings_func_fun_effects">趣味效果</string>
+    <string name="settings_func_fun_effects_desc">列表折叠 · 滑动时从中间展开</string>
     <string name="settings_func_seedling">流体云</string>
     <string name="settings_func_seedling_desc">场景显示规则</string>
     <string name="settings_func_aod">息屏与壁纸</string>

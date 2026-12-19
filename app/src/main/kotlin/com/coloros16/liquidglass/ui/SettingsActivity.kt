@@ -210,6 +210,7 @@ class SettingsActivity : AppCompatActivity() {
         // 其他组件：音量条 + 第三方 App（相册/计算器/智能侧边栏）的组件级玻璃开关
         Category("components", R.string.cat_components, R.string.cat_components_desc, R.layout.view_cat_components),
         Category("sidebar", R.string.settings_func_sidebar, R.string.settings_func_sidebar_desc, R.layout.view_cat_sidebar),
+        Category("fun-effects", R.string.settings_func_fun_effects, R.string.settings_func_fun_effects_desc, R.layout.view_cat_fun_effects),
         Category("statusbar", R.string.cat_statusbar, R.string.cat_statusbar_desc, R.layout.view_cat_statusbar),
         Category("notif", R.string.cat_notif, R.string.cat_notif_desc, R.layout.view_cat_notif),
         Category("wallpaper", R.string.cat_wallpaper, R.string.cat_wallpaper_desc, R.layout.view_cat_wallpaper),
@@ -943,6 +944,11 @@ class SettingsActivity : AppCompatActivity() {
                 R.string.settings_func_notif, R.string.settings_func_notif_desc,
                 "通知 横幅 倾斜 飞入 文字 跟随 背景 heads up notification tilt",
             ),
+            FuncEntry(
+                R.id.funcRowFunEffects, "cat/fun-effects",
+                R.string.settings_func_fun_effects, R.string.settings_func_fun_effects_desc,
+                "滑动列表 折叠动效 作用域 list fold",
+            ),
         )
         val devText = getString(R.string.settings_in_development)
         entries.forEachIndexed { index, entry ->
@@ -971,6 +977,7 @@ class SettingsActivity : AppCompatActivity() {
                     "seedling" -> R.drawable.ic_row_cloud
                     "cat/statusbar" -> R.drawable.ic_row_statusbar
                     "cat/notif" -> R.drawable.ic_row_panel
+                    "cat/fun-effects" -> R.drawable.ic_row_sparkle
                     else -> R.drawable.ic_row_moon
                 },
             )
@@ -1089,7 +1096,7 @@ class SettingsActivity : AppCompatActivity() {
         FuncSub(R.string.settings_clear_all_btn_glass, "deskobj", "最近任务 清除"),
         FuncSub(R.string.settings_edit_toolbar_glass, "deskedit", "整理 完成"),
         FuncSub(R.string.settings_edit_toolbtn_glass, "deskedit", "工具条"),
-        FuncSub(R.string.motion_list_fold, "launcher", "滑动列表 折叠 展开"),
+        FuncSub(R.string.motion_list_fold, "cat/fun-effects", "滑动列表 折叠 展开 作用域"),
         FuncSub(R.string.motion_icon_orbit, "launcher", "图标 翻页 旋转 聚散"),
         FuncSub(R.string.motion_icon_gravity, "launcher", "图标 重力 物理 摇晃"),
         FuncSub(R.string.settings_anim_open_enabled, "launcher", "动画 打开"),
@@ -2485,6 +2492,7 @@ class SettingsActivity : AppCompatActivity() {
             "desktop" -> bindDesktop(view)
             "components" -> bindComponents(view)
             "sidebar" -> bindSidebar(view)
+            "fun-effects" -> bindGlassSwitch(view, R.id.switchListFold, Prefs.KEY_LIST_FOLD_ENABLE, false)
             "statusbar" -> bindStatusBar(view)
             "notif" -> bindNotif(view)
             "wallpaper" -> bindWallpaper(view)
@@ -4075,7 +4083,6 @@ class SettingsActivity : AppCompatActivity() {
     private fun bindLauncherPage(view: View) {
         bindAnim(view)
         bindAnimTiltControls(view)
-        bindGlassSwitch(view, R.id.switchListFold, Prefs.KEY_LIST_FOLD_ENABLE, false)
         bindGlassSwitch(view, R.id.switchIconOrbit, Prefs.KEY_ICON_ORBIT_ENABLE, false)
         bindGlassSwitch(view, R.id.switchIconGravity, Prefs.KEY_ICON_GRAVITY_ENABLE, false)
     }

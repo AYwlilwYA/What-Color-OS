@@ -11,8 +11,6 @@
                 <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/motion_icon_orbit_desc" android:textAppearance="?attr/textAppearanceBodySmall" android:textColor="?android:attr/textColorSecondary" />
                 <com.coloros16.liquidglass.ui.LgSwitch android:id="@+id/switchIconGravity" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/motion_icon_gravity" android:thumb="@drawable/lg_sw_thumb" android:track="@drawable/lg_sw_track" android:textSize="15sp" android:textColor="@color/lg_ink_100" android:minHeight="48dp" />
                 <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/motion_icon_gravity_desc" android:textAppearance="?attr/textAppearanceBodySmall" android:textColor="?android:attr/textColorSecondary" />
-                <com.coloros16.liquidglass.ui.LgSwitch android:id="@+id/switchListFold" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/motion_list_fold" android:thumb="@drawable/lg_sw_thumb" android:track="@drawable/lg_sw_track" android:textSize="15sp" android:textColor="@color/lg_ink_100" android:minHeight="48dp" />
-                <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/motion_list_fold_desc" android:textAppearance="?attr/textAppearanceBodySmall" android:textColor="?android:attr/textColorSecondary" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
         <LinearLayout style="@style/ShellGroupHead">

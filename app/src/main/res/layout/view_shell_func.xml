@@ -109,6 +109,12 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content" />
 
+                <include
+                    android:id="@+id/funcRowFunEffects"
+                    layout="@layout/item_row"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content" />
+
         </LinearLayout>
 
             <LinearLayout

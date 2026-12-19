@@ -16308,6 +16308,16 @@ object BlurDrawHook {
         // 2) 构造液态玻璃 shader（编译/反射/uniform/坐标映射任何异常或缺失 → 回退，不动 paint）
         val liquid = try {
             buildLiquidShader(drawable, bounds) ?: run {
+                // 等待翻页使开关重新可见，避免离屏开关触发整页重试。
+                val host = entry?.hostViewRef?.get()
+                val screen = screenSnapshot?.region
+                if (entry?.sourceTag == "map" && host is android.widget.ImageView && screen != null &&
+                    QsGlassReentry.defer(host, screen)) {
+                    logThrottled("qs-page-offscreen", Log.DEBUG, 1000L) {
+                        "render: deferred offscreen page id=$id"
+                    }
+                    return false
+                }
                 // [症状 2] map miss 或背景源缺失（元素背景未抓到且全局帧缓存无帧）：挂重试标记 +
                 // 排一次低频退避重试（新帧/背景源到达时 worker 的 postInvalidateHosts 会更快重试）
                 glassRetryPending = true
@@ -17127,14 +17137,8 @@ object BlurDrawHook {
             // hostView 弱引用已回收 → 回退注册 region + bounds delta 对齐（旧逻辑兜底，静止可接受）
             applyContainerTransform(reconcileRegion(entry, bounds), null)
         }
-        // 通知卡按快照交集判断可见性。
+        // 仅通知卡选择专用壁纸，所有控件按快照交集判断可见性。
         val notification = entry.sourceTag == "notifCard" || entry.hostViewName == NOTIF_CARD_HOST_NAME
-        if (liveRegion.top < 0f && !notification) {
-            logThrottled("liquid-not-settled", Log.DEBUG) {
-                "liquid: skip build —— liveRegion.top=${liveRegion.top} id=$id view=${entry.hostViewName}"
-            }
-            return null
-        }
         // [整屏快照背景源 2026-08-13] 渲染源 = 共享整屏快照（0.5 降采样），srcRect = 元素【真实区域】
         //（实时 liveRegion）折算到快照坐标（移动实时跟手）；快照缺失 → null 回退系统模糊
         val renderSource = resolveRenderSource(id, liveRegion, notification) ?: return null
@@ -17365,25 +17369,23 @@ object BlurDrawHook {
             var srcTop = (screenRegion.top - snap.region.top) * scaleY
             var srcRight = (screenRegion.right - snap.region.left) * scaleX
             var srcBottom = (screenRegion.bottom - snap.region.top) * scaleY
-            // region 超屏（弹窗滑入动画起点等）→ srcRect 可整体越出快照 → discard 恒真玻璃整条透明；
-            // 钳进快照 bounds 后仍可采到可见部分；真无交集（clamp 后 left≥right）才走塌缩回退
             val bmpW = snap.bitmap.width.toFloat()
             val bmpH = snap.bitmap.height.toFloat()
-            if (notification) {
-                if (!GlassFirstFrame.overlapsSource(srcLeft, srcTop, srcRight, srcBottom, bmpW, bmpH)) {
-                    logThrottled("glass-offscreen-$id", Log.DEBUG) {
-                        "resolve: offscreen id=$id element=$screenRegion source=${snap.region}"
-                    }
-                    return null
+            val visible = GlassFirstFrame.overlapsSource(srcLeft, srcTop, srcRight, srcBottom, bmpW, bmpH)
+            if (!visible && notification) {
+                logThrottled("glass-offscreen-$id", Log.DEBUG) {
+                    "resolve: offscreen id=$id element=$screenRegion source=${snap.region}"
                 }
-                // 保留完整采样比例，避免首帧与后续刷新帧的背景错位。
-                if (srcLeft < 0f || srcTop < 0f || srcRight > bmpW || srcBottom > bmpH) {
-                    val srcRect = RectF(srcLeft, srcTop, srcRight, srcBottom)
-                    logThrottled("glass-partial-$id", Log.DEBUG) {
-                        "resolve: partial id=$id srcRect=$srcRect bmp=${bmpW}x$bmpH"
-                    }
-                    return RenderSource(snap.bitmap, srcRect, isElementSource = true, sourceKind = sourceKind)
+                return null
+            }
+            // 部分可见时保持完整采样比例，由着色器裁掉越界像素。
+            if (visible && (srcLeft < 0f || srcTop < 0f || srcRight > bmpW || srcBottom > bmpH)) {
+                val srcRect = RectF(srcLeft, srcTop, srcRight, srcBottom)
+                logThrottled("glass-partial-$id", Log.DEBUG) {
+                    "resolve: partial id=$id view=${screenRegionMap[id]?.hostViewName} " +
+                        "srcKind=$sourceKind srcRect=$srcRect bmp=${bmpW}x$bmpH"
                 }
+                return RenderSource(snap.bitmap, srcRect, isElementSource = true, sourceKind = sourceKind)
             }
             val rawLeft = srcLeft
             val rawTop = srcTop
@@ -17400,6 +17402,9 @@ object BlurDrawHook {
                 }
             }
             if (srcLeft >= srcRight || srcTop >= srcBottom) {
+                // 整页移出时不复用旧页边缘的采样坐标。
+                if (sourceKind == "full" && screenRegionMap[id]?.sourceTag == "map" &&
+                    (rawLeft >= bmpW || rawRight <= 0f || rawTop >= bmpH || rawBottom <= 0f)) return null
                 // 滑入动画超屏帧塌缩（region 整体越出快照，如 seekbar 瞬时坐标越屏）：玻璃画在 view
                 // 自身 canvas、采样仅需近似该屏区内容 → 先用该 id 上一成功 srcRect（几何一致即用，
                 // 年龄只作日志分级）；无记忆/几何不一致再折算登记 entry.region；双兑底均塌缩才 null

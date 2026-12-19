@@ -58,6 +58,7 @@ internal object SfModulePacker {
         return try {
             val trampoline = readAsset(context, TRAMPOLINE_NAME, MISSING_TRAMPOLINE_MSG)
             val serviceSh = readAsset(context, SERVICE_SH_NAME, MISSING_SERVICE_MSG)
+            if (SfLocalModule.regionsOnly(context)) throw PackError(SfLocalModule.REGION_NOTE)
             val watchcall = readAsset(context, WATCHCALL_NAME, MISSING_WATCHCALL_MSG)
             val watchcallSha = sha256Hex(watchcall)
             if (watchcallSha != WATCHCALL_SHA256) {
@@ -75,10 +76,7 @@ internal object SfModulePacker {
             val name = zipName(fingerprint)
             val symtab = readOptionalAsset(context, SYMTAB_NAME)
             val entries = buildEntries(trampoline, real, sha256, fingerprint, symbols, serviceSh, installSh, watchcall, watchcallSha, symtab)
-            if (stageDir != null) stageTree(entries, stageDir)
-            val size = publish(context, name) { zip -> writeZip(zip, entries) }
-            Lg.i(TAG, "pack ok name=$name size=$size symbols=${symbols.size} sha256=$sha256")
-            Result(true, DOWNLOAD_PATH_PREFIX + name, name, size, symbols.size, "")
+            finish(context, stageDir, entries, name, symbols.size)
         } catch (e: PackError) {
             logThrottled("pack", "pack rejected: ${e.message}")
             Result(false, "", "", 0, 0, e.message ?: "打包失败")
@@ -284,19 +282,22 @@ internal object SfModulePacker {
         }
     }
 
-    /** 把 zip 条目解出成模块目录树（跳过安装器头 META-INF），供 root 直装复制。 */
-    private fun stageTree(entries: List<Pair<String, ByteArray>>, dest: File) {
-        dest.deleteRecursively()
-        entries.forEach { (entryName, bytes) ->
-            if (entryName.startsWith("META-INF/")) return@forEach
-            val out = File(dest, entryName)
-            out.parentFile?.mkdirs()
-            out.writeBytes(bytes)
+    private fun finish(
+        context: Context,
+        stageDir: File?,
+        entries: List<Pair<String, ByteArray>>,
+        name: String,
+        symbols: Int,
+    ): Result {
+        if (stageDir != null) {
+            require(stageDir.isDirectory || stageDir.mkdirs())
+            val zip = File(stageDir, "bridge.zip")
+            ZipOutputStream(BufferedOutputStream(zip.outputStream())).use { writeZip(it, entries) }
+            return Result(true, zip.absolutePath, name, zip.length(), symbols, "")
         }
-        Lg.i(TAG, "stage tree -> ${dest.absolutePath} entries=${entries.size}")
+        val size = publish(context, name) { zip -> writeZip(zip, entries) }
+        return Result(true, DOWNLOAD_PATH_PREFIX + name, name, size, symbols, "")
     }
-
-    // ---------- 下载目录发布 ----------
 
     private fun publish(context: Context, name: String, fill: (ZipOutputStream) -> Unit): Long {
         if (Build.VERSION.SDK_INT < 29) {

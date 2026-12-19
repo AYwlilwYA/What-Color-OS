@@ -9,6 +9,8 @@ import com.coloros16.liquidglass.hook.DemoGlassHook
 import com.coloros16.liquidglass.hook.DesktopClockAnchorBridge
 import com.coloros16.liquidglass.hook.DesktopClockAnchorHook
 import com.coloros16.liquidglass.hook.LauncherAnimHook
+import com.coloros16.liquidglass.hook.LauncherIconMotionHook
+import com.coloros16.liquidglass.hook.ListFoldHook
 import com.coloros16.liquidglass.hook.LauncherHook
 import com.coloros16.liquidglass.hook.LgNativeProbe
 import com.coloros16.liquidglass.hook.LauncherTiltHook
@@ -82,7 +84,8 @@ class XposedEntry : XposedModule() {
             pkg != PACKAGE_GALLERY && pkg != PACKAGE_CALCULATOR &&
             pkg != PACKAGE_SMART_SIDEBAR && pkg != PACKAGE_ASSISTANT_SCREEN &&
             pkg != PACKAGE_QUICK_SEARCH_BOX && pkg != PACKAGE_CALENDAR &&
-            pkg != PACKAGE_NOTE && pkg != PACKAGE_WEATHER && pkg != PACKAGE_DEMO
+            pkg != PACKAGE_NOTE && pkg != PACKAGE_WEATHER && pkg != PACKAGE_DEMO &&
+            !isListHost(pkg)
         ) return
         val classLoader = param.getDefaultClassLoader() ?: return
         // [doc/spec/110] 存宿主 classLoader：同 ClassLoader 复用重载时 onHotReloaded 直接取用；
@@ -127,6 +130,16 @@ class XposedEntry : XposedModule() {
             Lg.w(TAG, "hot-reload: aod handoff shutdown failed", t)
         }
         try {
+            LauncherIconMotionHook.shutdownForHotReload()
+        } catch (t: Throwable) {
+            Lg.w(TAG, "hot-reload: icon motion shutdown failed", t)
+        }
+        try {
+            ListFoldHook.shutdownForHotReload()
+        } catch (t: Throwable) {
+            Lg.w(TAG, "hot-reload: list fold shutdown failed", t)
+        }
+        try {
             WallpaperEffectHook.shutdownForHotReload()
         } catch (t: Throwable) {
             Lg.w(TAG, "hot-reload: wallpaper effect shutdown failed", t)
@@ -156,7 +169,7 @@ class XposedEntry : XposedModule() {
             basePkg != PACKAGE_GALLERY && basePkg != PACKAGE_CALCULATOR && basePkg != PACKAGE_SMART_SIDEBAR &&
             basePkg != PACKAGE_ASSISTANT_SCREEN && basePkg != PACKAGE_QUICK_SEARCH_BOX &&
             basePkg != PACKAGE_CALENDAR && basePkg != PACKAGE_NOTE && basePkg != PACKAGE_WEATHER &&
-            basePkg != PACKAGE_DEMO
+            basePkg != PACKAGE_DEMO && !isListHost(basePkg)
         ) {
             // 非目标进程：按框架语义卸掉旧 hook（这些进程本就不该有模块 hook）
             param.oldHookHandles.forEach { h ->
@@ -207,6 +220,13 @@ class XposedEntry : XposedModule() {
             Lg.w(TAG, "device SDK=${Build.VERSION.SDK_INT} < 29(Q), skip install")
             return
         }
+        if (isListHost(packageName)) {
+            try {
+                ListFoldHook.install(this, classLoader, packageName)
+            } catch (failure: Throwable) {
+                Lg.w(TAG, "list-fold unavailable: ${failure.javaClass.simpleName}")
+            }
+        }
         Lg.i(TAG, "installing hooks into $packageName")
         when (packageName) {
             // SystemUI：Hook B 绘制替换 / Hook C 场景过滤（占位实现，保持现状）。
@@ -238,6 +258,7 @@ class XposedEntry : XposedModule() {
                     if (profile.launcherAnimHook) LauncherAnimHook.install(this, classLoader)
                     LauncherTiltHook.install(this, classLoader)
                 }
+                if (profile.launcherMainHook) LauncherIconMotionHook.install(this, classLoader)
                 DesktopClockAnchorHook.install(this, classLoader)
             }
             // 第三方 App（相册/计算器/侧边栏/速览/搜索/日历/笔记/天气）：A/B 族 + COUI 弹窗 + 背板玻璃，见 AppGlassHook 头注。
@@ -251,7 +272,7 @@ class XposedEntry : XposedModule() {
                 Lg.i(TAG, "demo probe host pid=${android.os.Process.myPid()}")
                 DemoGlassHook.install(this)
             }
-            else -> {}
+            else -> return
         }
         // 冷启动注入在重负载设备上易撞 AMS 超时，探针顺带挂进常驻进程便于热重载验证
         try {
@@ -485,6 +506,12 @@ class XposedEntry : XposedModule() {
         const val PACKAGE_NOTE = "com.coloros.note"
         /** 天气进程：COUI 弹窗菜单玻璃。 */
         const val PACKAGE_WEATHER = "com.coloros.weather2"
+
+        // 普通应用按框架授权加载列表动效，系统服务不参与列表绘制。
+        private fun isListHost(pkg: String): Boolean =
+            '.' in pkg && pkg != PACKAGE_SYSTEMUI && pkg != PACKAGE_LAUNCHER &&
+                pkg != "com.oplus.blur" && pkg != "com.coloros16.liquidglass" &&
+                pkg != PACKAGE_DEMO && pkg != "com.android.phone"
 
         const val PACKAGE_DEMO = "com.coloros16.liquidglass.demo"
         /** 模块自身包名（守卫读自己的 APK 更新时间用；宿主进程内 ctx.packageName 是宿主）。 */

@@ -40,6 +40,19 @@ class SeedlingTouchRegionRefreshContractTest {
     }
 
     @Test
+    fun refreshAfterEqualSizeSwitchAndExit() {
+        val switching = src.substringAfter("if (nowMs - v.cardSwitchStartMs >= CARD_SWITCH_MS)").substringBefore("} else {")
+        assertTrue(switching.contains("if (!rectActive && !morphActive) forceTouchRegionRefresh(v)"))
+        val exit = src.substringAfter("private fun handleEmptyLayout(").substringBefore("private fun enterRecallOnlyStandby(")
+        assertTrue(exit.contains("if (activity != null) return"))
+        assertTrue(exit.contains("v.cancelInteraction()"))
+        assertTrue(exit.contains("forceTouchRegionRefresh(v)"))
+        val standby = src.substringAfter("private fun enterRecallOnlyStandby(").substringBefore("private fun removeInternal()")
+        assertTrue(standby.contains("if (recallOnlyMode) return"))
+        assertTrue(standby.contains("forceTouchRegionRefresh(v)"))
+    }
+
+    @Test
     fun animFramesOnlyRequestLayout() {
         assertTrue("动画帧只请求布局，不反复 relayout 窗口", src.contains("if (rectActive || morphActive) v.requestLayout()"))
     }

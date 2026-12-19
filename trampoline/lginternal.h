@@ -30,11 +30,13 @@ struct lg_cfg {
     float agDeg;        // 光照角度（度）
     float vb, ib;       // 振动/内发光
     long ms;            // 上次 conf 读取时刻（TTL 判据）
+    int display_w, display_h;
 };
 extern struct lg_cfg g_cfg;
 
 void lg_cfg_reset_defaults(void);
 void cfg_reload(void);
+int lg_region_allowed(float left, float top, float right, float bottom);
 long read_proc_self_cpu(void);
 int lg_engine_lookup_reloc(const char *path, const char *want,
                            unsigned long *off_out, unsigned *type_out);

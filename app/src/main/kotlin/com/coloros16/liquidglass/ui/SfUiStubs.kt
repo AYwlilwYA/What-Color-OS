@@ -19,7 +19,6 @@ import java.util.concurrent.Executors
  */
 object SfModuleInstaller {
     private const val TAG = "SfModuleInstaller"
-    private const val INSTALL_TIMEOUT_MS = 60_000L
 
     private val io = Executors.newSingleThreadExecutor { r ->
         Thread(r, "sf-installer-io").apply { isDaemon = true }
@@ -34,7 +33,7 @@ object SfModuleInstaller {
         hostRef = WeakReference(activity)
     }
 
-    /** root 直接安装：本机打包模块 zip → APK 端解出模块树 → root 复制进模块目录（不依赖任何管理器命令）。 */
+    // 将私有目录中的安装包交给模块管理器。
     fun rootInstall(onDone: (String) -> Unit) {
         io.execute {
             val msg = performRootInstall()
@@ -65,24 +64,7 @@ object SfModuleInstaller {
             Lg.w(TAG, "root install aborted: ${pack.message}")
             return pack.message
         }
-        val script = "sh '${stageDir.absolutePath}/install.sh'"
-        val run = SfGlassChannel.runSu(script, timeoutMs = INSTALL_TIMEOUT_MS)
-        Lg.i(TAG, "direct copy install ok=${run.ok} out=${run.out.trim().take(400)} err=${run.err}")
-        val installed = run.out.contains("INSTALLED")
-        return when {
-            run.ok && installed ->
-                "已直接复制模块到 /data/adb/modules/lg_sf_channel（Magisk/APatch/KernelSU 通用，不依赖任何管理器命令），重启手机后生效"
-            run.out.contains("SRC_BAD") || run.out.contains("SELF_COPY") ->
-                "安装失败：模块树不完整或在原地执行，请提供日志排查"
-            run.out.contains("NOT_COLOROS") ->
-                "安装失败：非 ColorOS 设备，不支持"
-            run.out.contains("RM_FAIL") || run.out.contains("MKDIR_FAIL") ->
-                "安装失败：模块目录准备被拒（${run.err ?: run.out.trim().take(200)}）"
-            run.out.contains("COPY_FAIL") ->
-                "安装失败：复制模块文件被拒（${run.err ?: run.out.trim().take(200)}）"
-            run.ok -> "复制完成但 module.prop 未生成，请提供日志排查"
-            else -> "安装失败：${run.err ?: run.out.trim().take(200).ifBlank { "(无输出)" }}"
-        }
+        return SfMountBridge.install(java.io.File(stageDir, "bridge.zip"), MountTarget.GLASS)
     }
 
     private fun performExport(): String {

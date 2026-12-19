@@ -18,6 +18,14 @@ class SeedlingCardModeContractTest {
     // ---------- 卡序列 ----------
 
     @Test
+    fun lastExpandableCardGoneLeavesCompactStatus() {
+        val status = act("battery").copy(expandable = false)
+        assertTrue(SeedlingCardModePolicy.onlyCompact(listOf(status)))
+        assertTrue(!SeedlingCardModePolicy.onlyCompact(listOf(status, act("media").copy(expandable = true))))
+        assertTrue(!SeedlingCardModePolicy.onlyCompact(emptyList()))
+    }
+
+    @Test
     fun opShowsAllCards() {
         assertEquals(listOf("a", "b", "c"), SeedlingCardModePolicy.cardStack(Mode.OP, abc, null).map { it.id })
         assertEquals("OP 与展开 id 无关全显", listOf("a", "b", "c"), SeedlingCardModePolicy.cardStack(Mode.OP, abc, "b").map { it.id })
@@ -65,9 +73,12 @@ class SeedlingCardModeContractTest {
     }
 
     @Test
-    fun opDoesNotCycle_positiveControl() {
-        assertEquals("阳性对照：OP 全显不轮换", "a", SeedlingCardModePolicy.cycleExpanded(Mode.OP, abc, "a", 1))
-        assertEquals("c", SeedlingCardModePolicy.cycleExpanded(Mode.OP, abc, "c", -1))
+    fun opCyclesMainWhileKeepingTheStack() {
+        assertEquals("b", SeedlingCardModePolicy.cycleExpanded(Mode.OP, abc, "a", 1))
+        assertEquals("b", SeedlingCardModePolicy.cycleExpanded(Mode.OP, abc, "c", -1))
+        assertEquals("c", SeedlingCardModePolicy.cycleExpanded(Mode.OP, abc, "a", -1))
+        assertEquals("a", SeedlingCardModePolicy.cycleExpanded(Mode.OP, abc.take(1), "a", 1))
+        assertEquals(abc, SeedlingCardModePolicy.cardStack(Mode.OP, abc, "b"))
     }
 
     @Test

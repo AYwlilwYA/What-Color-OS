@@ -106,6 +106,12 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <provider
+            android:name=".provider.SfBridgeProvider"
+            android:authorities="${applicationId}.sfbridge"
+            android:exported="true"
+            android:permission="android.permission.STATUS_BAR_SERVICE" />
+
         <!-- 息屏照片跨进程通道：App 落盘、SystemUI 读；只对持 STATUS_BAR_SERVICE 的调用方开放 -->
         <provider
             android:name=".provider.AodPhotoProvider"

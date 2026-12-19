@@ -339,7 +339,7 @@ object SeedlingIslandWindow {
                 )
                 if (gateDone) {
                     scheduler.expandedId = if (finishedDir > 0) activity?.id else null
-                    if (finishedDir > 0) armAutoCollapse()
+                    if (finishedDir > 0 && activity != null) armAutoCollapse()
                 }
                 scheduleTickIfNeeded()
                 updateRecallRect(v)
@@ -399,6 +399,7 @@ object SeedlingIslandWindow {
             if (switchFrom != null) {
                 if (nowMs - v.cardSwitchStartMs >= CARD_SWITCH_MS) {
                     v.cardSwitchFrom = null
+                    if (!rectActive && !morphActive) forceTouchRegionRefresh(v)
                 } else {
                     anyActive = true
                 }
@@ -495,6 +496,10 @@ object SeedlingIslandWindow {
 
     /** 接收活动更新或按来源撤除活动。 */
     fun onActivity(a: SeedlingActivity?, ctx: Context?, sourceTag: String = "demo") {
+        if (Looper.myLooper() != mainHandler.looper) {
+            mainHandler.post { onActivity(a, ctx, sourceTag) }
+            return
+        }
         val previousActivity = activity
         val prevId = previousActivity?.id
         val prevLabel = previousActivity?.compact?.label
@@ -540,6 +545,8 @@ object SeedlingIslandWindow {
                 laneEpochMs = SystemClock.uptimeMillis()
                 startContentCrossfade(prevLabel ?: "")
             }
+        } else if (newMain != null && previousActivity != null && newMain.id != prevId) {
+            islandView?.beginCardSwitch(previousActivity, 1)
         }
         // 面板展开时抑制自动展开，避免下拉通知栏被岛弹开打断；锁屏态 NotificationShade 常驻不算拉下面板
         if (a != null && newMain != null && newMain.id == a.id && morphU < 0.3f &&
@@ -1077,14 +1084,18 @@ object SeedlingIslandWindow {
 
     /** 横滑隐藏当前活动并进入可召回队列。 */
     fun dismissIsland() {
+        val requestedId = activity?.id ?: return
         mainHandler.post {
             val previous = activity ?: return@post
+            if (previous.id != requestedId) return@post
             val id = previous.id
             val ok = scheduler.hide(id, SystemClock.elapsedRealtime())
             if (!ok) {
                 Lg.i(TAG, "seedling-island: dismiss refused (ringing timer) id=$id")
                 return@post
             }
+            autoCollapse.cancel()
+            mainHandler.removeCallbacks(autoCollapseRunnable)
             if (morphSpring.target > 0.5f) {
                 morphSpring.snap(0f)
                 morphU = 0f
@@ -1164,9 +1175,13 @@ object SeedlingIslandWindow {
             includeRegardlessOfKind = { SeedlingDemoCards.owns(it.id) },
             kindAllowed = { SeedlingTakeoverHook.kindSwitches().allows(it) },
         )
-        scheduler.expandedId = if (morphU > 0.5f || morphSpring.target > 0.5f) scheduler.expandedId ?: layout.main?.id else null
+        scheduler.expandedId = if (morphSpring.target > 0.5f) layout.main?.id else null
         stackCandidates = listOfNotNull(layout.main, layout.left, layout.right) + layout.queued
         stackQueuedCount = layout.queued.size
+        if (morphSpring.target > 0.5f && SeedlingCardModePolicy.onlyCompact(stackCandidates)) {
+            logThrottled("island-compact-only", "seedling-island: no expandable cards")
+            onTransitionEvent(SeedlingTransitionEvent(SeedlingAnimType.SHRINK_IN, longArrayOf(), lastPlaceholderWidthOr(), false))
+        }
         rescheduleExpiry()
         return layout
     }
@@ -1347,27 +1362,34 @@ object SeedlingIslandWindow {
 
     /** 处理空布局：若有已隐藏活动则保留召回待机热区，否则淡出撤窗。 */
     private fun handleEmptyLayout(previous: SeedlingActivity?) {
+        if (activity != null) return
         val v = islandView
         if (v == null || !attached) return
         cancelSlowTick()
+        autoCollapse.cancel()
+        mainHandler.removeCallbacks(autoCollapseRunnable)
+        mainHandler.removeCallbacks(idleHideRunnable)
+        v.cancelInteraction()
+        v.cardSwitchFrom = null
         v.exitActivity = previous
         bodyAlphaSpring.setTarget(0f)
+        forceTouchRegionRefresh(v)
         ensureAnimRunning()
         if (recallArmed && scheduler.hiddenCount() > 0) {
             logThrottled("seedling-island", "seedling-island: empty layout with hidden=${scheduler.hiddenCount()}, arming recall standby")
         }
-        v.requestLayout()
     }
 
     /** 进入仅保留挖孔召回热区的隐身待机态。 */
     private fun enterRecallOnlyStandby(v: IslandView) {
+        if (recallOnlyMode) return
         recallOnlyMode = true
         v.bodyAlpha = 0f
         bodyAlphaSpring.snap(0f)
         SeedlingStatusBarAvoid.pushOccupy()
         updateRecallRect(v)
         v.invalidate()
-        v.requestLayout()
+        forceTouchRegionRefresh(v)
         logThrottled("seedling-island", "seedling-island: recall standby active rect=$recallRect")
     }
 
@@ -1377,6 +1399,7 @@ object SeedlingIslandWindow {
         Choreographer.getInstance().removeFrameCallback(animCallback)
         cancelSlowTick()
         mainHandler.removeCallbacks(expiryRunnable)
+        mainHandler.removeCallbacks(idleHideRunnable)
         mainHandler.removeCallbacks(autoCollapseRunnable)
         autoCollapse.cancel()
         val v = islandView
@@ -1449,7 +1472,7 @@ object SeedlingIslandWindow {
             }
             return android.graphics.Region()
         }
-        if (bodyAlphaSpring.target <= 0.01f && v.bodyAlpha <= 0.01f) {
+        if (activity == null || bodyAlphaSpring.target <= 0.01f) {
             return android.graphics.Region()
         }
         val pad = (8f * density).toInt()
@@ -1975,25 +1998,35 @@ object SeedlingIslandWindow {
             }
         }
 
-        /** 开始一次换卡过渡：旧卡内容横移淡出，新卡反向横移淡入。 */
-        fun beginCardSwitch(from: SeedlingActivity, dir: Int) {
-            crossfade = null
-            crossfadeFromAlpha = 0f
-            crossfadeToAlpha = 1f
+        // 结束当前触摸并撤销尚未执行的点按和长按
+        fun cancelInteraction() {
             actionRects.clear()
             seekBarRect.setEmpty()
             ignoreUntilDown = true
             seekDragActive = false
             longPressTarget = null
+            downAction = null
+            mainHandler.removeCallbacks(releaseCardPress)
             mainHandler.removeCallbacks(longPressRunnable)
             mainHandler.removeCallbacks(collapseAfterPress)
             setPressedCard(null)
             dragSpringX.setTarget(0f)
             dragSpringY.setTarget(0f)
-            resumeAutoCollapse()
-            cardSwitchFrom = from
-            cardSwitchStartMs = SystemClock.uptimeMillis()
-            cardSwitchDir = if (dir >= 0) 1 else -1
+        }
+
+        // 从当前动画位置接续切卡
+        fun beginCardSwitch(from: SeedlingActivity, dir: Int) {
+            crossfade = null
+            crossfadeFromAlpha = 0f
+            crossfadeToAlpha = 1f
+            cancelInteraction()
+            if (morphSpring.target > 0.5f && morphDirection == 0) armAutoCollapse() else resumeAutoCollapse()
+            val start = SeedlingCardSwitch.retarget(
+                cardSwitchFrom, from, activity?.id, cardSwitchStartMs, cardSwitchDir, SystemClock.uptimeMillis(), dir,
+            )
+            cardSwitchFrom = start.outgoing
+            cardSwitchStartMs = start.atMs
+            cardSwitchDir = start.direction
             logThrottled("island-switch", "seedling-island: switch from=${from.kind} to=${activity?.kind} dir=$cardSwitchDir count=${stackCandidates.size}")
             ensureAnimRunning()
             invalidate()
@@ -2627,11 +2660,12 @@ object SeedlingIslandWindow {
                 ct += rowH + gap
                 if (alpha <= 0.01f) return@forEachIndexed
                 val localLeft = left - bodyOffsetX
-                val localTop = r.top - bodyOffsetY
+                val slide = SeedlingCardReveal.slideOffsetPx(reveal, 12f * d)
+                val localTop = r.top - bodyOffsetY + slide
                 cardStackHits += ActionHit(RectF(localLeft, localTop, localLeft + w, localTop + rowH), a.id)
                 val layerSave = canvas.saveLayerAlpha(r, (alpha * 255f).toInt().coerceIn(0, 255))
                 val cardSave = canvas.save()
-                canvas.translate(0f, SeedlingCardReveal.slideOffsetPx(reveal, 12f * d))
+                canvas.translate(0f, slide)
                 scalePressedCard(canvas, a.id, r.centerX(), r.centerY())
 
                 if (glassOn) {
@@ -2650,8 +2684,12 @@ object SeedlingIslandWindow {
                 }
 
                 val savedSeek = RectF(seekBarRect)
+                val firstButton = actionRects.size
                 stackSecondaryDrawing = true
                 drawCardContent(canvas, a, left, rowTop, w, rowH, d)
+                if (slide != 0f) {
+                    for (i in firstButton until actionRects.size) actionRects[i].rect.offset(0f, slide)
+                }
                 stackSecondaryDrawing = false
                 canvas.restoreToCount(cardSave)
                 canvas.restoreToCount(layerSave)
@@ -3004,13 +3042,19 @@ object SeedlingIslandWindow {
         private val velocityTracker = VelocityTracker.obtain()
         private var longPressFired = false
         private var ignoreUntilDown = false
+        private var downMainId: String? = null
+        private var downAction: CardButtonHit? = null
+        private var hadMultipleOnDown = false
+        private var movedBeyondSlop = false
+        private var downDuringSwitch = false
         private var longPressTarget: SeedlingActivity? = null
         private val releaseCardPress = Runnable { setPressedCard(null) }
         private val collapseAfterPress = Runnable {
             if (isAttachedToWindow && morphU > 0.5f) toggleMorph()
         }
         private val longPressRunnable = Runnable {
-            val target = longPressTarget ?: return@Runnable
+            if (!isAttachedToWindow || activity?.id != downMainId) return@Runnable
+            val target = stackCandidates.firstOrNull { it.id == longPressTarget?.id } ?: return@Runnable
             longPressFired = true
             setPressedCard(null)
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -3049,12 +3093,19 @@ object SeedlingIslandWindow {
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (activity == null) return false
+                    mainHandler.removeCallbacks(longPressRunnable)
                     mainHandler.removeCallbacks(releaseCardPress)
                     mainHandler.removeCallbacks(collapseAfterPress)
                     setPressedCard(null)
                     downX = event.x
                     downY = event.y
                     downAtMs = SystemClock.uptimeMillis()
+                    downMainId = activity?.id
+                    hadMultipleOnDown = stackCandidates.size > 1
+                    movedBeyondSlop = false
+                    downDuringSwitch = cardSwitchFrom != null
+                    seekDragActive = false
                     longPressFired = false
                     pauseAutoCollapse()
                     idleHide.touch(downAtMs)
@@ -3066,7 +3117,9 @@ object SeedlingIslandWindow {
                     dragOffsetY = 0f
 
                     val (downLx, downLy) = toBodyLocal(event.x, event.y)
-                    if (morphU > 0.5f && !seekBarRect.isEmpty && seekBarRect.contains(downLx, downLy)) {
+                    downAction = if (morphU > 0.5f && !downDuringSwitch)
+                        actionRects.firstOrNull { it.rect.contains(downLx, downLy) } else null
+                    if (morphU > 0.5f && !downDuringSwitch && !seekBarRect.isEmpty && seekBarRect.contains(downLx, downLy)) {
                         seekDragActive = true
                         seekDragFraction = ((downLx - seekBarRect.left) / seekBarRect.width()).coerceIn(0f, 1f)
                         invalidate()
@@ -3076,7 +3129,7 @@ object SeedlingIslandWindow {
                     val hit = secondary.firstOrNull { it.rect.contains(downLx, downLy) }
                     longPressTarget = if (hit == null) activity else stackCandidates.firstOrNull { it.id == hit.id }
                     setPressedCard(longPressTarget?.id?.takeIf { morphU > 0.5f })
-                    if (longPressTarget != null) {
+                    if (!downDuringSwitch && downAction == null && longPressTarget != null) {
                         mainHandler.postDelayed(longPressRunnable, ViewConfiguration.getLongPressTimeout().toLong())
                     }
                     return true
@@ -3091,6 +3144,7 @@ object SeedlingIslandWindow {
                     val rawDx = event.x - downX
                     val rawDy = event.y - downY
                     if (abs(rawDx) > slop || abs(rawDy) > slop) {
+                        movedBeyondSlop = true
                         mainHandler.removeCallbacks(longPressRunnable)
                         setPressedCard(null)
                         val maxDrag = 28f * d
@@ -3107,6 +3161,10 @@ object SeedlingIslandWindow {
                 MotionEvent.ACTION_UP -> {
                     mainHandler.removeCallbacks(longPressRunnable)
                     resumeAutoCollapse()
+                    if (activity?.id != downMainId) {
+                        cancelInteraction()
+                        return true
+                    }
                     dragSpringX.setTarget(0f)
                     dragSpringY.setTarget(0f)
                     if (abs(dragOffsetX) > 0.5f || abs(dragOffsetY) > 0.5f) {
@@ -3115,7 +3173,7 @@ object SeedlingIslandWindow {
 
                     val dx = event.x - downX
                     val dy = event.y - downY
-                    val tap = abs(dx) <= slop && abs(dy) <= slop
+                    val tap = !movedBeyondSlop && abs(dx) <= slop && abs(dy) <= slop
                     val pressDelay = if (tap && pressedCardId != null) {
                         (95L - (SystemClock.uptimeMillis() - downAtMs)).coerceAtLeast(0L)
                     } else 0L
@@ -3141,11 +3199,10 @@ object SeedlingIslandWindow {
                     val vy = velocityTracker.yVelocity
                     val gesture = SeedlingGesturePolicy.classify(
                         dx, dy, vx, vy, slop, d,
-                        expanded = morphU > 0.5f,
-                        hasSatellites = morphU < 0.3f && stackCandidates.size > 1,
+                        expanded = morphSpring.target > 0.5f,
+                        hasSatellites = hadMultipleOnDown || stackCandidates.size > 1,
                         cardSwipeFloating = SeedlingDisplayRules().cardSwipeFloating,
                         launchableSource = SeedlingOpenSourcePolicy.launchablePackage(activity?.source),
-                        appleCycle = SeedlingTakeoverHook.takeoverCardMode() == SeedlingCardModePolicy.Mode.APPLE,
                     )
                     when (gesture) {
                         SeedlingGesturePolicy.Gesture.FLING_DISMISS -> {
@@ -3172,9 +3229,9 @@ object SeedlingIslandWindow {
                         -> {
                             val dir = if (gesture == SeedlingGesturePolicy.Gesture.CARD_CYCLE_LEFT) 1 else -1
                             val newId = SeedlingCardModePolicy.cycleExpanded(
-                                SeedlingCardModePolicy.Mode.APPLE, stackCandidates, scheduler.expandedId, dir,
+                                SeedlingTakeoverHook.takeoverCardMode(), stackCandidates, activity?.id, dir,
                             )
-                            if (newId != null && newId != scheduler.expandedId) {
+                            if (newId != null && newId != activity?.id) {
                                 val prevAct = activity
                                 scheduler.expandedId = newId
                                 val nl = relayout()
@@ -3202,9 +3259,10 @@ object SeedlingIslandWindow {
                         SeedlingGesturePolicy.Gesture.NONE -> {}
                     }
 
-                    if (cardSwitchFrom != null) return true
+                    if (!tap || downDuringSwitch || cardSwitchFrom != null) return true
                     val (upLx, upLy) = toBodyLocal(event.x, event.y)
                     val hit = actionRects.firstOrNull { it.rect.contains(upLx, upLy) }
+                    if (hit?.activityId != downAction?.activityId || hit?.action != downAction?.action) return true
                     if (tap && hit != null && morphU > 0.5f) {
                         if (!hit.action.enabled) return true
                         val target = scheduler.get(hit.activityId) ?: return true
@@ -3218,7 +3276,11 @@ object SeedlingIslandWindow {
                         }
                         return true
                     }
-                    val stackHit = if (!tap) null else cardStackHits.firstOrNull { it.rect.contains(upLx, upLy) }
+                    val stackHit = cardStackHits.firstOrNull { it.rect.contains(upLx, upLy) }
+                    val satHit = satelliteRects.firstOrNull { it.rect.contains(upLx, upLy) }
+                    val upTarget = if (morphU > 0.5f) stackHit else satHit
+                    if ((upTarget?.id ?: activity?.id) != longPressTarget?.id) return true
+                    if (upTarget != null && stackCandidates.none { it.id == upTarget.id }) return true
                     if (stackHit == null && morphU > 0.5f && cardStackHits.isNotEmpty()) {
                         logThrottled(
                             "island-stack-miss",
@@ -3242,7 +3304,6 @@ object SeedlingIslandWindow {
                         requestLayout()
                         return true
                     }
-                    val satHit = satelliteRects.firstOrNull { it.rect.contains(upLx, upLy) }
                     if (tap && satHit != null && morphU < 0.3f) {
                         logThrottled("island-satellite", "seedling-island: satellite promoted id=${satHit.id}")
                         promoteSatellite(satHit.id)
@@ -3263,7 +3324,13 @@ object SeedlingIslandWindow {
                         ) {
                             val opened = SeedlingOpenSourcePolicy.launchablePackage(current.source) &&
                                 openSourceForActivity(current)
-                            if (opened || !SeedlingOpenSourcePolicy.fallbackExpandOnOpenFail(current.expandable)) return true
+                            if (opened) return true
+                            if (!SeedlingOpenSourcePolicy.fallbackExpandOnOpenFail(current.expandable)) {
+                                val next = SeedlingCardModePolicy.groupTarget(current, stackCandidates) ?: return true
+                                promoteSatellite(next.id)
+                                if (activity?.id != next.id) return true
+                                logThrottled("island-group", "seedling-island: expand group from=${current.kind} to=${next.kind}")
+                            }
                         }
                         if (pressDelay > 0L) {
                             mainHandler.postDelayed(collapseAfterPress, pressDelay)
@@ -3271,21 +3338,14 @@ object SeedlingIslandWindow {
                     }
                     return true
                 }
-                MotionEvent.ACTION_CANCEL -> {
-                    mainHandler.removeCallbacks(longPressRunnable)
-                    mainHandler.removeCallbacks(releaseCardPress)
-                    mainHandler.removeCallbacks(collapseAfterPress)
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
+                    val wasSeeking = seekDragActive
+                    cancelInteraction()
                     resumeAutoCollapse()
-                    setPressedCard(null)
-                    dragSpringX.setTarget(0f)
-                    dragSpringY.setTarget(0f)
                     if (abs(dragOffsetX) > 0.5f || abs(dragOffsetY) > 0.5f) {
                         ensureAnimRunning()
                     }
-                    if (seekDragActive) {
-                        seekDragActive = false
-                        invalidate()
-                    }
+                    if (wasSeeking) invalidate()
                     return true
                 }
             }

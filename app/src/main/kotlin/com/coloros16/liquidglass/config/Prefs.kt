@@ -31,6 +31,9 @@ object Prefs {
     // ---------- 总开关 ----------
     /** 模块总开关，默认关闭（false = 模块完全不生效） */
     const val KEY_MASTER = "master_enabled"
+    const val KEY_LIST_FOLD_ENABLE = "list_fold_enable"
+    const val KEY_ICON_ORBIT_ENABLE = "icon_orbit_enable"
+    const val KEY_ICON_GRAVITY_ENABLE = "icon_gravity_enable"
 
     /** 循环崩守卫账本：窗口内到达安装点的 SystemUI pid 时间戳表（`ts,pid;ts,pid`），触发后清空。 */
     const val KEY_CRASH_GUARD_PIDS = "crash_guard_pids"

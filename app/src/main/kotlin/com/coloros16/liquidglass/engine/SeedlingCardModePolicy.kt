@@ -19,17 +19,26 @@ object SeedlingCardModePolicy {
     }
 
     /**
-     * APPLE 横滑轮换：direction>0 下一张 / <0 上一张，环形 wrap；
-     * OP 不轮换（全显）返回原 id；direction=0 不动。空候选返回 null。
+     * 两种布局的横滑都按候选顺序环形切换主卡。
      */
     fun cycleExpanded(mode: Mode, candidates: List<SeedlingActivity>, currentId: String?, direction: Int): String? {
         if (candidates.isEmpty()) return null
-        if (mode == Mode.OP || direction == 0) return currentId ?: candidates.first().id
+        if (direction == 0) return currentId ?: candidates.first().id
+        if (mode == Mode.OP && candidates.size == 1) return candidates.first().id
         val found = candidates.indexOfFirst { it.id == currentId }
         val idx = if (found < 0) 0 else found
         val n = candidates.size
         val next = ((idx + direction) % n + n) % n
         return candidates[next].id
+    }
+
+    fun onlyCompact(candidates: List<SeedlingActivity>): Boolean =
+        candidates.isNotEmpty() && candidates.none { it.expandable }
+
+    // 系统状态无法直接打开时，选择同组可展开的活动
+    fun groupTarget(current: SeedlingActivity, candidates: List<SeedlingActivity>): SeedlingActivity? {
+        if (current.expandable || current.source != SeedlingStatusPolicy.SOURCE) return null
+        return candidates.firstOrNull { it.id != current.id && it.expandable }
     }
 
     /** OP 竖排第 index 张卡顶 = 首卡顶 + index×(卡高+间距)。 */

@@ -15,7 +15,7 @@ ng() { total=$((total + 1)); fails=$((fails + 1)); echo "FAIL $1 got=[$2]"; }
 
 # 从 Kotlin raw string 提取脚本并还原 ${'$'} 转义
 SCRIPT="$OUT/post-fs-data-under-test.sh"
-awk '/private val POST_FS_DATA_SH = """$/{f=1;next} f&&/"""\.trimIndent\(\)/{f=0} f{sub(/^        /,""); gsub(/\$\{.\$.\}/,"$"); print}' "$PACKER" > "$SCRIPT"
+awk '{sub(/\r$/, "")} /private val POST_FS_DATA_SH = """$/{f=1;next} f&&/"""\.trimIndent\(\)/{f=0} f{sub(/^        /,""); gsub(/\$\{.\$.\}/,"$"); print}' "$PACKER" > "$SCRIPT"
 [ -s "$SCRIPT" ] || { echo "FAIL postfs-extract 空"; exit 1; }
 grep -q 'state 缺失=首装/重置 放行' "$SCRIPT" || { echo "FAIL postfs-extract 内容不符"; exit 1; }
 

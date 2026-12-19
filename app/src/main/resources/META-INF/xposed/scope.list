@@ -17,6 +17,7 @@
 # - com.coloros.note：笔记（COUI 弹窗菜单）
 # - com.coloros.weather2：天气（COUI 弹窗菜单）
 com.android.systemui
+com.android.settings
 com.android.launcher
 com.coloros.gallery3d
 com.coloros.calculator

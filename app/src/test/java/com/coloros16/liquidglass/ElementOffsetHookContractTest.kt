@@ -14,7 +14,7 @@ import java.io.File
 class ElementOffsetHookContractTest {
 
     private fun src(relative: String): String =
-        File("src/main/kotlin/com/coloros16/liquidglass/$relative").readText()
+        File("src/main/kotlin/com/coloros16/liquidglass/$relative").readText().replace("\r\n", "\n")
 
     /** 表达式体函数（`= ... { }`）的 `body` 只截到 lambda，签名右侧同属函数，需按区段取。 */
     private fun region(text: String, fn: String): String {

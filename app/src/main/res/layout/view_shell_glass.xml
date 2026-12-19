@@ -24,6 +24,7 @@
                 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingHorizontal="15dp" android:paddingVertical="13dp">
                     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
                         <com.google.android.material.button.MaterialButton android:id="@+id/glassBtnGetModule" style="@style/ShellBtnOutlined" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/settings_sf_get_module" />
+                        <com.google.android.material.button.MaterialButton android:id="@+id/glassBtnMount" style="@style/ShellBtnOutlined" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="@string/mount_title" />
                         <com.google.android.material.button.MaterialButton android:id="@+id/glassBtnDalog" style="@style/ShellBtnOutlined" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="@string/settings_glass_test_entry" />
                     </LinearLayout>
                 </LinearLayout>

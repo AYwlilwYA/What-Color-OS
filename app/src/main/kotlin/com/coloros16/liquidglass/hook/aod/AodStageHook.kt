@@ -51,6 +51,7 @@ import com.coloros16.liquidglass.engine.effect.EffectCatalog
 import com.coloros16.liquidglass.engine.effect.EffectFamily
 import com.coloros16.liquidglass.engine.KeyedTtlCache
 import com.coloros16.liquidglass.engine.LockOnlyLayerPolicy
+import com.coloros16.liquidglass.engine.LockPanelVisibility
 import com.coloros16.liquidglass.engine.MoonLandingGate
 import com.coloros16.liquidglass.engine.MoonSceneCamera
 import com.coloros16.liquidglass.engine.PhotoStyleMotion
@@ -273,6 +274,8 @@ object AodStageHook {
     private val widgetNames = ConcurrentHashMap<String, String>()
 
     @Volatile private var widgetLayer: LockWidgetLayer? = null
+    private val panelVisibility = LockPanelVisibility()
+    private var widgetOnAod = false
     @Volatile private var extraPillLayer: ExtraPillLayer? = null
 
     /** 解锁界面（密码盘）在场：自绘钟与锁屏小组件让位，层内铺压暗。 */
@@ -328,8 +331,69 @@ object AodStageHook {
         hook += mountLifecycle(api, loader, CLASS_SHADE_ROOT, "窗口根")
         hook += mountAodInvalidate(api, loader)
         installed = hook > 0
+        if (installed) mountPanelSignals(api, loader)
         val stale = sweepStaleOnInstall()
         Lg.i(TAG, "stage-install hook=$hook/3 installed=$installed gate=${refreshGate()} stale=$stale")
+    }
+
+    // 监听原厂锁屏快捷设置进度与状态栏实际落位
+    private fun mountPanelSignals(api: XposedInterface, loader: ClassLoader) {
+        runCatching {
+            val cls = Class.forName("com.android.systemui.statusbar.phone.StatusBarKeyguardViewManager", false, loader)
+            val method = cls.getDeclaredMethod("setQsExpansion", Float::class.javaPrimitiveType)
+            api.hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept { chain ->
+                val result = chain.proceed()
+                val fraction = chain.getArg(0) as? Float
+                if (fraction != null) onPanelSignal(fraction, null)
+                result
+            }
+            Lg.i(TAG, "stage-panel-hook setQsExpansion")
+        }.onFailure { Lg.i(TAG, "stage-panel-miss setQsExpansion ${it.javaClass.simpleName}") }
+        runCatching {
+            val cls = Class.forName("com.android.systemui.statusbar.StatusBarStateControllerImpl", false, loader)
+            val method = cls.getDeclaredMethod("setState", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+            val current = cls.getMethod("getState")
+            api.hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept { chain ->
+                val result = chain.proceed()
+                val state = runCatching { current.invoke(chain.getThisObject()) as? Int }.getOrNull()
+                if (state != null) onPanelSignal(null, state)
+                result
+            }
+            Lg.i(TAG, "stage-panel-hook setState")
+        }.onFailure { Lg.i(TAG, "stage-panel-miss setState ${it.javaClass.simpleName}") }
+    }
+
+    // 开合边沿同步舞台与独立组件，收起直接复用原有绘制状态
+    private fun onPanelSignal(fraction: Float?, state: Int?) {
+        if (!installed) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onPanelSignal(fraction, state) }
+            return
+        }
+        val changed = if (fraction != null) panelVisibility.updateQs(fraction)
+            else panelVisibility.updateStatus(state ?: return)
+        if (!changed) return
+        for (layer in mounted.values.toList()) syncPanelStage(layer)
+        syncPanelExtras()
+        Lg.i(TAG, "stage-panel qs=$fraction state=$state covered=${panelVisibility.covered(false)} layers=${mounted.size}")
+    }
+
+    // 舞台保持挂载与帧泵，密码盘仍由原有压暗层接管
+    private fun syncPanelStage(layer: AodTransitionLayer) {
+        val covered = panelVisibility.covered(layer.surface == SceneState.AOD, layer.transitionPlaying)
+        val alpha = if (covered && !bouncerVisible) 0f else 1f
+        if (layer.alpha != alpha) layer.alpha = alpha
+    }
+
+    // 附加层不可见时不参与触摸分发
+    private fun syncPanelExtras() {
+        widgetLayer?.let { setPanelVisibility(it, panelVisibility.covered(widgetOnAod)) }
+        extraPillLayer?.let { setPanelVisibility(it, panelVisibility.covered(false)) }
+    }
+
+    private fun setPanelVisibility(view: View, covered: Boolean) {
+        val next = if (covered || bouncerVisible) View.INVISIBLE else View.VISIBLE
+        if (view.visibility != next) view.visibility = next
     }
 
     /** 壁纸引擎新帧落定：只重绘正在消费共享效果帧的锁屏舞台层。 */
@@ -671,6 +735,8 @@ object AodStageHook {
         anchorKeys.clear()
         throttleAt.clear()
         widgetNames.clear()
+        panelVisibility.reset()
+        widgetOnAod = false
         displayCache = null
         styleCache = null
         clockHiddenCache = null
@@ -870,6 +936,7 @@ object AodStageHook {
                 } else {
                     ensureStillFrameDriver(layer)
                 }
+                syncPanelStage(layer)
             } catch (t: Throwable) {
                 Lg.e(TAG, "stage-pump-err ${t.javaClass.simpleName}: ${t.message}", t)
             }
@@ -4016,6 +4083,8 @@ object AodStageHook {
             created
         }
         widgetLayer = target
+        widgetOnAod = surface == EditSurface.AOD
+        syncPanelExtras()
         target.alpha = if (bouncerVisible) 0f else 1f
         // 息屏面用息屏配置、锁屏面用锁屏配置：两者各有一套摆放，混用会让息屏照搬锁屏位置
         val layout = layoutFor(surface)
@@ -4059,10 +4128,12 @@ object AodStageHook {
             var layers = 0
             for (layer in mounted.values.toList()) {
                 layer.bindBouncerVeil(visible)
+                syncPanelStage(layer)
                 layers++
             }
             widgetLayer?.alpha = if (visible) 0f else 1f
             extraPillLayer?.alpha = if (visible) 0f else 1f
+            syncPanelExtras()
             Lg.i(
                 TAG,
                 "stage-bouncer visible=$visible layers=$layers " +
@@ -4158,6 +4229,7 @@ object AodStageHook {
             created
         }
         extraPillLayer = target
+        syncPanelExtras()
         target.alpha = if (bouncerVisible) 0f else 1f
         target.bind(settings) { typeId -> settings.pillContent(typeId) }
         target.onTap = { pill -> ExtraPillActions.perform(host.context, settings.pillContent(pill.typeId)) }

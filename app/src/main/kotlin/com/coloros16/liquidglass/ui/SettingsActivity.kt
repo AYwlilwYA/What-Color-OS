@@ -1081,6 +1081,9 @@ class SettingsActivity : AppCompatActivity() {
         FuncSub(R.string.settings_clear_all_btn_glass, "deskobj", "最近任务 清除"),
         FuncSub(R.string.settings_edit_toolbar_glass, "deskedit", "整理 完成"),
         FuncSub(R.string.settings_edit_toolbtn_glass, "deskedit", "工具条"),
+        FuncSub(R.string.motion_list_fold, "launcher", "滑动列表 折叠 展开"),
+        FuncSub(R.string.motion_icon_orbit, "launcher", "图标 翻页 旋转 聚散"),
+        FuncSub(R.string.motion_icon_gravity, "launcher", "图标 重力 物理 摇晃"),
         FuncSub(R.string.settings_anim_open_enabled, "launcher", "动画 打开"),
         FuncSub(R.string.settings_anim_close_enabled, "launcher", "动画 关闭"),
         FuncSub(R.string.settings_anim_break_enabled, "launcher", "动画 打断"),
@@ -1290,7 +1293,12 @@ class SettingsActivity : AppCompatActivity() {
             writePrefString(Prefs.KEY_RENDER_MODE, mode)
         }
 
-        view.findViewById<View>(R.id.glassBtnGetModule).setOnClickListener { showModuleInstallDialog() }
+        view.findViewById<View>(R.id.glassBtnGetModule).setOnClickListener {
+            if (SfLocalModule.regionsOnly(this)) {
+                android.widget.Toast.makeText(this, SfLocalModule.REGION_NOTE, android.widget.Toast.LENGTH_LONG).show()
+            } else showModuleInstallDialog()
+        }
+        view.findViewById<View>(R.id.glassBtnMount).setOnClickListener { SfMountBridge.show(this) }
         view.findViewById<View>(R.id.glassBtnDalog).setOnClickListener { showGlassTestDialog() }
 
         val styleList = view.findViewById<LinearLayout>(R.id.glassStyleList)
@@ -4044,6 +4052,9 @@ class SettingsActivity : AppCompatActivity() {
     private fun bindLauncherPage(view: View) {
         bindAnim(view)
         bindAnimTiltControls(view)
+        bindGlassSwitch(view, R.id.switchListFold, Prefs.KEY_LIST_FOLD_ENABLE, false)
+        bindGlassSwitch(view, R.id.switchIconOrbit, Prefs.KEY_ICON_ORBIT_ENABLE, false)
+        bindGlassSwitch(view, R.id.switchIconGravity, Prefs.KEY_ICON_GRAVITY_ENABLE, false)
     }
 
     /** 流体云：只保留指向玻璃页的入口。 */

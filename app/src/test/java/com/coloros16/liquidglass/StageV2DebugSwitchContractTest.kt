@@ -11,7 +11,7 @@ import java.io.File
  */
 class StageV2DebugSwitchContractTest {
 
-    private fun src(relative: String): String = File("src/main/$relative").readText()
+    private fun src(relative: String): String = File("src/main/$relative").readText().replace("\r\n", "\n")
 
     @Test
     fun debugPageCarriesTheSwitch() {

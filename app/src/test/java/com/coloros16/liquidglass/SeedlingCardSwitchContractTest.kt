@@ -31,6 +31,61 @@ class SeedlingCardSwitchContractTest {
     }
 
     @Test
+    fun interruptedReversePreservesOffsetsAndAlpha() {
+        val a = SeedlingActivity("a", "demo", SeedlingKind.MEDIA)
+        val b = a.copy(id = "b")
+        for (elapsed in listOf(0L, 30L, 130L, 228L)) {
+            for (dir in listOf(-1, 1)) {
+                val now = 1000L + elapsed
+                val old = SeedlingCardSwitch.sample(elapsed, 400f, dir)
+                val start = SeedlingCardSwitch.retarget(a, b, a.id, 1000L, dir, now, -dir)
+                val next = SeedlingCardSwitch.sample(now - start.atMs, 400f, start.direction)
+                assertEquals(b, start.outgoing)
+                assertEquals(old.outgoingX, next.incomingX, 0.0001f)
+                assertEquals(old.incomingX, next.outgoingX, 0.0001f)
+                assertEquals(1f - old.incomingAlpha, next.incomingAlpha, 0.00001f)
+            }
+        }
+    }
+
+    @Test
+    fun rapidThirdCardKeepsDominantOutgoing() {
+        val a = SeedlingActivity("a", "demo", SeedlingKind.MEDIA)
+        val b = a.copy(id = "b")
+        val early = SeedlingCardSwitch.retarget(a, b, "c", 1000L, 1, 1050L, 1)
+        assertEquals(a, early.outgoing)
+        assertEquals(1000L, early.atMs)
+        val late = SeedlingCardSwitch.retarget(a, b, "c", 1000L, 1, 1280L, 1)
+        assertEquals(b, late.outgoing)
+        assertEquals(1280L, late.atMs)
+    }
+
+    @Test
+    fun statusTapTargetsExpandableSiblingOnly() {
+        val charging = SeedlingActivity("charging", SeedlingStatusPolicy.SOURCE, SeedlingKind.STATUS, expandable = false)
+        val media = SeedlingActivity("media", "demo", SeedlingKind.MEDIA, expandable = true)
+        val pool = listOf(charging, charging.copy(id = "headset"), media)
+        assertEquals(media, SeedlingCardModePolicy.groupTarget(charging, pool))
+        assertEquals(null, SeedlingCardModePolicy.groupTarget(charging, pool.take(2)))
+        assertEquals(null, SeedlingCardModePolicy.groupTarget(charging.copy(source = "other"), pool))
+        assertEquals(null, SeedlingCardModePolicy.groupTarget(media, pool))
+    }
+
+    @Test
+    fun expandedMultiCardSwipesNeverDismiss() {
+        fun swipe(dx: Float, vx: Float, multi: Boolean) =
+            SeedlingGesturePolicy.classify(dx, 2f, vx, 0f, 8, 2f, true, multi)
+        assertEquals(SeedlingGesturePolicy.Gesture.CARD_CYCLE_LEFT, swipe(-90f, -660f, true))
+        assertEquals(SeedlingGesturePolicy.Gesture.CARD_CYCLE_RIGHT, swipe(90f, 0f, true))
+        assertEquals(SeedlingGesturePolicy.Gesture.FLING_DISMISS, swipe(90f, 660f, false))
+        assertEquals(SeedlingGesturePolicy.Gesture.CARD_COLLAPSE,
+            SeedlingGesturePolicy.classify(0f, -90f, 0f, 0f, 8, 2f, true, true))
+        assertTrue(src.contains("hasSatellites = hadMultipleOnDown || stackCandidates.size > 1"))
+        assertTrue(src.contains("SeedlingCardModePolicy.groupTarget(current, stackCandidates)"))
+        assertTrue(src.contains("SeedlingCardSwitch.retarget("))
+    }
+
+    @Test
     fun repeatedSwipesReachEveryCard() {
         val scheduler = SeedlingScheduler()
         for (id in listOf("a", "b", "c", "d")) scheduler.upsert(SeedlingActivity(id, id, SeedlingKind.MEDIA))

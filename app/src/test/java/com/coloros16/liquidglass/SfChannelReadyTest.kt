@@ -7,6 +7,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SfChannelReadyTest {
+    @Test fun inactiveBridgeFallsBack() {
+        for (message in listOf("INACTIVE", "GATED")) {
+            assertFalse(SfGlassChannel.classifyProbe(message).first)
+        }
+    }
+
 
     @Test
     fun moduleAbsentMeansUnavailable() {

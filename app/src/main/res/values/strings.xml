@@ -58,7 +58,7 @@
     <string name="settings_func_panel">下拉中心</string>
     <string name="settings_func_panel_desc">通知中心时钟 · 控制中心 · 音量面板</string>
     <string name="settings_func_launcher">桌面 Launcher</string>
-    <string name="settings_func_launcher_desc">打开 / 关闭 / 打断动画 · 弹性参数 · 桌面倾斜动画</string>
+    <string name="settings_func_launcher_desc">图标旋转聚散 · 重力图标 · 列表折叠 · 应用动画</string>
     <string name="settings_func_seedling">流体云</string>
     <string name="settings_func_seedling_desc">场景显示规则</string>
     <string name="settings_func_aod">息屏与壁纸</string>
@@ -1424,4 +1424,14 @@
     <string name="lock_widget_music">音乐</string>
     <string name="lock_widget_battery">电量</string>
     <string name="lock_widget_steps">步数</string>
+    <string name="motion_group">交互动效</string>
+    <string name="motion_list_fold">列表折叠</string>
+    <string name="motion_list_fold_desc">滑动时，每行从中间向左右展开。可把任意应用加入模块作用域，重开应用后对兼容列表生效。</string>
+    <string name="motion_icon_orbit">图标旋转聚散</string>
+    <string name="motion_icon_orbit_desc">左右翻页时，桌面图标随手势旋转、聚拢再散开。</string>
+    <string name="motion_icon_gravity">重力图标</string>
+    <string name="motion_icon_gravity_desc">在桌面用力摇晃手机，让图标落下。倾斜手机改变重力方向，轻点退出。</string>
+    <string name="mount_title">管理系统挂载</string>
+    <string name="mount_enable">启用挂载</string>
+    <string name="mount_disable">停用挂载</string>
 </resources>

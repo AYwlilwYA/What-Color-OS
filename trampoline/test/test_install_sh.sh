@@ -1,11 +1,12 @@
 #!/bin/bash
 # install.sh（打包器动态生成模板）行为单测：提取模板 + 渲染设备参数 → 宿主 sh 跑安装判定表
-# 表：SRC_BAD / NOT_COLOROS / SELF_COPY / INSTALLED / 回显标记齐全（SfUiStubs 分支消费）
+# 表：SRC_BAD / NOT_COLOROS / SELF_COPY / INSTALLED / 回显标记齐全
 set -u
 T=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(cd "$T/.." && pwd)
 PACKER="$ROOT/app/src/main/kotlin/com/coloros16/liquidglass/ui/SfModulePacker.kt"
 STUBS="$ROOT/app/src/main/kotlin/com/coloros16/liquidglass/ui/SfUiStubs.kt"
+BRIDGE="${STUBS%/*}/SfMountBridge.kt"
 OUT="$T/test/out"
 mkdir -p "$OUT/install-bin"
 total=0
@@ -16,7 +17,7 @@ ng() { total=$((total + 1)); fails=$((fails + 1)); echo "FAIL $1 got=[$2]"; }
 
 # 从 Kotlin raw string 提取模板 → 还原 ${'$'} 转义 → 渲染 MODULE_ID/REAL_SO_PATH（模拟 Kotlin 插值）
 SCRIPT="$OUT/install-under-test.sh"
-awk '/private fun installSh\(\): String = """$/{f=1;next} f&&/"""\.trimIndent\(\)/{f=0} f{sub(/^        /,""); gsub(/\$\{.\$.\}/,"$"); print}' "$PACKER" > "$SCRIPT.raw"
+awk '{sub(/\r$/, "")} /private fun installSh\(\): String = """$/{f=1;next} f&&/"""\.trimIndent\(\)/{f=0} f{sub(/^        /,""); gsub(/\$\{.\$.\}/,"$"); print}' "$PACKER" > "$SCRIPT.raw"
 [ -s "$SCRIPT.raw" ] || { echo "FAIL install-extract 空"; exit 1; }
 sed -e 's|\$MODULE_ID|lg_sf_channel|g' \
     -e 's|\$REAL_SO_PATH|/system_ext/lib64/oplusex/libdisplayppex.so|g' \
@@ -102,15 +103,13 @@ out=$(LG_MODDIR="$WORK/mod" LG_FEATURE_PATH="$WORK/feature.so" sh "$WORK/mod/ins
 [ "$out" = "SELF_COPY" ] && ok "install-self-copy" || ng "install-self-copy" "$out"
 [ -f "$WORK/mod/module.prop" ] && ok "install-self-copy-untouched" || ng "install-self-copy-untouched" "mod 被清"
 
-# I5 回显标记与 SfUiStubs 分支一一对齐（防 UI 分支悬空）
+# 核对手动安装脚本标记和管理器直装入口。
 for mark in INSTALLED SRC_BAD SELF_COPY NOT_COLOROS RM_FAIL MKDIR_FAIL COPY_FAIL MISSING; do
-    grep -qE "echo \"?$mark\"?" "$SCRIPT" || { ng "install-mark-$mark" "脚本缺 $mark"; continue; }
-    if [ "$mark" = "MISSING" ]; then
-        ok "install-mark-$mark"
-    else
-        grep -q "\"$mark\"" "$STUBS" && ok "install-mark-$mark" || ng "install-mark-$mark" "SfUiStubs 无 $mark 分支"
-    fi
+    grep -qE "echo \"?$mark\"?" "$SCRIPT" && ok "install-mark-$mark" || ng "install-mark-$mark" "脚本缺 $mark"
 done
+grep -qF 'SfMountBridge.install(' "$STUBS" && ok "install-bridge" || ng "install-bridge" "直装入口缺失"
+grep -qF '$APD module install' "$BRIDGE" && ok "install-manager" || ng "install-manager" "管理器入口缺失"
+grep -qF 'test -f /data/adb/modules_update/' "$BRIDGE" && ok "install-verify" || ng "install-verify" "未核实挂载状态"
 
 # I6 静态门：不 restorecon、不写 state、特征门在拷贝之前
 if grep -q 'restorecon' "$SCRIPT"; then ng "install-no-restorecon" "含 restorecon"; else ok "install-no-restorecon"; fi

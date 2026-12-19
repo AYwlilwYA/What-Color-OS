@@ -224,13 +224,31 @@ static void test_cfg_reload(void) {
     setenv("LG_TEST_CONF", conf, 1);
     lg_cfg_reset_defaults();
     CHECK(g_cfg.file_on == 0, "cfg-default-off");
+    CHECK(!lg_region_allowed(12, 0, 200, 100), "screen-required");
 
     FILE *f = fopen(conf, "w");
     fprintf(f, "on=1 bx=10 by=20 bw=300 bh=400 br=50 timeout_ms=200 overtrip=5"
-               " rf=999 ds=0.5 hg=1.0 ag=90 vb=2 ib=8\n");
+               " rf=999 ds=0.5 hg=1.0 ag=90 vb=2 ib=8 screen=1080x2376\n");
     fclose(f);
     cfg_reload();
     CHECK(g_cfg.file_on == 1, "cfg-on");
+    CHECK(!lg_region_allowed(0, 0, 1080, 2376), "reject-panel");
+    CHECK(!lg_region_allowed(-22, -80, 1100, 2400), "reject-overscan");
+    CHECK(!lg_region_allowed(0, 40, 1080, 2240), "reject-inset-panel");
+    CHECK(lg_region_allowed(0, -26, 1080, 550), "keep-notification");
+    CHECK(lg_region_allowed(12, 0, 108, 2376), "keep-slider");
+    CHECK(!lg_region_allowed(0, 0, 270, 594), "reject-quarter-backdrop");
+    CHECK(!lg_region_allowed(0, 0, 540, 1188), "reject-half-backdrop");
+    CHECK(!lg_region_allowed(0, 0, 135, 297), "reject-eighth-backdrop");
+    CHECK(lg_region_allowed(24, 160, 294, 754), "keep-offset-tile");
+    CHECK(lg_region_allowed(0, 0, 270, 270), "keep-square-tile");
+    CHECK(!lg_region_allowed(1200, 0, 1400, 360), "reject-offscreen");
+    CHECK(!lg_region_allowed(0, 0, __builtin_nanf(""), 360), "reject-nan");
+    g_cfg.display_w = 2376;
+    g_cfg.display_h = 1080;
+    CHECK(!lg_region_allowed(0, 0, 2376, 1080), "reject-landscape");
+    CHECK(!lg_region_allowed(0, 0, 594, 270), "reject-quarter-landscape");
+    CHECK(lg_region_allowed(0, 0, 2376, 170), "keep-landscape-card");
     CHECK(g_cfg.bx == 10 && g_cfg.bw == 300 && g_cfg.br == 50, "cfg-geometry");
     CHECK(g_cfg.timeout_ms == 200 && g_cfg.overtrip == 5, "cfg-timeout");
     CHECK(g_cfg.rf == 200.0f, "cfg-clamp-rf");
@@ -247,6 +265,7 @@ static void test_cfg_reload(void) {
     lg_cfg_reset_defaults();
     cfg_reload();
     CHECK(g_cfg.bx == 999, "cfg-reread-after-reset");
+    CHECK(!lg_region_allowed(0, 0, 100, 100), "old-config-keeps-original");
     unsetenv("LG_TEST_CONF");
     lg_cfg_reset_defaults();
     remove(conf);

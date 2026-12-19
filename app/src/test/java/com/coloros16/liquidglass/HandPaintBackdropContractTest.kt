@@ -16,15 +16,15 @@ class HandPaintBackdropContractTest {
 
     private fun world(): String = File(
         "src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodWorldLayer.kt",
-    ).readText()
+    ).readText().replace("\r\n", "\n")
 
     private fun layer(): String = File(
         "src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodTransitionLayer.kt",
-    ).readText()
+    ).readText().replace("\r\n", "\n")
 
     private fun preview(): String = File(
         "src/main/kotlin/com/coloros16/liquidglass/ui/aod/AodPreviewView.kt",
-    ).readText()
+    ).readText().replace("\r\n", "\n")
 
     private fun body(text: String, name: String): String {
         val at = text.indexOf("fun $name(")

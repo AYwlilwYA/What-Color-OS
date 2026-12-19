@@ -101,9 +101,14 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
     private fun selectCard(target: SeedlingActivity, direction: Int) {
         val previous = shownActivity()
         if (target.id == previous?.id) return
-        outgoing = previous
-        switchedAt = SystemClock.uptimeMillis()
-        switchDirection = direction
+        if (previous != null) {
+            val start = SeedlingCardSwitch.retarget(
+                outgoing, previous, target.id, switchedAt, switchDirection, SystemClock.uptimeMillis(), direction,
+            )
+            outgoing = start.outgoing
+            switchedAt = start.atMs
+            switchDirection = start.direction
+        }
         activity = target
     }
 
@@ -1079,8 +1084,8 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
                     }
                 }
 
-                // APPLE 展开态横滑环形切换大卡
-                if (expanded && cardMode == SeedlingCardModePolicy.Mode.APPLE && isHorizSwipe) {
+                // 展开态横滑环形切换大卡
+                if (expanded && isHorizSwipe) {
                     val pool = candidatePool()
                     val newId = SeedlingCardModePolicy.cycleExpanded(cardMode, pool, expandedId ?: shownActivity()?.id, if (dx < 0) 1 else -1)
                     if (newId != null) {
@@ -1090,6 +1095,11 @@ class SeedlingIslandPreviewView @JvmOverloads constructor(
                     return true
                 }
 
+                if (expanded && dy < -2 * slop && abs(dy) > abs(dx)) {
+                    toggle()
+                    return true
+                }
+                if (abs(dx) > slop || abs(dy) > slop) return true
                 // APPLE 媒体大卡点按控制键
                 if (expanded && cardMode == SeedlingCardModePolicy.Mode.APPLE && handleMediaButtonTap(event.x, event.y)) {
                     performClick()

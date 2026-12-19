@@ -78,6 +78,7 @@ class AodTransitionLayer(context: Context) : View(context) {
     private var params: TransitionParams? = null
     private var dim = 0f
     private var active = false
+    val transitionPlaying: Boolean get() = active
     private var effectId: String? = null
     private var effectSpecialId: String? = null
     private var effectSpecialArea: String = com.coloros16.liquidglass.engine.effect.EffectSettings.AREA_AUTO

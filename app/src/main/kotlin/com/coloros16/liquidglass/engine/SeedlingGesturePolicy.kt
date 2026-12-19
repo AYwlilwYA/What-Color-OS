@@ -28,13 +28,13 @@ object SeedlingGesturePolicy {
         appleCycle: Boolean = false,
     ): Gesture {
         val threshold = 86f * density
-        val cycling = if (expanded) appleCycle else hasSatellites
+        val cycling = hasSatellites || (expanded && appleCycle)
         val horizontal = kotlin.math.abs(dx) > 2 * slop &&
             (kotlin.math.abs(vx) > threshold || (cycling && kotlin.math.abs(dx) >= 36f * density)) &&
             kotlin.math.abs(dx) > kotlin.math.abs(dy)
         if (horizontal) {
-            // 苹果式大卡：横滑=左右换卡（不划掉）
-            if (expanded && appleCycle) {
+            // 展开多卡横滑切换主卡，保留所有候选
+            if (expanded && cycling) {
                 return if (dx > 0) Gesture.CARD_CYCLE_RIGHT else Gesture.CARD_CYCLE_LEFT
             }
             // 有副岛：横滑=左右轮换副岛顶上；无副岛才划掉
@@ -43,7 +43,8 @@ object SeedlingGesturePolicy {
             }
             return Gesture.FLING_DISMISS
         }
-        val vertical = kotlin.math.abs(dy) > 2 * slop && kotlin.math.abs(vy) > threshold &&
+        val vertical = kotlin.math.abs(dy) > 2 * slop &&
+            (kotlin.math.abs(vy) > threshold || (expanded && dy <= -40f * density)) &&
             kotlin.math.abs(dy) > kotlin.math.abs(dx)
         if (!vertical) return Gesture.NONE
         if (expanded) {

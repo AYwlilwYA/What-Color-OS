@@ -66,6 +66,19 @@ object SfGlassChannel {
     private var modeCache: String = Prefs.DEFAULT_RENDER_MODE
 
     @Volatile
+    private var regionsOnly = false
+
+    fun useSystemRegionsOnly(value: Boolean) {
+        regionsOnly = value
+        if (value) Lg.i(LOG_TAG, "lg-sf-regions: system blur regions with local material")
+    }
+
+    fun submitRegions(api: XposedInterface?): Boolean {
+        val mode = renderMode(api)
+        return mode == Prefs.RENDER_MODE_SF || (regionsOnly && api != null && modeCache == Prefs.RENDER_MODE_SF)
+    }
+
+    @Volatile
     private var modeCacheAtMs = 0L
 
     @Volatile
@@ -82,6 +95,7 @@ object SfGlassChannel {
     private val submitted = java.util.IdentityHashMap<Any, Array<FloatArray>>()
     private var confRetryAtMs = 0L
     private var confOn = false
+    private var configuredScreen = ""
 
     @Volatile
     private var lastClaimAtMs = 0L
@@ -101,6 +115,13 @@ object SfGlassChannel {
             sessionGlassOff("no-hosts")
             return@Runnable
         }
+        @Suppress("DEPRECATION")
+        val size = android.graphics.Point().also { snapshot.first().host.display?.getRealSize(it) }
+        if (size.x <= 0 || size.y <= 0) {
+            sessionGlassOff("no-screen")
+            return@Runnable
+        }
+        defaultScreen = "${size.x}x${size.y}"
         pendingOffer.set(snapshot)
         scheduleFlush()
     }
@@ -157,6 +178,7 @@ object SfGlassChannel {
     /** sf 档但系统模块不在位/未生效 → 按 app 处理（四腿照常），不留透明背板。 */
     private fun effectiveMode(raw: String): String {
         if (raw != Prefs.RENDER_MODE_SF) return raw
+        if (regionsOnly) return Prefs.RENDER_MODE_APP
         if (channelReady()) return raw
         throttled(
             "lg-sf-fallback",
@@ -172,6 +194,7 @@ object SfGlassChannel {
      * 首次未探完一律 false —— 宁可先走四腿，也不让画面空着。
      */
     fun channelReady(): Boolean {
+        if (regionsOnly) return false
         val now = SystemClock.uptimeMillis()
         if (readyAtMs != 0L) {
             val ttl = if (readyCache) READY_OK_TTL_MS else READY_FAIL_TTL_MS
@@ -180,7 +203,7 @@ object SfGlassChannel {
         if (readyProbing.compareAndSet(false, true)) {
             io.execute {
                 try {
-                    val r = probeChannelSync()
+                    val r = requestBridge("probe") ?: probeChannelSync()
                     val changed = r.first != readyCache || r.second != readyReason
                     readyCache = r.first
                     readyReason = r.second
@@ -210,9 +233,15 @@ object SfGlassChannel {
     internal fun probeChannelSync(): Pair<Boolean, String> {
         val script = """
             if [ ! -f "$MODULE_PROP" ]; then echo NO_MODULE; exit 0; fi
+            if grep -q '^version=.*-c15' "$MODULE_PROP"; then echo LEGACY; exit 0; fi
             if [ -f "$MOD_DIR/disable" ]; then echo DISABLED; exit 0; fi
             if [ -f "$MOD_DIR/remove" ]; then echo REMOVED; exit 0; fi
-            if [ ! -f "$LOADER_IN_TREE" ]; then echo NO_LOADER; exit 0; fi
+            if [ ! -f "$LOADER_IN_TREE" ] && [ ! -f "$MOD_DIR/loader.so" ]; then echo NO_LOADER; exit 0; fi
+            if [ ! -f "$CONF_PATH" ] || ! grep -q /libdisplayppex.real.so /proc/$(pidof surfaceflinger)/maps; then
+              echo INACTIVE
+              exit 0
+            fi
+            if [ "$(getprop debug.lg.glass)" != "1" ]; then echo GATED; exit 0; fi
             if [ -f "$STATE_FILE" ]; then
               read -r s rest < "$STATE_FILE" 2>/dev/null
               echo "STATE=${'$'}{s:-empty}"
@@ -230,9 +259,12 @@ object SfGlassChannel {
         val t = out.trim().lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }.orEmpty()
         return when {
             t == "NO_MODULE" -> false to "系统模块未安装（$MOD_DIR 不存在）"
+            t == "LEGACY" -> false to "不支持旧版合成器模块"
             t == "DISABLED" -> false to "系统模块已被禁用"
             t == "REMOVED" -> false to "系统模块待移除"
             t == "NO_LOADER" -> false to "模块树内缺装载件"
+            t == "INACTIVE" -> false to "系统进程未加载桥接库或缺少配置"
+            t == "GATED" -> false to "系统玻璃通道未激活"
             t == "STATE=disabled" -> false to "系统模块已熔断（连续两轮 SF 崩溃）"
             t.startsWith("STATE=") -> true to t.substringAfter('=')
             else -> false to "探测输出异常：${t.ifBlank { "(无输出)" }}"
@@ -320,8 +352,16 @@ object SfGlassChannel {
     }
     private val observed = java.util.WeakHashMap<View, Boolean>()
 
+    @Volatile
+    private var defaultScreen = ""
+
     private fun stage(g: Geom) {
         if (!sessionOn) return
+        val display = g.host.display
+        if (display == null || display.displayId != android.view.Display.DEFAULT_DISPLAY) {
+            forget(g.id)
+            return
+        }
         if (observed.put(g.host, true) == null) g.host.addOnAttachStateChangeListener(detach)
         active.put(g.id, g)
         queueDispatch()
@@ -385,8 +425,12 @@ object SfGlassChannel {
         }
         for ((sc, rows) in surfaces) {
             if (!sessionOn) return
-            if (!confOn && rows.isNotEmpty() && SystemClock.uptimeMillis() >= confRetryAtMs) {
-                confOn = writeConf(1)
+            val screen = defaultScreen
+            if (!regionsOnly && (!confOn || configuredScreen != screen) && rows.isNotEmpty() &&
+                screen.isNotEmpty() && SystemClock.uptimeMillis() >= confRetryAtMs
+            ) {
+                confOn = writeConf(1, screen)
+                if (confOn) configuredScreen = screen
                 confRetryAtMs = if (confOn) 0L else SystemClock.uptimeMillis() + READY_FAIL_TTL_MS
             }
             val err = submit(sc, rows.toTypedArray())
@@ -457,19 +501,39 @@ object SfGlassChannel {
      * 玻璃几何走 generate 每帧 region 直取，不经配置。路径在 system_lib_file，
      * platform_app 无写权，读写都走 su。
      */
-    private fun writeConf(on: Int): Boolean {
+    private fun requestBridge(method: String): Pair<Boolean, String>? {
+        val ctx = Lg.processContext() ?: return false to "no context"
+        if (ctx.packageName == "com.coloros16.liquidglass") return null
+        if (ctx.packageName != "com.android.systemui") return false to "unsupported host"
+        return try {
+            val uri = android.net.Uri.parse("content://com.coloros16.liquidglass.sfbridge")
+            val result = ctx.contentResolver.call(uri, method, null, null) ?: return false to "no bridge"
+            result.getBoolean("ok") to result.getString("reason").orEmpty()
+        } catch (failure: Exception) {
+            false to "bridge ${failure.javaClass.simpleName}"
+        }
+    }
+
+    private fun writeConf(on: Int, screen: String = configuredScreen): Boolean {
+        val response = requestBridge(if (on == 1) "open" else "close") ?: return writeLocalConf(on, screen)
+        throttled("lg-sf-bridge", "on=$on ok=${response.first} reason=${response.second}")
+        return response.first
+    }
+
+    internal fun writeLocalConf(on: Int, screen: String): Boolean {
         try {
             val rd = runSu("cat $CONF_PATH 2>/dev/null")
             val cur = if (rd.ok) rd.out else null
             val base = cur?.lineSequence()?.firstOrNull { it.contains("on=") }
                 ?: "on=0 bx=60 by=60 bw=500 bh=300 br=60 timeout_ms=100 overtrip=10 rf=28 ds=0 hg=0.5 ag=45 vb=1.5 ib=0"
-            val merged = base.trim().split(Regex("\\s+")).joinToString(" ") { t ->
+            val settings = base.trim().split(Regex("\\s+")).filterNot { it.startsWith("screen=") }.joinToString(" ") { t ->
                 val i = t.indexOf('=')
                 if (i <= 0) t else when (t.substring(0, i)) {
                     "on" -> "on=$on"
                     else -> t
                 }
             }
+            val merged = if (screen.isEmpty()) settings else "$settings screen=$screen"
             if (!merged.all { it.isLetterOrDigit() || it in " _=.+-" }) return false
             val w = runSu("printf '%s\\n' '$merged' > $CONF_PATH")
             if (!w.ok) {

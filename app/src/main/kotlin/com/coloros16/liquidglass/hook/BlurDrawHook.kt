@@ -4068,6 +4068,7 @@ object BlurDrawHook {
         // 现役（16.99.12/17.99.02）新名第一命中，解析结果与原先逐字一致。
         val probedArch = probePosteffectArch(classLoader)
         posteffectArchProbed = probedArch
+        SfGlassChannel.useSystemRegionsOnly(probedArch == PosteffectArch.PRE_AGSL || probedArch == PosteffectArch.UNKNOWN)
         legacyPosteffectArch = probedArch == PosteffectArch.LEGACY
         VersionPool.notePatch(VersionPool.PKG_SYSTEMUI, VersionPool.PATCH_LEGACY_POSTEFFECT_ARCH, legacyPosteffectArch)
         logPosteffectArchDecision(probedArch)
@@ -11305,6 +11306,7 @@ object BlurDrawHook {
             logThrottled("seedling-draw-skip", Log.INFO) { "seedling-card: draw skip —— size ${w}x${h} id=$id" }
             return
         }
+        if (rejectPanelBackdrop(id, w, h, screenRegion, host)) return
         GlassRegistry.bind(id, host)
         val entry = screenRegionMap[id] ?: run {
             logThrottled("seedling-nomap", Log.WARN, 500L) { "seedling-card: ABORT no region map id=$id" }
@@ -11313,10 +11315,8 @@ object BlurDrawHook {
         val cornerRadius = GlassRegistry.glassCornerBaseFor(id, w.toFloat(), h.toFloat())
             ?: entry.cornerRadius.takeIf { it > 0f }
             ?: (Math.min(w, h).toFloat() * seedlingCardCornerRatio)
-        // 渲染模式=SF：四腿全关——有 region 即认领交 SF（认领恒 true）+ 节流日志 + 停画；
-        // 无 region 已在上方早退（= 无模块玻璃 + 节流日志）。SF 自采样不依赖模块抓屏源，
-        // 故认领先于渲染源解析，渲染源 miss 不再挡认领
-        if (SfGlassChannel.renderMode(api) == Prefs.RENDER_MODE_SF) {
+        // 旧模糊管线只提供全屏纹理，局部材质沿用路径裁切。
+        if (SfGlassChannel.submitRegions(api)) {
             SfGlassChannel.claimForDraw(
                 id,
                 screenRegion.left, screenRegion.top,
@@ -11326,8 +11326,10 @@ object BlurDrawHook {
                 path = sfClip,
                 pathBounds = screenRegion,
             )
-            logThrottled("seedling-sf-skip", Log.INFO) { "seedling-card: sf mode hand over id=$id" }
-            return
+            if (posteffectArchProbed != PosteffectArch.PRE_AGSL) {
+                logThrottled("seedling-sf-skip", Log.INFO) { "seedling-card: sf mode hand over id=$id" }
+                return
+            }
         }
         val renderSource = resolveRenderSource(id, screenRegion) ?: run {
             // key 带 id：不同元素各自节流窗，防高频元素（more-btn）吞掉滑条自己的 ABORT 记录
@@ -15439,22 +15441,20 @@ object BlurDrawHook {
             logThrottled("c15-glass-skip-scene", Log.INFO) { "c15-glass: skip non-glass scene id=$id" }
             return false
         }
-        if (SfGlassChannel.renderMode(api) == Prefs.RENDER_MODE_SF) {
-            val dSf = drawable as? Drawable ?: return false
-            val boundsSf = Rect(dSf.bounds)
-            if (boundsSf.width() <= 0 || boundsSf.height() <= 0) {
-                logThrottled("c15-glass-sf", Log.INFO) { "c15-glass: sf mode empty bounds id=$id" }
-                return false
-            }
-            ensurePreAgsCanvasRegion(drawable, canvas, boundsSf)
-            val entry = screenRegionMap[id]
-            val region = entry?.region
-            if (region != null && isSfPanelBackdrop(entry, region, boundsSf)) {
-                logThrottled("c15-glass-sf-backdrop", Log.INFO) {
-                    "c15-glass: sf mode skip backdrop id=$id region=$region host=${entry?.hostViewName}"
-                }
-                return false
-            }
+        val d = drawable as? Drawable ?: return false
+        val bounds = Rect(d.bounds)
+        if (bounds.isEmpty) {
+            logThrottled("c15-glass-empty-bounds-$id", Log.DEBUG) { "c15-glass: empty bounds id=$id bounds=$bounds" }
+            return false
+        }
+        ensurePreAgsCanvasRegion(drawable, canvas, bounds)
+        val entry = screenRegionMap[id]
+        val region = entry?.region
+        if (rejectPanelBackdrop(id, bounds.width(), bounds.height(), region, entry?.hostViewRef?.get(), entry?.hostViewName)) {
+            preAgsShaderCache.remove(id)
+            return false
+        }
+        if (SfGlassChannel.submitRegions(api)) {
             if (region != null && region.width() > 0f && region.height() > 0f) {
                 val short = minOf(region.width(), region.height()) / 2f
                 val corner = (entry?.cornerRadius ?: 0f).coerceIn(0f, short)
@@ -15466,23 +15466,16 @@ object BlurDrawHook {
                     corner,
                     host = host,
                     path = sfPathOf(drawable, mPreAgsDrawablePathField),
-                    pathBounds = RectF(0f, 0f, boundsSf.width().toFloat(), boundsSf.height().toFloat()),
+                    pathBounds = RectF(0f, 0f, bounds.width().toFloat(), bounds.height().toFloat()),
                 )
                 logThrottled("c15-glass-sf", Log.INFO) {
-                    "c15-glass: sf mode claim id=$id region=$region corner=$corner host=${entry?.hostViewName}"
+                    "c15-glass: sf mode claim local-path id=$id region=$region corner=$corner host=${entry?.hostViewName}"
                 }
             } else {
-                logThrottled("c15-glass-sf", Log.INFO) { "c15-glass: sf mode no region id=$id bounds=$boundsSf" }
+                logThrottled("c15-glass-sf", Log.INFO) { "c15-glass: sf mode no region id=$id bounds=$bounds" }
             }
-            return false
+            if (region == null) return false
         }
-        val d = drawable as? Drawable ?: return false
-        val bounds = Rect(d.bounds)
-        if (bounds.width() <= 0 || bounds.height() <= 0) {
-            logThrottled("c15-glass-empty-bounds-$id", Log.DEBUG) { "c15-glass: empty bounds id=$id bounds=$bounds" }
-            return false
-        }
-        ensurePreAgsCanvasRegion(drawable, canvas, bounds)
         // 已建过的元素只走增量 uniform（滑动时仅 srcRect 变），避免每帧重建源绑定/全量材质
         val cachedShader = preAgsShaderCache[id]
         val shader: RuntimeShader
@@ -15618,17 +15611,22 @@ object BlurDrawHook {
         }
     }
 
-    /** SF 档背景层判定：scrim 与铺满窗口的大块模糊层不申报，玻璃只交卡片等元素。 */
-    private fun isSfPanelBackdrop(entry: RegionEntry?, region: RectF, bounds: Rect): Boolean {
-        if (entry?.hostViewName?.contains("Scrim") == true) return true
-        val host = entry?.hostViewRef?.get()
-        val dm = host?.resources?.displayMetrics ?: return false
-        val sw = dm.widthPixels.toFloat()
-        val sh = dm.heightPixels.toFloat()
-        if (sw < 1f || sh < 1f) return false
-        val coversWindow = region.width() >= sw * 0.9f && region.height() >= sh * 0.9f
-        val coversBounds = bounds.width() >= sw * 0.9f && bounds.height() >= sh * 0.9f
-        return coversWindow || coversBounds
+    // 在本地绘制和跨进程申报前排除背板，撤销同一元素之前的申报。
+    private fun rejectPanelBackdrop(
+        id: Int, width: Int, height: Int, region: RectF?, host: View?, name: String? = null,
+    ): Boolean {
+        val dm = host?.resources?.displayMetrics ?: android.content.res.Resources.getSystem().displayMetrics
+        val hostName = name ?: host?.javaClass?.simpleName
+        if (!scrimDrawableIds.contains(id) && !PanelBackdropPolicy.keepNative(
+                hostName, dm.widthPixels, dm.heightPixels, width, height,
+                region?.width() ?: 0f, region?.height() ?: 0f,
+            )
+        ) return false
+        SfGlassChannel.forget(id)
+        logThrottled("panel-backdrop-$id", Log.INFO) {
+            "panel-backdrop: native id=$id host=$hostName size=${width}x$height region=$region display=${dm.widthPixels}x${dm.heightPixels}"
+        }
+        return true
     }
 
     /** drawable.callback 链上溯宿主 View（BlurDrawable → PlatformBlurDrawable → View，最多 4 跳）。 */
@@ -15811,7 +15809,8 @@ object BlurDrawHook {
         if (glassFuseTripped) return false
         if (isPowerSaveGlassOff()) return false
         if (!Prefs.glassEnabled(api)) return false
-        if (SfGlassChannel.renderMode(api) == Prefs.RENDER_MODE_SF) {
+        if (rejectPanelBackdrop(System.identityHashCode(host), w, h, null, host)) return false
+        if (SfGlassChannel.submitRegions(api)) {
             val loc = IntArray(2)
             try {
                 host.getLocationOnScreen(loc)
@@ -15823,7 +15822,7 @@ object BlurDrawHook {
                 loc[0].toFloat(), loc[1].toFloat(), w.toFloat(), h.toFloat(),
                 cornerPx, host = host,
             )
-            return false
+            if (posteffectArchProbed != PosteffectArch.PRE_AGSL) return false
         }
         val loc = IntArray(2)
         try {
@@ -16129,6 +16128,7 @@ object BlurDrawHook {
         //（下拉面板背景 = ScrimControllerExImp 的 scrimBehind 代理；音量面板整层背景同口径）。
         // 这类层套玻璃会整片盖掉系统材质，且展开首帧用的是上一帧快照 ⇒ 画面出现旧内容重影。
         if (isFullScreenBackdropDrawable(drawable)) {
+            SfGlassChannel.forget(id)
             restoreSystemShaderIfReplaced(drawable)
             logRenderMode(id, "BLUR", "fullscreen backdrop kept native", drawable)
             return false
@@ -16200,14 +16200,17 @@ object BlurDrawHook {
         // [2026-10-10 spec/98 A-H1] 锁屏底部渐变遮罩 GradientBlurImageView：系统形态是无边界软渐变
         // （status_bar_expanded 底部横带，match_parent），玻璃化后变成硬边大圆角矩形 =
         // 用户报「下半屏一大块被玻璃」。回退系统模糊（spec/26 方向1，修复首次落地）。
-        try {
-            val b0 = mGetBounds?.invoke(drawable) as? Rect
-            val e0 = if (b0 != null && b0.width() > 0 && b0.height() > 0) lookupScreenRegion(id, b0) else null
-            if (e0?.hostViewName?.contains("GradientBlurImageView") == true) {
-                logRenderMode(id, "BLUR", "gradient blur view excluded (spec/98)", drawable)
-                return false
-            }
-        } catch (ignored: Throwable) {
+        val bounds = try {
+            mGetBounds?.invoke(drawable) as? Rect
+        } catch (t: Throwable) {
+            Lg.e(TAG, "render: getBounds failed", t); null
+        }
+        val entry = if (bounds != null && !bounds.isEmpty) lookupScreenRegion(id, bounds) else null
+        if (entry?.hostViewName?.contains("GradientBlurImageView") == true) {
+            SfGlassChannel.forget(id)
+            restoreSystemShaderIfReplaced(drawable)
+            logRenderMode(id, "BLUR", "gradient blur view excluded (spec/98)", drawable)
+            return false
         }
 
         val paint = try {
@@ -16226,6 +16229,11 @@ object BlurDrawHook {
         // behindScrimAlpha×maskAlpha（behindScrimAlpha 由 hook setViewAlpha 捕获系统动画逐帧值）。
         // mask 关 → paint 透明（不叠黑）。
         if (isBackgroundScrimById(drawable)) {
+            SfGlassChannel.forget(id)
+            if (keepSystemCcBlurEnabled()) {
+                restoreSystemShaderIfReplaced(drawable)
+                return false
+            }
             try {
                 // [spec/48 过渡修复 2026-08-13] 不再读 Drawable.getAlpha()（AutoBlurDrawable.setAlpha
                 // 空实现恒 255 → 无过渡）→ 读 hook setViewAlpha 捕获的 behindScrimAlpha（系统动画逐帧值）。
@@ -16248,20 +16256,20 @@ object BlurDrawHook {
         }
 
         // 1) bounds 校验（viewport 必须非空，否则 shader 无法渲染）
-        val bounds = try {
-            mGetBounds?.invoke(drawable) as? Rect
-        } catch (t: Throwable) {
-            Lg.e(TAG, "render: getBounds failed", t); null
-        }
         if (bounds == null || bounds.width() <= 0 || bounds.height() <= 0) {
             logRenderMode(id, "BLUR", "empty bounds", drawable, bounds)
+            return false
+        }
+        val mappedHost = entry?.hostViewRef?.get() ?: ((drawable as? Drawable)?.callback as? View)
+        if (rejectPanelBackdrop(id, bounds.width(), bounds.height(), entry?.region, mappedHost, entry?.hostViewName)) {
+            restoreSystemShaderIfReplaced(drawable)
             return false
         }
 
         // 渲染模式=SF：四腿全关——有 region 认领交 SF（认领恒 true），无 region/尺寸 0 =
         // 无模块玻璃 + 节流日志；两条路都在四腿链之前 return，物理上不给四腿机会
         if (SfGlassChannel.renderMode(api) == Prefs.RENDER_MODE_SF) {
-            val sfEntry = lookupScreenRegion(id, bounds)
+            val sfEntry = entry
             val sfRegion = sfEntry?.region
             if (sfEntry != null && sfRegion != null && sfRegion.width() > 0f && sfRegion.height() > 0f) {
                 val sfShort = minOf(sfRegion.width(), sfRegion.height()) / 2f

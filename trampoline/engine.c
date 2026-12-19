@@ -116,7 +116,7 @@ static void *g_rorig[LG_RGEN_N];
 static void *g_rtramp[LG_RGEN_N];
 static _Atomic int g_rdone[LG_RGEN_N];
 static _Atomic int g_region_n;
-static _Atomic long g_r_calls, g_r_hit, g_r_fb;
+static _Atomic long g_r_calls, g_r_hit, g_r_fb, g_r_backdrop;
 static _Atomic long g_r_site[LG_RGEN_N];
 static float g_r_last[4];
 static int g_r_first;
@@ -147,6 +147,25 @@ static void fb_log(const char *reason) {
     lg_logf("%s-FB reason=%s", TAG_E, reason);
 }
 
+// 显示范围未知或双轴覆盖整屏时保留原厂输出。
+int lg_region_allowed(float l, float t, float r, float b) {
+    int w = g_cfg.display_w, h = g_cfg.display_h;
+    if (w < 100 || h < 100 || w > 16384 || h > 16384 ||
+        !(r > l && b > t && r - l <= 8192 && b - t <= 8192)) return 0;
+    float dx = (r < w ? r : w) - (l > 0 ? l : 0);
+    float dy = (b < h ? b : h) - (t > 0 ? t : 0);
+    if (dx <= 0 || dy <= 0 || (dx >= 0.90f * w && dy >= 0.90f * h)) return 0;
+    // 原点附近的等比降采样背板仍覆盖整屏。
+    if (l <= 1 && t <= 1 && l >= -1 && t >= -1) {
+        for (int scale = 2; scale <= 8; ++scale) {
+            float ex = (r - l) * scale - w;
+            float ey = (b - t) * scale - h;
+            if (ex >= -scale && ex <= scale && ey >= -scale && ey <= scale) return 0;
+        }
+    }
+    return 1;
+}
+
 void cfg_reload(void) {
     long t = lg_now_ms();
     if (t - g_cfg.ms < 500) return;
@@ -156,10 +175,17 @@ void cfg_reload(void) {
     __system_property_get("debug.lg.glass", val);
     g_cfg.prop_on = (val[0] == '1');
 #endif
+    g_cfg.display_w = g_cfg.display_h = 0;
     FILE *f = fopen(conf_path(), "r");
     if (f) {
         char line[256];
         if (fgets(line, sizeof(line), f)) {
+            const char *size = strstr(line, " screen=");
+            int w, h;
+            if (size && sscanf(size, " screen=%5dx%5d", &w, &h) == 2) {
+                g_cfg.display_w = w;
+                g_cfg.display_h = h;
+            }
             int on = g_cfg.file_on;
             double bx = g_cfg.bx, by = g_cfg.by, bw = g_cfg.bw, bh = g_cfg.bh, br = g_cfg.br;
             int to = g_cfg.timeout_ms, ot = g_cfg.overtrip;
@@ -598,7 +624,7 @@ static void lg_stat_print(void) {
             "streak=%d rect=(%.0f,%.0f,%.0f,%.0f) q=[%ld,%ld,%ld,%ld,%ld] "
             "R calls=%ld rhit=%ld rfb=%ld rsites=[%ld,%ld,%ld,%ld] "
             "Rrect=(%.0f,%.0f,%.0f,%.0f) "
-            "gate=%d prop=%d file=%d alive=%d untried=%d region_n=%d",
+            "gate=%d prop=%d file=%d alive=%d untried=%d region_n=%d backdrop=%ld",
             TAG_E, atomic_load(&g_calls), atomic_load(&g_ok), atomic_load(&g_fb),
             lg_guard_err_count(), atomic_load(&g_hit), atomic_load(&g_reject),
             atomic_load(&g_over), atomic_load(&g_over_streak),
@@ -611,7 +637,7 @@ static void lg_stat_print(void) {
             g_r_last[0], g_r_last[1], g_r_last[2], g_r_last[3],
             lg_boot_gate_open() ? 1 : 0, g_cfg.prop_on, g_cfg.file_on,
             lg_glass_engine_alive() ? 1 : 0, lg_glass_arm_untried() ? 1 : 0,
-            atomic_load(&g_region_n));
+            atomic_load(&g_region_n), atomic_load(&g_r_backdrop));
 #else
     lg_logf("%s-STAT calls=%ld ok=%ld fb=%ld err=%d hit=%ld rej=%ld over=%ld "
             "streak=%d rect=(%.0f,%.0f,%.0f,%.0f) q=[%ld,%ld,%ld,%ld,%ld]",
@@ -836,6 +862,13 @@ static void lg_region_worker(int site, void *a0, void *a1, unsigned a2,
         return;
     }
 
+    if (!lg_region_allowed(l, t, rr, b)) {
+        if (atomic_fetch_add(&g_r_backdrop, 1) == 0)
+            lg_logf("%s-BACKDROP rect=(%.0f,%.0f,%.0f,%.0f) screen=%dx%d",
+                    TAG_E, l, t, rr, b, g_cfg.display_w, g_cfg.display_h);
+        g_reentry = 0;
+        return;
+    }
     atomic_fetch_add(&g_r_hit, 1);
     if (l != g_r_last[0] || t != g_r_last[1] ||
         rr != g_r_last[2] || b != g_r_last[3]) {

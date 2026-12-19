@@ -334,6 +334,7 @@ internal object RightBackSidebarHook {
                     if (confirmed) mark else null
                 }
                 if (commit != null) {
+                    val releaseY = event.rawY
                     val cancel = MotionEvent.obtain(event)
                     try {
                         cancel.action = MotionEvent.ACTION_CANCEL
@@ -342,7 +343,7 @@ internal object RightBackSidebarHook {
                         val result = chain.proceed(args)
                         commit.view.postInvalidateOnAnimation()
                         onMain {
-                            if (active && api?.let(::enabled) == true && RightBackSidebarSurface.expand(commit)) {
+                            if (active && api?.let(::enabled) == true && RightBackSidebarSurface.expand(commit, releaseY)) {
                                 note("grid-released-open")
                             } else {
                                 RightBackSidebarSurface.hidePreview(commit)

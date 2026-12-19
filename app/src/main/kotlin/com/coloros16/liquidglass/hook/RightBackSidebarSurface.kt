@@ -27,7 +27,7 @@ internal object SidebarWindowLayout {
         val full = minOf(dp(378), width - edge * 2)
         val height = minOf(dp(388), available - edge * 2)
         if (full < dp(250) || height < dp(202)) return null
-        val anchor = (y - top - dp(38)).roundToInt().coerceIn(edge, available - edge - height)
+        val anchor = (y - top - height * .5f).roundToInt().coerceIn(edge, available - edge - height)
         return Position(Gravity.TOP or (if (left) Gravity.LEFT else Gravity.RIGHT), rail, full,
             height, anchor, if (height >= dp(280)) 2 else 1)
     }
@@ -92,7 +92,7 @@ internal object RightBackSidebarSurface {
         pending.take(token)
     }
 
-    fun expand(token: Any): Boolean {
+    fun expand(token: Any, releaseY: Float): Boolean {
         if (Looper.myLooper() != Looper.getMainLooper()) return declined("thread")
         val original = pending.take(token) ?: return declined("preview-mismatch")
         if (shown != null) return declined("already-visible")
@@ -112,7 +112,7 @@ internal object RightBackSidebarSurface {
             if (!unlocked(ui)) return declined("locked")
             val panel = SidebarPanel(ui, apps) { sender -> if (shown === sender) dismiss() }
             shown = panel
-            panel.open(current, original.y, original.left)
+            panel.open(current, releaseY.takeIf { it.isFinite() } ?: original.y, original.left)
             true
         } catch (error: Throwable) {
             dismiss()

@@ -15,8 +15,18 @@ class RightBackSidebarSurfaceTest {
         assertEquals(left.copy(gravity = right.gravity), right)
         assertEquals(72, left.rail)
         assertEquals(342, left.full)
-        assertEquals(322, left.top)
+        assertEquals(166, left.top)
+        assertEquals(380, 20 + left.top + left.height / 2)
         assertEquals(2, left.recentSlots)
+    }
+
+    @Test fun bothEdgesFollowReleaseHeightUntilTheyReachTheSafeArea() {
+        for (left in listOf(true, false)) {
+            for (finger in listOf(780, 1025, 1370, 1550)) {
+                val pos = requireNotNull(SidebarWindowLayout.place(left, finger.toFloat(), 144, 1080, 2100, 3f))
+                assertEquals(finger, 144 + pos.top + pos.height / 2)
+            }
+        }
     }
 
     @Test fun smallLandscapeKeepsThePinAreaAndAppGridButton() {
@@ -56,7 +66,7 @@ class RightBackSidebarSurfaceTest {
 
     @Test fun previewOnlyAuthorizesGridAndDefersTaskArtworkToThePanel() {
         val source = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/RightBackSidebarSurface.kt").readText()
-        val preflight = source.substringBefore("    fun expand(token: Any)")
+        val preflight = source.substringBefore("    fun expand(token: Any,")
         assertTrue(preflight.contains("left: Boolean): Boolean"))
         assertTrue(preflight.contains("SidebarApps(context).current()"))
         assertTrue(preflight.contains("pending.store(token,"))
@@ -69,6 +79,20 @@ class RightBackSidebarSurfaceTest {
         val panel = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/SidebarPanel.kt").readText()
         assertTrue(panel.contains("apps.icon(app)"))
         assertTrue(panel.contains("apps.launch(app)"))
+    }
+
+    @Test fun animationFramesDoNotResizeSurfacesOrReconfigureBlur() {
+        val panel = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/SidebarPanel.kt").readText()
+        val frame = panel.substringAfter("private fun present(").substringBefore("private fun stopMotion(")
+        assertTrue(frame.contains("content.reveal(state.width)"))
+        assertTrue(frame.contains("content.alpha = state.alpha"))
+        assertFalse(frame.contains("window."))
+        assertFalse(frame.contains("requestLayout("))
+        assertFalse(frame.contains("blur("))
+        assertTrue(panel.contains("plate.bounds.contains("))
+        val toggle = panel.substringAfter("private fun toggleDrawer(").substringBefore("private fun bindLibraryIfIdle(")
+        assertFalse(toggle.contains("apps.all()"))
+        assertTrue(panel.contains("if (closed || exiting || motion != null) return"))
     }
 
     @Test fun blurAndTintAreConfinedToTheSmallPanel() {

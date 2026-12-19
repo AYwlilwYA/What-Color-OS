@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -26,6 +27,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
@@ -66,12 +68,15 @@ internal class SidebarPanel(
     private var motion: ValueAnimator? = null
     private var leftEdge = false
     private var useBlur = false
-    private var lastBlur = -1
+    private var lastBlur = 0
+    private val plate = GradientDrawable()
+    private var visibleWidth = 0
     @Volatile private var closed = false
     @Volatile var exiting = false
         private set
     private var registered = false
     private var expanded = false
+    private var pendingLibrary: List<App>? = null
     private var loading = false
     private var loaded = false
     private var editing = false
@@ -81,7 +86,35 @@ internal class SidebarPanel(
     private val recent = AppsAdapter(false)
     private val pins = AppsAdapter(false)
     private val library = AppsAdapter(true)
-    private val content = FrameLayout(ui)
+    private val content = object : FrameLayout(ui) {
+        init {
+            setWillNotDraw(false)
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(plate.bounds, dp(31).toFloat())
+                }
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) = plate.draw(canvas)
+
+        // 背景与触摸区跟随同一条可见边界。
+        fun reveal(span: Int) {
+            if (span == visibleWidth) return
+            visibleWidth = span
+            val x = if (leftEdge) 0 else width - span
+            plate.setBounds(x, 0, x + span, height)
+            invalidateOutline()
+            invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            visibleWidth = 0
+            reveal(frame().width)
+        }
+    }
     private val rail = LinearLayout(ui)
     private val drawer = object : LinearLayout(ui) {
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -102,7 +135,7 @@ internal class SidebarPanel(
             if (closed || exiting) return true
             if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE ||
                 ev.actionMasked == MotionEvent.ACTION_DOWN &&
-                (ev.x < 0f || ev.y < 0f || ev.x >= content.width || ev.y >= content.height)) {
+                !plate.bounds.contains(ev.x.toInt(), ev.y.toInt())) {
                 this@SidebarPanel.hide()
                 return true
             }
@@ -144,28 +177,31 @@ internal class SidebarPanel(
             WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH)
         window.setDimAmount(0f)
         window.setWindowAnimations(0)
-        val initial = frame()
+        content.alpha = 0f
         window.setGravity(geometry.gravity)
         window.attributes = window.attributes.apply {
             title = "RightBackSidebar"
-            x = initial.inset
-            alpha = initial.alpha
+            x = dp(9)
             this.y = geometry.top
-            width = initial.width
+            width = geometry.rail
             height = geometry.height
         }
         val blur = runCatching { wm.isCrossWindowBlurEnabled }.getOrDefault(false)
         window.setBackgroundDrawable(GradientDrawable().apply {
             cornerRadius = dp(31).toFloat()
+            setColor(Color.TRANSPARENT)
+        })
+        plate.apply {
+            cornerRadius = dp(31).toFloat()
             val alpha = if (blur) 0x99 else 0xdc
             setColor(if (night) Color.argb(alpha, 22, 26, 35) else Color.argb(alpha, 245, 248, 255))
             setStroke(maxOf(1, (density * .7f).roundToInt()), 0x99ffffff.toInt())
-        })
+        }
         window.decorView.clipToOutline = true
         useBlur = blur
         buildViews(left)
         dialog.setContentView(content)
-        window.setLayout(initial.width, geometry.height)
+        window.setLayout(geometry.rail, geometry.height)
         dialog.setCanceledOnTouchOutside(false)
         dialog.setOnDismissListener { if (!closed) finish(this) }
         ui.applicationContext.registerReceiver(events, IntentFilter().apply {
@@ -177,7 +213,9 @@ internal class SidebarPanel(
         registered = true
         dialog.show()
         check(window.decorView.parent != null && dialog.isShowing)
-        transition()
+        content.postOnAnimation {
+            if (!closed && !exiting && motion == null) transition()
+        }
         check(!closed)
         restartTimeout()
         candidates = listOf(current)
@@ -195,7 +233,7 @@ internal class SidebarPanel(
             }
         }
         work({ apps.pinned() }) { updatePins(it.orEmpty()) }
-        Lg.i("LgRightSidebar", "shown left=$left blur=$blur night=$night")
+        Lg.i("LgRightSidebar", "shown left=$left blur=$blur night=$night y=$y center=${geometry.top + insets.top + geometry.height / 2}")
     }
 
     private fun buildViews(left: Boolean) {
@@ -229,7 +267,7 @@ internal class SidebarPanel(
         rail.addView(more, -1, dp(54))
         content.addView(rail, FrameLayout.LayoutParams(geometry.rail, -1, if (left) Gravity.LEFT else Gravity.RIGHT))
         drawer.orientation = LinearLayout.VERTICAL
-        drawer.visibility = View.GONE
+        drawer.visibility = View.INVISIBLE
         drawer.setPadding(dp(6), dp(14), dp(6), dp(8))
         drawer.addView(TextView(ui).apply {
             text = "更多应用"
@@ -268,30 +306,29 @@ internal class SidebarPanel(
 
     private fun frame() = SidebarMotion.frame(pose, leftEdge, geometry.rail, geometry.full, dp(9))
 
-    // 通过实际窗口边界同步裁切圆角背景、局部模糊和触摸区域。
+    // 仅在面板完全填满窗口后启用局部模糊。
+    private fun blur(enabled: Boolean) {
+        val window = dialog.window ?: return
+        val radius = if (enabled) dp(24) else 0
+        if (useBlur && radius != lastBlur) {
+            useBlur = runCatching { window.setBackgroundBlurRadius(radius) }.isSuccess
+            lastBlur = radius
+        }
+    }
+
+    // 动画只在视图内裁切和位移，保持窗口缓冲区尺寸稳定。
     private fun present(value: SidebarMotion.Pose) {
         if (closed) return
         pose = value
         val state = frame()
-        val window = dialog.window ?: return finish(this)
+        content.alpha = state.alpha
+        content.reveal(state.width)
         rail.translationX = state.railShift
         drawer.translationX = state.drawerShift
         drawer.scaleX = state.drawerScale
         drawer.scaleY = state.drawerScale
         drawer.alpha = state.drawerAlpha
-        more.invalidate()
-        val radius = (dp(24) * pose.panel).roundToInt()
-        if (useBlur && radius != lastBlur) {
-            useBlur = runCatching { window.setBackgroundBlurRadius(radius) }.isSuccess
-            lastBlur = radius
-        }
-        val layout = window.attributes
-        if (layout.width != state.width || layout.x != state.inset || layout.alpha != state.alpha) {
-            layout.width = state.width
-            layout.x = state.inset
-            layout.alpha = state.alpha
-            window.attributes = layout
-        }
+        if (drawer.visibility == View.VISIBLE) more.invalidate()
     }
 
     private fun stopMotion() {
@@ -305,6 +342,11 @@ internal class SidebarPanel(
     private fun transition() {
         stopMotion()
         val plan = SidebarMotion.Transition(pose, !exiting, expanded)
+        val window = dialog.window ?: return finish(this)
+        blur(false)
+        if (expanded && !exiting && window.attributes.width != geometry.full) {
+            window.setLayout(geometry.full, geometry.height)
+        }
         fun update(value: SidebarMotion.Pose) {
             runCatching { present(value) }.onFailure {
                 Lg.w("LgRightSidebar", "animation failed ${it.javaClass.simpleName}")
@@ -315,7 +357,22 @@ internal class SidebarPanel(
             if (closed) return
             if (exiting) return finish(this)
             if (pose != plan.end) update(plan.end)
-            if (!expanded) drawer.visibility = View.GONE
+            if (!expanded) {
+                drawer.visibility = View.INVISIBLE
+                if (window.attributes.width != geometry.rail) window.setLayout(geometry.rail, geometry.height)
+            }
+            blur(true)
+            bindLibraryIfIdle()
+            if (!loaded && !loading) {
+                loading = true
+                work({ apps.all() }) { rows ->
+                    loading = false
+                    loaded = rows != null
+                    pendingLibrary = rows.orEmpty()
+                    bindLibraryIfIdle()
+                }
+            }
+            Lg.i("LgRightSidebar", "settled expanded=$expanded width=${window.attributes.width} blur=$lastBlur")
         }
         if (plan.durationMs == 0L || !ValueAnimator.areAnimatorsEnabled()) return settle()
         val animator = ValueAnimator.ofFloat(0f, 1f)
@@ -359,16 +416,16 @@ internal class SidebarPanel(
         if (show) drawer.visibility = View.VISIBLE else drawer.cancelPendingInputEvents()
         more.contentDescription = if (show) "收起更多应用" else "更多应用"
         transition()
-        if (!show || closed) return
-        if (!loaded && !loading) {
-            loading = true
-            work({ apps.all() }) { rows ->
-                loading = false
-                loaded = rows != null
-                library.replace(rows.orEmpty().distinctBy { it.component.packageName })
-                if (library.count == 0) notice("暂无可用应用")
-            }
-        }
+        if (show && loaded && library.count == 0 && pendingLibrary == null) notice("暂无可用应用")
+    }
+
+    // 侧栏入场后预排首屏网格，避免在抽屉展开帧创建整屏图标。
+    private fun bindLibraryIfIdle() {
+        if (closed || exiting || motion != null) return
+        val rows = pendingLibrary ?: return
+        pendingLibrary = null
+        library.replace(rows)
+        if (expanded && library.count == 0) notice("暂无可用应用")
     }
 
     private fun refreshRecent() {
@@ -512,6 +569,12 @@ internal class SidebarPanel(
 
         private fun showIcon(drawable: Drawable) {
             image.setImageDrawable(drawable)
+            if (grid && !expanded) {
+                image.alpha = 1f
+                image.scaleX = 1f
+                image.scaleY = 1f
+                return
+            }
             image.alpha = 0f
             image.scaleX = .78f
             image.scaleY = .78f

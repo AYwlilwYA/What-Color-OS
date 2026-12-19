@@ -60,6 +60,7 @@ class AodDisplayController(
     private val readBoolean: (String, Boolean) -> Boolean,
     private val writeString: (String, String) -> Unit,
     private val writeBoolean: (String, Boolean) -> Unit,
+    private val applySuperWallpaper: (String) -> Unit = {},
     private val close: () -> Unit,
     private val readSettings: () -> com.coloros16.liquidglass.engine.effect.EffectSettings,
     private val writeSettings: (com.coloros16.liquidglass.engine.effect.EffectSettings) -> Unit,
@@ -578,6 +579,7 @@ class AodDisplayController(
         toast(context.getString(R.string.settings_aod_applied))
         Lg.i(TAG, "apply style=$draftId config=$configId")
         close()
+        applySuperWallpaper(draftId)
     }
 
     private fun cancelDraft() {
@@ -608,7 +610,8 @@ class AodDisplayController(
         draftConfigId = config.id
         draftSketch = config.sketch
         updateUi()
-        if (draftId == AodStyleCatalog.ID_HANDPAINT || draftId == AodStyleCatalog.ID_GALAXY) onTap(SceneState.AOD.ordinal)
+        if (draftId == AodStyleCatalog.ID_HANDPAINT || draftId == AodStyleCatalog.ID_GALAXY ||
+            com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(draftId) != null) onTap(SceneState.AOD.ordinal)
         Lg.i(TAG, "pick config=${config.id} style=$draftId")
     }
 
@@ -634,6 +637,12 @@ class AodDisplayController(
         if (style.id == AodStyleCatalog.ID_HANDPAINT) {
             editSketch("")
             return
+        }
+        if (com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(style.id) != null) {
+            store.list().firstOrNull { it.styleId == style.id }?.let {
+                pickConfig(it)
+                return
+            }
         }
         val name = nextConfigName(style)
         val config = store.add(style.id, name)

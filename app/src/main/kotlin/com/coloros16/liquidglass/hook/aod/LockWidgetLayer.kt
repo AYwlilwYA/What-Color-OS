@@ -55,6 +55,7 @@ class LockWidgetLayer(context: Context) : View(context) {
     private var clockEdge = 0f
     private var notificationEdge = 0f
     private var idealBottom = 0f
+    private var superScene = false
     private var gridWidth = 0f
     private var gridHeight = 0f
 
@@ -142,7 +143,7 @@ class LockWidgetLayer(context: Context) : View(context) {
         header = null
         val boxes = ArrayList<PaintOccupancy.Box>(widgets.size)
         for (widget in widgets) {
-            if (!EditLayoutSolver.widgetRect(widget, w, h, EditLayoutSolver.WIDGET_GRID_TOP, grid, rect)) {
+            if (!EditLayoutSolver.widgetRect(widget, w, h, EditLayoutSolver.widgetGridTop(w, h, superScene), grid, rect)) {
                 boxes.add(PaintOccupancy.Box(0f, 0f, 0f, 0f))
                 continue
             }
@@ -159,7 +160,7 @@ class LockWidgetLayer(context: Context) : View(context) {
         if (clockEdge == clockBottom && notificationEdge == safeTop && header != null) return idealBottom
         clockEdge = clockBottom
         notificationEdge = safeTop
-        val next = LockHeaderLayout.solve(boxes, w, h, clockBottom, safeTop)
+        val next = LockHeaderLayout.solve(boxes, w, h, clockBottom, safeTop, superScene)
         idealBottom = if (lockFace && safeTop > 0f) LockHeaderLayout.solve(boxes, w, h, clockBottom).bottom else next.bottom
         val old = header
         header = next
@@ -171,8 +172,12 @@ class LockWidgetLayer(context: Context) : View(context) {
     }
 
     // 息屏直接复用舞台画布，避免附着到透明的锁屏根。
-    internal fun drawAod(canvas: Canvas, w: Float, h: Float, clockBottom: Float, safeTop: Float) {
+    internal fun drawAod(canvas: Canvas, w: Float, h: Float, clockBottom: Float, safeTop: Float, superWallpaper: Boolean) {
         if (lockFace || widgets.isEmpty() || w <= 0f || h <= 0f) return
+        if (superScene != superWallpaper) {
+            superScene = superWallpaper
+            gridWidth = 0f
+        }
         arrange(w, h, clockBottom, safeTop)
         drawSlots(canvas)
     }

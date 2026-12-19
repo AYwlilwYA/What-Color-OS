@@ -1,5 +1,9 @@
 package com.coloros16.liquidglass
 
+import com.coloros16.liquidglass.engine.MoonSceneCamera
+import com.coloros16.liquidglass.engine.MoonSceneHandoff
+import com.coloros16.liquidglass.engine.Scene3DKind
+import com.coloros16.liquidglass.engine.AodBodyScene
 import com.coloros16.liquidglass.engine.ContentAnchor
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.SystemSceneMotion
@@ -106,54 +110,102 @@ class AodWallpaperPreviewContractTest {
     @Test
     fun previewMoonUsesHookTruth() {
         val draw = body(src("ui/aod/AodPreviewView.kt"), "drawMoonScene")
-        assertTrue("黑底与 hook 一致", draw.contains("fill.color = Color.BLACK"))
-        assertTrue(
-            "息屏机位取 AOD_REST_PHASE",
-            draw.contains("MoonSceneCamera.MOON_AOD_Y[MoonSceneCamera.AOD_REST_PHASE]"),
-        )
-        assertTrue(draw.contains("MoonSceneCamera.MOON_Z"))
-        assertTrue(draw.contains("MoonSceneCamera.MOON_RADIUS"))
-        assertTrue(draw.contains("MoonSceneCamera.FOV_AOD"))
-        assertTrue(
-            "自转取引擎真值",
-            draw.contains("MoonSceneLanding.moonRotation(MoonSceneCamera.START_MOON_EULER, moonRot)"),
-        )
-        assertTrue(
-            "光照取月相真值",
-            draw.contains("MoonScenePhrase.phaseLightDirection(LunarDate.dayOf(today), moonLight)"),
-        )
-        assertTrue("环境光与 hook 同值", draw.contains("AodBodyScene.ambientOf(kind, MOON_AMBIENT)"))
-        assertTrue("贴图未就绪时仍保留黑底", draw.contains("val texture = renderer?.hasTexture() == true"))
-        assertTrue(
-            "月面只随 aodAlpha 且来源=桌面壁纸出现",
-            draw.contains("if (aodLayerAlpha > 0.002f && aodFollowsHomeWallpaper())"),
-        )
+        assertTrue(draw.contains("fill.color = Color.BLACK"))
+        assertTrue(draw.contains("MoonSceneHandoff.preview("))
+        assertTrue(draw.contains("MoonScenePhrase.phaseLightDirection(LunarDate.dayOf(today), moonLight)"))
+        assertTrue(draw.contains("aodLayerAlpha > 0.002f && aodFollowsHomeWallpaper()"))
+        val frame = MoonSceneHandoff.Sample()
+        val light = floatArrayOf(0f, 0f, -1f)
+        MoonSceneHandoff.preview(SceneState.AOD, null, 0f, 0, 0, light, frame)
+        assertEquals(MoonSceneCamera.MOON_AOD_Y[MoonSceneCamera.AOD_REST_PHASE], frame.pose.pos[1], 0f)
+        assertEquals(MoonSceneCamera.MOON_Z, frame.pose.pos[2], 0f)
+        assertEquals(MoonSceneCamera.FOV_AOD, frame.fovDeg, 0f)
+        assertTrue(MoonSceneCamera.START_MOON_EULER.contentEquals(frame.pose.euler))
+        assertTrue(light.contentEquals(frame.pose.light))
     }
 
-    /** 息屏球体按桌面 3D 场景取图：几何/雪山留黑底，行星换贴图，与 hook 同一份判据。 */
     @Test
     fun previewBodyFollowsSceneKind() {
         val view = src("ui/aod/AodPreviewView.kt")
         val draw = body(view, "drawMoonScene")
-        assertTrue("按场景取天体", draw.contains("AodBodyScene.bodyOf(scene3dKind())"))
-        assertTrue("不可画场景留黑底", draw.contains("logMoonSkipScene()"))
-        assertTrue("半径按场景倍率", draw.contains("MoonSceneCamera.MOON_RADIUS * AodBodyScene.radiusOf(kind)"))
-        assertTrue("渲染器按种类缓存", view.contains("bodyRenderers[kind]"))
-        assertTrue("贴图取目录", view.contains("AodBodyAssets.albedoOf(kind)"))
-        assertTrue("法线仅月球", view.contains("AodBodyAssets.normalOf(kind)"))
-        assertTrue("场景 id 与 hook 同键", view.contains("Prefs.KEY_WALLPAPER_3D_SCENE"))
-        assertFalse("不得再固定月球渲染器", view.contains("private val moonRenderer by lazy"))
+        val painter = src("ui/aod/SuperScenePainter.kt")
+        assertTrue(draw.contains("val sceneSource = superScene ?: scene3dKind()"))
+        assertTrue(draw.contains("AodBodyScene.bodyOf(sceneSource) ?: sceneSource"))
+        assertTrue(painter.contains("AodBodyScene.radiusOf(kind)"))
+        assertTrue(painter.contains("AodBodyAssets.albedoOf(kind)"))
+        assertTrue(painter.contains("AodBodyAssets.normalOf(kind)"))
+        assertTrue(painter.contains("art.draw("))
+        assertTrue(view.contains("Prefs.KEY_WALLPAPER_3D_SCENE"))
     }
 
     @Test
     fun ambientMatchesHookWorldLayer() {
-        val preview = src("ui/aod/AodPreviewView.kt")
-        val hook = src("hook/aod/AodWorldLayer.kt")
-        assertTrue("预览环境光常量", preview.contains("const val MOON_AMBIENT = 0.055f"))
-        assertTrue("hook 环境光常量", hook.contains("private const val MOON_AMBIENT = 0.055f"))
-        assertTrue(
-            "hook 仍以 AOD_REST_PHASE 定位",
-            hook.contains("MoonSceneCamera.MOON_AOD_Y[MoonSceneCamera.AOD_REST_PHASE]"),
-        )
+        assertTrue(src("ui/aod/AodPreviewView.kt").contains("SuperScenePainter(context)"))
+        assertTrue(src("hook/aod/AodWorldLayer.kt").contains("SuperScenePainter(assetContext(ctx))"))
+        assertTrue(src("ui/aod/SuperScenePainter.kt").contains("kind.ambient"))
+        assertEquals(0.22f, Scene3DKind.MOON.ambient, 0f)
+    }
+
+    @Test
+    fun superStylesRouteToFixedFullScenes() {
+        val ids = AodStyleCatalog.superStyles.map { it.id }
+        assertEquals(6, ids.distinct().size)
+        assertNull(Scene3DKind.fromStyle("scene3d."))
+        assertNull(Scene3DKind.fromStyle(AodStyleCatalog.ID_HANDPAINT))
+        for (kind in Scene3DKind.values().filter { it != Scene3DKind.CURVE }) {
+            assertTrue(kind.styleId in ids)
+            val style = AodStyleCatalog.find(kind.styleId)
+            assertEquals(AodForm.FULL, style.form)
+            assertEquals(AodTransition.SCENE, style.transition)
+            val spec = requireNotNull(AodSceneCatalog.forStyle(style.id))
+            assertTrue(spec.moon)
+            assertEquals(kind, spec.superScene)
+            assertTrue(requireNotNull(spec.clockAnchors[SceneState.AOD]).centerY < 0.32f)
+        }
+    }
+
+    @Test
+    fun softwareCanvasProjectsVisibleHemisphere() {
+        val globe = com.coloros16.liquidglass.engine.AodSphereMesh(1024, 512)
+        val rotation = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        globe.project(1080f, 2376f, floatArrayOf(0f, 0f, 1.2f), 1f, 18f,
+            rotation, floatArrayOf(0f, 0f, -1f), .22f, 1f)
+        val mesh = globe.mesh
+        assertTrue(mesh.count in 1..mesh.indices.size)
+        assertTrue(mesh.xy.all { it.isFinite() })
+        val visible = mesh.indices.take(mesh.count).map { it.toInt() }.distinct()
+        assertTrue(visible.all { it in mesh.colors.indices })
+        assertTrue(visible.all { globe.uv[it * 2] in 0f..512f })
+        assertTrue(visible.any { mesh.colors[it] == -1 })
+        assertTrue(visible.any { (mesh.colors[it] and 255) < 100 })
+    }
+
+    @Test
+    fun superWallpaperKeepsLowerRowsBelowThePlanet() {
+        val solver = com.coloros16.liquidglass.engine.edit.EditLayoutSolver
+        val grid = com.coloros16.liquidglass.engine.edit.EditLayoutSolver.Grid()
+        for ((w, h) in listOf(1080f to 2376f, 1440f to 3168f, 1080f to 2400f)) {
+            assertEquals(0.30f, solver.widgetGridTop(w, h, false), 0f)
+            grid.solve(w, h, solver.widgetGridTop(w, h, true))
+            assertTrue(grid.originY + 2 * grid.cellPx >= h * .68f)
+            assertTrue(grid.originY + 4 * grid.cellPx <= h * .91f)
+        }
+    }
+
+    @Test
+    fun ringAndGeometryFitPortraitAndLandscape() {
+        val out = FloatArray(4)
+        for (kind in listOf(Scene3DKind.SATURN, Scene3DKind.GEOMETRY)) {
+            for (aspect in listOf(0.45f, 1f, 2.2f)) {
+                for (fov in listOf(10f, 15f, 18f)) {
+                    AodBodyScene.frame(kind, floatArrayOf(8f, -8f, -20f), fov, aspect, 0.5f, out)
+                    val half = (out[2] - MoonSceneCamera.CAMERA_Z) * kotlin.math.tan(Math.toRadians(fov * 0.5))
+                    assertEquals(kind.fitFrac.toDouble(), kind.fitExtent * kind.radius / (aspect * half), 1e-5)
+                    assertTrue(kotlin.math.abs(out[0]) / (half * aspect) < 0.501)
+                    assertTrue(kotlin.math.abs(out[1]) / half < 0.501)
+                    assertEquals(0.5f, out[3], 0f)
+                }
+            }
+        }
     }
 }

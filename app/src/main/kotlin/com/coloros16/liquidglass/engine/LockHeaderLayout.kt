@@ -19,13 +19,14 @@ object LockHeaderLayout {
         height: Float,
         clockBottom: Float,
         notificationTop: Float = 0f,
+        superScene: Boolean = false,
     ): Layout {
         val bottom = clockBottom.takeIf { it.isFinite() && it > 0f } ?: 0f
         val empty = Layout(emptyList(), bottom)
         if (boxes.isEmpty() || !width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return empty
         val gap = minOf(width, height) * 0.022f
         val top = bottom + gap
-        val limit = minOf(height * 0.72f, notificationTop.takeIf { it > 0f } ?: height) - gap
+        val limit = minOf(height * (if (superScene) 0.92f else 0.72f), notificationTop.takeIf { it > 0f } ?: height) - gap
         if (limit <= top) return empty
         val valid = boxes.map {
             if (it.left >= 0f && it.top >= 0f && it.right <= width + 0.5f && it.bottom <= height + 0.5f) it

@@ -28,6 +28,13 @@ object EditLayoutSolver {
     /** 小组件网格顶部在屏高的归一化位置（预览与 hook 共用）。 */
     const val WIDGET_GRID_TOP = 0.30f
 
+    // 超级壁纸保留中部主体，下两排从球面漂移范围以外开始。
+    fun widgetGridTop(w: Float, h: Float, superScene: Boolean): Float {
+        if (!superScene || h <= 0f || w <= 0f) return WIDGET_GRID_TOP
+        val cell = w * (1f - GRID_INSET_FRACTION * 2f) / GRID_COLUMNS / h
+        return min(0.69f - 2f * cell, 0.90f - GRID_ROWS * cell).coerceAtLeast(WIDGET_GRID_TOP)
+    }
+
     /** 大丸基准直径占屏短边比例。 */
     const val PILL_DIAMETER_FRACTION = 0.14f
 

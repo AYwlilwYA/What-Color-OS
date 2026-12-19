@@ -30,6 +30,7 @@ class MoonSceneDriver(
     private var moonLandingActive = false
     private var homeIndex = MoonSceneLanding.HOME_DEFAULT_INDEX
 
+    private var wakingToLock = false
     private var flyActive = false
     private var flyElapsedMs = 0L
     private var flyFromZ = 0f
@@ -119,8 +120,19 @@ class MoonSceneDriver(
         moonLandingActive = false
         moonLandingElapsedMs = 0L
         MoonSceneCamera.target(next, target)
+        if (flyActive) {
+            current.pz = flyZ()
+            val fov = flyFov()
+            current.state = if (fov >= MoonSceneCamera.FOV_LOCK) {
+                0.5f * (MoonSceneCamera.FOV_AOD - fov) / (MoonSceneCamera.FOV_AOD - MoonSceneCamera.FOV_LOCK)
+            } else {
+                0.5f + 0.5f * (MoonSceneCamera.FOV_LOCK - fov) / (MoonSceneCamera.FOV_LOCK - MoonSceneCamera.FOV_HOME)
+            }
+        }
+        val direct = wakingToLock && elapsedMs < SystemSceneMotion.AOD_TO_LOCK_MS
+        wakingToLock = prev == SceneState.AOD && next == SceneState.LOCK
         flyActive = false
-        if (next == SceneState.HOME && prev == SceneState.LOCK && !snap) {
+        if (next == SceneState.HOME && prev == SceneState.LOCK && !snap && !direct) {
             flyActive = true
             flyElapsedMs = 0L
             flyFromZ = current.pz
@@ -171,7 +183,7 @@ class MoonSceneDriver(
             if (elapsedMs >= MoonSceneLanding.LAND_MS) {
                 snapToTargets()
             } else {
-                val f = MoonSceneLanding.springFraction(elapsedMs.toFloat() / MoonSceneLanding.LAND_MS)
+                val f = MoonSceneHandoff.fraction(state, elapsedMs.toFloat())
                 blendPose(start, target, f, current)
                 current.elapsed = elapsedMs / 1000f
                 MoonSceneLanding.lerpPose(moonStart, moonTarget, f, moonCurrent)
@@ -207,30 +219,13 @@ class MoonSceneDriver(
     }
 
     /** 飞离段的相机纵向位置：先 500ms 拉到远端，再 1000ms 回到起始机位。 */
-    private fun flyZ(): Float {
-        val away = decelerate(flyElapsedMs.toFloat() / MoonSceneCamera.FLY_AWAY_MS.toFloat())
-        if (flyElapsedMs <= MoonSceneCamera.FLY_AWAY_MS) {
-            return flyFromZ + (MoonSceneCamera.CAMERA_Z_FLY - flyFromZ) * away
-        }
-        val come = decelerate(
-            (flyElapsedMs - MoonSceneCamera.FLY_AWAY_MS).toFloat() / MoonSceneCamera.FLY_COME_MS.toFloat(),
-        )
-        return MoonSceneCamera.CAMERA_Z_FLY +
-            (MoonSceneCamera.CAMERA_Z - MoonSceneCamera.CAMERA_Z_FLY) * come
-    }
+    private fun flyZ(): Float = MoonSceneHandoff.fly(
+        flyElapsedMs.toFloat(), flyFromZ, MoonSceneCamera.CAMERA_Z_FLY, MoonSceneCamera.CAMERA_Z,
+    )
 
-    /** 飞离段的视场角：先到 14°，再收到桌面的 10°。 */
-    private fun flyFov(): Float {
-        val away = decelerate(flyElapsedMs.toFloat() / MoonSceneCamera.FLY_AWAY_MS.toFloat())
-        if (flyElapsedMs <= MoonSceneCamera.FLY_AWAY_MS) {
-            return flyFromFov + (MoonSceneCamera.FOV_FLY_AWAY - flyFromFov) * away
-        }
-        val come = decelerate(
-            (flyElapsedMs - MoonSceneCamera.FLY_AWAY_MS).toFloat() / MoonSceneCamera.FLY_COME_MS.toFloat(),
-        )
-        return MoonSceneCamera.FOV_FLY_AWAY +
-            (MoonSceneCamera.FOV_HOME - MoonSceneCamera.FOV_FLY_AWAY) * come
-    }
+    private fun flyFov(): Float = MoonSceneHandoff.fly(
+        flyElapsedMs.toFloat(), flyFromFov, MoonSceneCamera.FOV_FLY_AWAY, MoonSceneCamera.FOV_HOME,
+    )
 
     /** 减速曲线：与系统 DecelerateInterpolator 同形。 */
     private fun decelerate(t: Float): Float {
@@ -258,6 +253,7 @@ class MoonSceneDriver(
         current.elapsed = 0f
         moonCurrent.copyFrom(moonTarget)
         elapsedMs = MoonSceneLanding.LAND_MS
+        wakingToLock = false
         moonLandingActive = false
         moonLandingElapsedMs = 0L
         flyActive = false

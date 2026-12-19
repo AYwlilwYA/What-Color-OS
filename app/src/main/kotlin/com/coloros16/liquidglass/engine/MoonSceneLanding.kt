@@ -21,6 +21,11 @@ object MoonSceneLanding {
     /** 桌面落地点下标：未指定落点时的默认值。 */
     const val HOME_DEFAULT_INDEX = 0
 
+    // 翻页只改变球体位姿，世界空间主光沿用首页方向。
+    private val homeLight = FloatArray(3).also {
+        lightDirection(MoonSceneCamera.HOME_PHRASES[HOME_DEFAULT_INDEX].lightRot, it)
+    }
+
     /** 弹簧插值参数。 */
     private const val DAMPING = 0.9f
     private const val RESPONSE = 0.85f
@@ -72,15 +77,15 @@ object MoonSceneLanding {
                 copy3(aodLight, out.light)
             }
             SceneState.LOCK -> applyPhrase(MoonSceneCamera.LOCK_PHRASES, index, out)
-            SceneState.HOME -> applyPhrase(MoonSceneCamera.HOME_PHRASES, index, out)
+            SceneState.HOME -> applyPhrase(MoonSceneCamera.HOME_PHRASES, index, out, homeLight)
         }
     }
 
-    private fun applyPhrase(table: List<MoonSceneCamera.Phrase>, index: Int, out: Pose) {
+    private fun applyPhrase(table: List<MoonSceneCamera.Phrase>, index: Int, out: Pose, fixedLight: FloatArray? = null) {
         val phrase = table[index.coerceIn(0, table.size - 1)]
         copy3(phrase.data, out.pos)
         copy3(phrase.moonRot, out.euler)
-        lightDirection(phrase.lightRot, out.light)
+        if (fixedLight != null) copy3(fixedLight, out.light) else lightDirection(phrase.lightRot, out.light)
     }
 
     /** 弹簧过渡曲线：0 起步、末端略过冲后回落，与时长归一化进度配合。 */

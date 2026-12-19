@@ -640,7 +640,16 @@ object AodStageHook {
                 Lg.i(TAG, "stage-orphan-swept kind=stage n=$orphan host=${host.javaClass.simpleName}")
             }
         }
-        (layer.parent as? ViewGroup)?.removeView(layer)
+        if (layer.parent != null) {
+            val observer = frameLoops.remove(layer)
+            if (observer != null && layer.viewTreeObserver.isAlive) {
+                layer.viewTreeObserver.removeOnPreDrawListener(observer)
+            }
+            (layer.parent as? ViewGroup)?.removeView(layer)
+        }
+        // 重新挂载时重新绑定已释放的小组件和布局监听。
+        settledLayers.remove(layer)
+        lastPumpNanos.remove(layer)
         val fresh = mountPointOf(stage)
         fresh.parent.addView(
             layer,
@@ -965,6 +974,7 @@ object AodStageHook {
         if (frameLoops.containsKey(layer)) return
         val listener = ViewTreeObserver.OnPreDrawListener {
             try {
+                layer.bindCurtainCovered(TransitionSignalBus.curtainShowing())
                 if (frameDue(layer, System.nanoTime())) {
                     pump(layer, "pre")
                 } else {
@@ -2222,7 +2232,7 @@ object AodStageHook {
         val slot = effectiveEffects()
         val id = slot.id
         val special = slot.specialId
-        if (!EffectOverlayPolicy.needsBuild(id, special)) {
+        if (!EffectOverlayPolicy.needsBuild(id, special) || worldSpec()?.superScene != null) {
             layer.bindEffect(null, 0f)
             AodSubjectOverlay.clear()
             return
@@ -2404,6 +2414,7 @@ object AodStageHook {
         ) return cached.spec
         val spec = runCatching { AodSceneCatalog.forStyle(id) }.getOrNull()
         worldCache = WorldEntry(spec, id, now)
+        if (spec?.superScene != null) return spec
         if (spec != null) {
             AodWorldLayer.ensureWallpaper { anyLayer()?.postInvalidate() }
             val src = backdropSource()
@@ -2494,7 +2505,11 @@ object AodStageHook {
         } else {
             0f
         }
-        val alpha = if (spec.lens) lensAlpha(boundEdge, t, aodAlpha) else 1f
+        val alpha = when {
+            spec.lens -> lensAlpha(boundEdge, t, aodAlpha)
+            spec.moon -> aodAlpha
+            else -> 1f
+        }
         val src = backdropSource()
         layer.bindWorld(
             spec, state, boundEdge, t, alpha, spin, dynamic, mix,
@@ -3286,7 +3301,6 @@ object AodStageHook {
     fun applyV2World(layer: AodTransitionLayer, edge: TransitionEdge, t: Float, snapshot: StageRenderSnapshot) {
         val spec = worldSpec()
         val fullWallpaper = spec == null && snapshot.styleId == AodStyleCatalog.ID_FULLSCREEN
-        if (fullWallpaper) AodWorldLayer.ensureWallpaper { layer.postInvalidate() }
         val dynamic = displayEntry().allowDynamic
         val boundEdge = if (edge.to == SceneState.AOD && t >= 1f) null else edge
         val lens = spec?.lens == true
@@ -3331,7 +3345,11 @@ object AodStageHook {
                 "${"%.2f".format(snapshot.cropSize)}@${"%.1f".format(snapshot.cropAngle)} " +
                 "moon=${snapshot.moonLandingLock}/${snapshot.moonLandingHome} style=${snapshot.styleId}",
         )
-        val alpha = if (lens) lensAlpha(boundEdge, t, snapshot.aodAlpha) else 1f
+        val alpha = when {
+            lens -> lensAlpha(boundEdge, t, snapshot.aodAlpha)
+            spec?.moon == true -> snapshot.aodAlpha
+            else -> 1f
+        }
         layer.bindMoonLanding(snapshot.moonLandingLock, snapshot.moonLandingHome)
         layer.bindWorld(
             spec,
@@ -5302,6 +5320,11 @@ object AodStageHook {
         Lg.i(TAG, "stage-v2-restore reason=$reason clocks=$restored")
     }
 
+    internal fun onV2CurtainShown() {
+        cancelAllV2ClockTails()
+        for (layer in mounted.values.toList()) layer.bindCurtainCovered(true)
+    }
+
     /**
      * V2 收幕：清静止判重并按面补一帧静态世界。
      *
@@ -5315,6 +5338,8 @@ object AodStageHook {
             v2SettledState = if (edge.to == SceneState.AOD) SceneState.AOD else SceneState.LOCK
         }
         for (layer in mounted.values.toList()) {
+            layer.bindCurtainCovered(false)
+            lastPumpNanos.remove(layer)
             settledLayers.remove(layer)
             doneEdges.remove(layer)
             // 旧链的换宿主持握面只在等旧泵起播时有意义；V2 收幕必须按边终点交回，否则静态层一直画上一态

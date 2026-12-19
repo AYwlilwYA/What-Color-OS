@@ -43,7 +43,7 @@ class AodContentHandoverContractTest {
         val fn = body(delegate(), "drawContent")
         assertTrue("收显式态", fn.contains("surfaceState: SceneState"))
         assertTrue("布局按显式态", fn.contains("val s = settingsOf(surfaceState) ?: return"))
-        assertTrue("小组件按显式态", fn.contains("drawWidgets(canvas, s, w, h, record = current)"))
+        assertTrue("小组件按显式态", fn.contains("drawWidgets(canvas, s, w, h, surfaceState, record = current)"))
         assertTrue("大丸只属于锁屏", fn.contains("if (surfaceState == SceneState.LOCK) drawPills(canvas, s, w, h, record = current)"))
     }
 
@@ -134,7 +134,7 @@ class AodContentHandoverContractTest {
     @Test
     fun userOffsetAppliedOnce() {
         val fn = body(delegate(), "drawWidgets")
-        assertTrue("位置来自配置解析", fn.contains("val rect = widgetRect(widget, w, h)"))
+        assertTrue("位置来自配置解析", fn.contains("val rect = widgetRect(widget, w, h, surface)"))
         assertFalse("不得再叠加平移", fn.contains("canvas.translate"))
         assertFalse("不得再叠加偏移", fn.contains("offsetX") || fn.contains("offsetY"))
         val pill = body(delegate(), "drawPills")

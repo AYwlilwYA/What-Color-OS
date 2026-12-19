@@ -41,12 +41,110 @@ object MoonSceneHandoff {
         MoonSceneLanding.target(fromState, indexOf(fromState, lockIndex, homeIndex), aodLight, out.from)
         MoonSceneLanding.target(toState, indexOf(toState, lockIndex, homeIndex), aodLight, out.to)
         val elapsed = t.coerceIn(0f, 1f) * SystemSceneMotion.durationOf(edge).toFloat()
-        val f = MoonSceneLanding.springFraction(elapsed / MoonSceneLanding.LAND_MS)
+        val f = fraction(toState, elapsed)
         MoonSceneLanding.lerpPose(out.from, out.to, f, out.pose)
         val fromValue = MoonSceneCamera.stateValueOf(fromState)
         val toValue = MoonSceneCamera.stateValueOf(toState)
         out.fovDeg = MoonSceneCamera.fovAt(fromValue + (toValue - fromValue) * f)
         return true
+    }
+
+    // 预览六条边，补齐收尾帧并将相机纵向位移折算到固定机位下的球心。
+    fun preview(
+        state: SceneState, edge: TransitionEdge?, t: Float, lock: Int, home: Int, light: FloatArray, out: Sample,
+    ) {
+        val p = if (t.isFinite()) t.coerceIn(0f, 1f) else 0f
+        if (edge == null || p == 0f || p == 1f) {
+            val at = if (edge == null) state else if (p == 0f) edge.from else edge.to
+            MoonSceneLanding.target(at, indexOf(at, lock, home), light, out.pose)
+            out.fovDeg = MoonSceneCamera.fovOf(at)
+            return
+        }
+        MoonSceneLanding.target(edge.from, indexOf(edge.from, lock, home), light, out.from)
+        MoonSceneLanding.target(edge.to, indexOf(edge.to, lock, home), light, out.to)
+        val elapsed = p * if (edge.from == SceneState.AOD || edge.to == SceneState.AOD) {
+            SystemSceneMotion.durationOf(edge)
+        } else MoonSceneLanding.LAND_MS
+        val spring = fraction(edge.to, elapsed)
+        val u = (2f * p - 1f).coerceIn(0f, 1f)
+        val f = if (edge.to == SceneState.AOD) spring else spring + (1f - spring) * u * u * (3f - 2f * u)
+        MoonSceneLanding.lerpPose(out.from, out.to, f, out.pose)
+        if (edge == TransitionEdge.LOCK_TO_HOME) {
+            val z = fly(elapsed, MoonSceneCamera.CAMERA_Z, MoonSceneCamera.CAMERA_Z_FLY, MoonSceneCamera.CAMERA_Z)
+            out.pose.pos[2] += MoonSceneCamera.CAMERA_Z - z
+            out.fovDeg = fly(elapsed, MoonSceneCamera.FOV_LOCK, MoonSceneCamera.FOV_FLY_AWAY, MoonSceneCamera.FOV_HOME)
+        } else {
+            val start = MoonSceneCamera.stateValueOf(edge.from)
+            out.fovDeg = MoonSceneCamera.fovAt(start + (MoonSceneCamera.stateValueOf(edge.to) - start) * f)
+        }
+    }
+
+    internal fun fly(elapsed: Float, start: Float, peak: Float, end: Float): Float {
+        val away = elapsed <= MoonSceneCamera.FLY_AWAY_MS
+        val p = if (away) elapsed / MoonSceneCamera.FLY_AWAY_MS
+            else (elapsed - MoonSceneCamera.FLY_AWAY_MS) / MoonSceneCamera.FLY_COME_MS
+        val rest = 1f - p.coerceIn(0f, 1f)
+        return if (away) peak + (start - peak) * rest * rest else end + (peak - end) * rest * rest
+    }
+
+    // 入息屏时让壁纸和蒙层在系统边末精确落到同一静止位姿。
+    internal fun fraction(to: SceneState, elapsedMs: Float): Float {
+        val spring = MoonSceneLanding.springFraction(elapsedMs / MoonSceneLanding.LAND_MS)
+        if (to != SceneState.AOD) return spring
+        val tail = (elapsedMs / SystemSceneMotion.LOCK_TO_AOD_MS * 2f - 1f).coerceIn(0f, 1f)
+        return spring + (1f - spring) * tail * tail * (3f - 2f * tail)
+    }
+
+    // 每个绘制目标独立保留上一帧，在反转或接力的起点衔接相机和淡出量。
+    class Track {
+        val frame = Sample()
+        private val prior = MoonSceneLanding.Pose()
+        private var priorFov = 0f
+        private var priorAlpha = 0f
+        private var startT = 0f
+        private var previous: TransitionEdge? = null
+        private var lastT = 0f
+        private var carrying = false
+        var alpha = 0f
+            private set
+
+        fun reset() {
+            previous = null
+            carrying = false
+            alpha = 0f
+        }
+
+        fun update(
+            edge: TransitionEdge, progress: Float, coverage: Float, lock: Int, home: Int, light: FloatArray,
+        ): Boolean {
+            val t = progress.coerceIn(0f, 1f)
+            if (edge != previous) {
+                carrying = previous != null && lastT < 1f && alpha > 0.002f && t < 1f
+                if (carrying) {
+                    prior.copyFrom(frame.pose)
+                    priorFov = frame.fovDeg
+                    priorAlpha = alpha
+                    startT = t
+                }
+                previous = edge
+            }
+            lastT = t
+            val sampled = sample(edge, t, lock, home, light, frame)
+            alpha = if (sampled) coverage.coerceIn(0f, 1f) else 0f
+            if (!carrying) return sampled
+            val u = ((t - startT) / minOf(0.28f, 1f - startT)).coerceIn(0f, 1f)
+            if (u >= 1f) {
+                carrying = false
+                return sampled
+            }
+            val mix = u * u * (3f - 2f * u)
+            if (sampled) {
+                MoonSceneLanding.lerpPose(prior, frame.pose, mix, frame.pose)
+                frame.fovDeg = priorFov + (frame.fovDeg - priorFov) * mix
+            }
+            alpha = priorAlpha + (alpha - priorAlpha) * mix
+            return true
+        }
     }
 
     private fun indexOf(state: SceneState, lockIndex: Int, homeIndex: Int): Int = when (state) {

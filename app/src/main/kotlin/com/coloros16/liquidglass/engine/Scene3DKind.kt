@@ -34,7 +34,13 @@ enum class Scene3DKind(
     /** 主体需离体取景（整个环带/网格必须落在画面内）。 */
     val framed: Boolean get() = fitExtent > 0f && fitFrac > 0f
 
+    val styleId: String get() = "scene3d.$id"
+
     companion object {
+        private val byStyle = values().filter { it != CURVE }.associateBy { it.styleId }
+
+        fun fromStyle(id: String?): Scene3DKind? = byStyle[id]
+
         fun of(id: String?): Scene3DKind = values().firstOrNull { it.id == id } ?: CURVE
 
         fun valid(id: String?): Boolean = values().any { it.id == id && it != CURVE }

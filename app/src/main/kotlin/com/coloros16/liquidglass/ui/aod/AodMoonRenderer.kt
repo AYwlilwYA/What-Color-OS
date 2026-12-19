@@ -23,6 +23,7 @@ class AodMoonRenderer(
     context: Context,
     albedoAsset: String = ALBEDO_ASSET,
     normalAsset: String? = NORMAL_ASSET,
+    private val sample: Int = 2,
 ) {
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -30,6 +31,9 @@ class AodMoonRenderer(
 
     private val albedo: Bitmap? = load(context, albedoAsset)
     private val normal: Bitmap? = normalAsset?.let { load(context, it) }
+
+    private val night = if (albedoAsset == "wallpaper/earth_day.webp") load(context, "wallpaper/earth_night.jpg") else null
+    private val nightShader = night?.let { BitmapShader(it, Shader.TileMode.REPEAT, Shader.TileMode.CLAMP) }
 
     private val albedoShader: BitmapShader? = albedo?.let {
         BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
@@ -46,6 +50,9 @@ class AodMoonRenderer(
         }
 
     private var loggedMiss = false
+    private val software by lazy {
+        com.coloros16.liquidglass.engine.AodSphereMesh(requireNotNull(albedo).width, albedo.height)
+    }
 
     /** 贴图是否就绪；未就绪时调用方可跳过并记诊断。 */
     fun hasTexture(): Boolean = albedo != null
@@ -67,6 +74,20 @@ class AodMoonRenderer(
         if (a <= 0.002f) return
         val shader = program
         val albedoInput = albedoShader
+        if (!canvas.isHardwareAccelerated && albedoInput != null) {
+            val sphere = software
+            sphere.project(width, height, center, radius, fovDeg, rot, light, ambient, a)
+            val mesh = sphere.mesh
+            paint.shader = albedoInput
+            paint.isFilterBitmap = true
+            try {
+                canvas.drawVertices(Canvas.VertexMode.TRIANGLES, mesh.xy.size, mesh.xy, 0, sphere.uv, 0,
+                    mesh.colors, 0, mesh.indices, 0, mesh.count, paint)
+            } finally {
+                paint.shader = null
+            }
+            return
+        }
         if (shader == null || albedoInput == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             if (!loggedMiss) {
                 loggedMiss = true
@@ -80,6 +101,9 @@ class AodMoonRenderer(
             shader.setInputBuffer("uAlbedo", albedoInput)
             step = "normal"
             shader.setInputBuffer("uNormal", normalShader ?: albedoInput)
+            step = "night"
+            shader.setInputBuffer("uNight", nightShader ?: albedoInput)
+            shader.setFloatUniform("uNightSize", night?.width?.toFloat() ?: 0f, night?.height?.toFloat() ?: 0f)
             step = "uSize"
             shader.setFloatUniform("uSize", width, height)
             step = "uCenter"
@@ -144,7 +168,7 @@ class AodMoonRenderer(
         val dist = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-3f)
         val tanHalf = tan(Math.toRadians(fovDeg.toDouble() * 0.5)).toFloat()
         val screenRadius = radius / (dist * tanHalf) * height * 0.5f
-        val cx = width * 0.5f + center[0] / (dist * tanHalf) * height * 0.5f
+        val cx = width * 0.5f - center[0] / (dist * tanHalf) * height * 0.5f
         val cy = height * 0.5f - center[1] / (dist * tanHalf) * height * 0.5f
         fallback.style = Paint.Style.FILL
         fallback.shader = RadialGradient(
@@ -163,7 +187,7 @@ class AodMoonRenderer(
 
     private fun load(context: Context, name: String): Bitmap? = runCatching {
         val opts = BitmapFactory.Options()
-        opts.inSampleSize = 2
+        opts.inSampleSize = sample
         context.assets.open(name).use { BitmapFactory.decodeStream(it, null, opts) }
     }.getOrNull()
 
@@ -181,6 +205,8 @@ class AodMoonRenderer(
         val SHADER = """
 uniform shader uAlbedo;
 uniform shader uNormal;
+uniform shader uNight;
+uniform vec2 uNightSize;
 uniform vec2 uSize;
 uniform vec3 uCenter;
 uniform float uRadius;
@@ -203,7 +229,7 @@ vec3 rayDir(vec2 coord) {
     vec2 ndc = (coord / uSize) * 2.0 - 1.0;
     float tanHalf = tan(radians(uFov) * 0.5);
     float aspect = uSize.x / uSize.y;
-    return normalize(vec3(ndc.x * tanHalf * aspect, -ndc.y * tanHalf, 1.0));
+    return normalize(vec3(-ndc.x * tanHalf * aspect, -ndc.y * tanHalf, 1.0));
 }
 
 vec4 main(vec2 coord) {
@@ -221,7 +247,8 @@ vec4 main(vec2 coord) {
         return vec4(0.0);
     }
     vec3 hit = ro + t * rd;
-    vec3 p = normalize((hit - uCenter) / uRadius);
+    vec3 world = normalize(hit - uCenter);
+    vec3 p = normalize(world.x * uRot0 + world.y * uRot1 + world.z * uRot2);
 
     float u = atan(p.z, p.x) / (2.0 * PI) + 0.5;
     float v = asin(clamp(p.y, -1.0, 1.0)) / PI + 0.5;
@@ -241,7 +268,11 @@ vec4 main(vec2 coord) {
     float ndl = max(dot(nw, normalize(uLight)), 0.0);
     vec3 col = albedo * (uAmbient + (1.0 - uAmbient) * ndl);
 
-    float rim = pow(1.0 - max(dot(n, -rd), 0.0), 3.0) * 0.04;
+    if (uNightSize.x > 0.0) {
+        float night = 1.0 - smoothstep(-0.12, 0.18, dot(nw, normalize(uLight)));
+        col += uNight.eval(uv * uNightSize).rgb * (night * 0.62);
+    }
+    float rim = pow(1.0 - max(dot(nw, -rd), 0.0), 3.0) * 0.04;
     col += vec3(0.55, 0.62, 0.78) * rim * ndl;
 
     return vec4(col, uAlpha);

@@ -1036,6 +1036,7 @@
     <string name="wp_3d_section">3D 相机壁纸</string>
     <string name="wp_3d_desc">分层真实三维场景（星空 / 月球 / 山脊），画面来自透视相机；相机位置、朝向与视场角由曲线驱动，可选用内置路径或手写关键帧。</string>
     <string name="wp_3d_set">设为 3D 壁纸</string>
+    <string name="aod_super_wallpapers">超级壁纸</string>
     <string name="wp_3d_scene">场景</string>
     <string name="wp_3d_scene_desc">选场景后由场景自己的相机随息屏 / 锁屏 / 桌面三态推进，不再走下面的曲线。</string>
     <string name="wp_3d_scene_none">无（用相机曲线）</string>

@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.ui.aod
 
+import com.coloros16.liquidglass.engine.Scene3DKind
 import com.coloros16.liquidglass.engine.AodSketch
 
 import android.content.Context
@@ -86,7 +87,9 @@ class AodStyleSheet(
         root.addView(groupTitle(context.getString(R.string.settings_aod_recent)))
         root.addView(buildRecent())
         root.addView(groupTitle(context.getString(R.string.settings_aod_builtin)))
-        root.addView(buildBuiltin())
+        root.addView(buildBuiltin(AodStyleCatalog.styles.filter { Scene3DKind.fromStyle(it.id) == null }))
+        root.addView(groupTitle(context.getString(R.string.aod_super_wallpapers)))
+        root.addView(buildBuiltin(AodStyleCatalog.superStyles))
 
         val importRow = TextView(context).apply {
             text = context.getString(R.string.settings_aod_import)
@@ -200,12 +203,12 @@ class AodStyleSheet(
         return horizontal(inner)
     }
 
-    private fun buildBuiltin(): View {
+    private fun buildBuiltin(styles: List<AodStyle>): View {
         val inner = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dpi(16f), 0, dpi(16f), dpi(4f))
         }
-        AodStyleCatalog.styles.forEach { style ->
+        styles.forEach { style ->
             inner.addView(
                 card(style, context.getString(style.nameRes), selected = false) {
                     onPickTemplate(style)
@@ -305,6 +308,10 @@ class AodStyleThumbView @JvmOverloads constructor(
     private val path = Path()
     private val clip = Path()
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val scenePainter by lazy { SuperScenePainter(context, previewSample = 16) }
+    private val thumbPose = com.coloros16.liquidglass.engine.MoonSceneHandoff.Sample()
+    private val thumbRot = FloatArray(9)
+    private val thumbLight = floatArrayOf(-0.68f, 0.4f, -0.62f)
     private val thumbCache = HashMap<String, android.graphics.Bitmap?>()
     private val srcRect = android.graphics.Rect()
     private val dstRect = RectF()
@@ -320,7 +327,7 @@ class AodStyleThumbView @JvmOverloads constructor(
         fill.style = Paint.Style.FILL
         fill.shader = null
 
-        if (drawOfficialThumb(canvas, w, h)) {
+        if (drawSuperThumb(canvas, w, h) || drawOfficialThumb(canvas, w, h)) {
             canvas.restoreToCount(save)
             stroke.color = 0x1FFFFFFF
             stroke.strokeWidth = dp(1f)
@@ -482,6 +489,17 @@ class AodStyleThumbView @JvmOverloads constructor(
     }
 
     /** 官方样式底图优先（alive 编辑器缩略图），缺素材回退程序化示意。 */
+    private fun drawSuperThumb(canvas: Canvas, w: Float, h: Float): Boolean {
+        val kind = Scene3DKind.fromStyle(style.id) ?: return false
+        canvas.drawColor(0xFF030611.toInt())
+        com.coloros16.liquidglass.engine.MoonSceneHandoff.preview(
+            com.coloros16.liquidglass.engine.SceneState.AOD, null, 0f, 0, 0, thumbLight, thumbPose,
+        )
+        com.coloros16.liquidglass.engine.MoonSceneLanding.moonRotation(thumbPose.pose.euler, thumbRot)
+        scenePainter.draw(canvas, kind, w, h, thumbPose.pose.pos, thumbPose.fovDeg, thumbRot, thumbLight, 0f)
+        return true
+    }
+
     private fun drawOfficialThumb(canvas: Canvas, w: Float, h: Float): Boolean {
         val name = when (style.id) {
             AodStyleCatalog.ID_FULLSCREEN -> "fullscreen"

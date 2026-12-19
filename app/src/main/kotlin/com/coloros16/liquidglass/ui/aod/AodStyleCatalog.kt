@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.ui.aod
 
+import com.coloros16.liquidglass.engine.Scene3DKind
 import androidx.annotation.StringRes
 import com.coloros16.liquidglass.R
 import com.coloros16.liquidglass.config.Prefs
@@ -41,6 +42,18 @@ object AodStyleCatalog {
     const val ID_MOUNTAIN = "aod.mountain"
     const val ID_GALAXY = "aod.galaxy"
 
+    private fun scene(kind: Scene3DKind, @StringRes name: Int, color: Long) =
+        AodStyle(kind.styleId, name, AodForm.FULL, color.toInt(), AodTransition.SCENE)
+
+    val superStyles = listOf(
+        scene(Scene3DKind.MOON, R.string.wp_3d_scene_moon, 0xFFCED4DC),
+        scene(Scene3DKind.EARTH, R.string.wp_3d_scene_earth, 0xFF59BAFF),
+        scene(Scene3DKind.MARS, R.string.wp_3d_scene_mars, 0xFFFF9469),
+        scene(Scene3DKind.SATURN, R.string.wp_3d_scene_saturn, 0xFFE3BF95),
+        scene(Scene3DKind.SNOW_MOUNTAIN, R.string.wp_3d_scene_snow, 0xFFC1E2F5),
+        scene(Scene3DKind.GEOMETRY, R.string.wp_3d_scene_geometry, 0xFF828CFF),
+    )
+
     val styles: List<AodStyle> = listOf(
         AodStyle(
             ID_FULLSCREEN, R.string.aod_style_fullscreen, AodForm.FULL, 0xFF8FA6C4.toInt(),
@@ -59,7 +72,7 @@ object AodStyleCatalog {
         AodStyle(ID_DOOR, R.string.aod_style_door, AodForm.PARTIAL, 0xFFC8B48C.toInt(), AodTransition.SCENE),
         AodStyle(ID_MOUNTAIN, R.string.aod_style_mountain, AodForm.PARTIAL, 0xFF9CB8A8.toInt(), AodTransition.SCENE),
         AodStyle(ID_GALAXY, R.string.aod_style_galaxy, AodForm.PARTIAL, 0xFFA8BCE0.toInt(), AodTransition.SCENE),
-    )
+    ) + superStyles
 
     private val byId: Map<String, AodStyle> = styles.associateBy { it.id }
 

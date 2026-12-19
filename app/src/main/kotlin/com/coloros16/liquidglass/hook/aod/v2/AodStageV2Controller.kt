@@ -153,7 +153,20 @@ object AodStageV2Controller {
                 renderEdge = null
                 return@runOnMain
             }
+            val spec = runCatching { AodSceneCatalog.forStyle(styleId) }.getOrNull()
+            val fullWallpaper = spec == null && styleId == AodStyleCatalog.ID_FULLSCREEN
+            if (fullWallpaper || (spec != null && spec.superScene == null)) {
+                AodWorldLayer.ensureWallpaper { host?.layer?.postInvalidate() }
+                if (!fullWallpaper) AodWorldLayer.ensureSceneSky { host?.layer?.postInvalidate() }
+            }
+            render(edge, timeline.t)
             curtainShowing = host?.show() == true
+            if (!curtainShowing) {
+                timeline.reset(edge.from)
+                renderEdge = null
+                return@runOnMain
+            }
+            AodStageHook.onV2CurtainShown()
             Lg.i(TAG, "v2-curtain vis=VISIBLE reason=edge edge=$edge")
             armFrames()
         }
@@ -188,6 +201,10 @@ object AodStageV2Controller {
     }
 
     private fun onEdgeEnd(reason: String) {
+        if (curtainShowing && (timeline.playing || pendingSettle != null)) {
+            Lg.i(TAG, "v2-signal retain edge=$renderEdge reason=$reason")
+            return
+        }
         val edge = timeline.activeEdge
         if (edge == null) {
             hideCurtain("system-null", null, 0L)
@@ -217,7 +234,7 @@ object AodStageV2Controller {
     }
 
     private fun ensureHost(): Boolean {
-        host?.let { return true }
+        host?.let { return it.ensure() }
         val ctx = Lg.processContext() ?: return false
         val created = PersistentCurtainHost(ctx)
         if (!created.ensure()) return false
@@ -227,7 +244,11 @@ object AodStageV2Controller {
 
     private fun armFrames() {
         val choreo = choreographer ?: runCatching { Choreographer.getInstance() }.getOrNull() ?: run {
-            Lg.e(TAG, "v2-frame 无 Choreographer，时间轴停在起手帧")
+            Lg.e(TAG, "v2-frame 无 Choreographer，退回静止画面")
+            timeline.activeEdge?.let { edge ->
+                timeline.finish()
+                settle(edge, "no-frame")
+            }
             return
         }
         choreographer = choreo
@@ -268,11 +289,6 @@ object AodStageV2Controller {
         SystemSceneMotion.sample(edge, t, layers)
         evaluator.evaluate(edge, t, screen, capabilities, capabilities, params, null)
         SeamProfilePolicy.opaqueSlide(evaluator.profileOf(edge).content, params)
-        val spec = runCatching { AodSceneCatalog.forStyle(styleId) }.getOrNull()
-        if (spec != null) {
-            AodWorldLayer.ensureWallpaper { layer.postInvalidate() }
-            AodWorldLayer.ensureSceneSky { layer.postInvalidate() }
-        }
         layer.surface = edge.to
         // 边内采样恒 1.1，落位/起手要收系统真值 1.0：与预览、旧链同一件补间，否则 V2 底图几何不同。
         val wallpaperZoom = WallpaperZoomSettle.edgeZoom(edge, t, layers.wallpaperScale)

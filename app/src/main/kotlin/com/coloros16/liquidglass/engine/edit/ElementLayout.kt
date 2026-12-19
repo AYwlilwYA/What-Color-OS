@@ -96,7 +96,8 @@ object ElementLayout {
             styleId == STYLE_HANDPAINT -> listOf(AOD_CLOCK, PAINT_CANVAS)
             styleId == STYLE_PORTRAIT -> listOf(AOD_CLOCK, PORTRAIT_SUBJECT)
             styleId == STYLE_TEXT -> listOf(AOD_CLOCK, TEXT_BODY)
-            styleId == STYLE_FULLSCREEN || styleId == STYLE_WALLPAPER -> listOf(AOD_CLOCK)
+            styleId == STYLE_FULLSCREEN || styleId == STYLE_WALLPAPER ||
+                com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(styleId) != null -> listOf(AOD_CLOCK)
             else -> listOf(AOD_CLOCK)
         }
     }

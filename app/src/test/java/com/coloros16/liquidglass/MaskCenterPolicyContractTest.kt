@@ -105,14 +105,14 @@ class MaskCenterPolicyContractTest {
         assertFalse("松容差会吞掉它", dx > loose)
     }
 
-    /** 现状记录：十一款样式全用默认正中 ⇒ 本轮接线是能力补齐，当前零可见差异。 */
+    /** 所有样式的遮罩默认居中。 */
     @Test
     fun allCurrentStylesUseDefaultCenter() {
         val declaredStyles = AodStyleCatalog.styles.filter {
             MaskCenterPolicy.declared(it.maskCenterX, it.maskCenterY)
         }
         assertEquals("当前无样式显式声明中心", 0, declaredStyles.size)
-        assertEquals(11, AodStyleCatalog.styles.size)
+        assertEquals(17, AodStyleCatalog.styles.size)
     }
 
     /** 求值器必须真消费中心：非正中声明要让圆心像素真移动。 */

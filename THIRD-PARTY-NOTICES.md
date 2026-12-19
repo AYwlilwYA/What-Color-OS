@@ -150,7 +150,7 @@
 | 修改 | 原 JPG/PNG 转码为 WebP 并随包分发，像素内容未改动 |
 | 文件 | `app/src/main/assets/wallpaper/earth_day.webp`、`mars_day.webp`、`saturn_day.webp`、`saturn_ring.webp` |
 
-贴图仅用于 3D 场景壁纸的行星表面与土星环；许可要求保留上述署名与许可链接。
+另含 Solar System Scope 的 [Earth Night Map 2K](https://www.solarsystemscope.com/textures/download/2k_earth_nightmap.jpg)，按同一 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可分发。原图未修改，存为 `app/src/main/assets/wallpaper/earth_night.jpg`。昼夜贴图在运行时按光照混合，用于全景息屏和动态壁纸。
 
 ## 月球表面贴图（albedo / normal）
 

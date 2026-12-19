@@ -151,6 +151,7 @@ class AodTransitionLayer(context: Context) : View(context) {
     private var worldWallpaperScale = 1f
     private var worldAccent = 0
     private var worldApi: XposedInterface? = null
+    private val moonTrack = com.coloros16.liquidglass.engine.MoonSceneHandoff.Track()
     private var worldMoonLockIndex = 0
     private var worldMoonHomeIndex = 0
     private var worldUseSystemWallpaper = true
@@ -364,6 +365,7 @@ class AodTransitionLayer(context: Context) : View(context) {
             worldCropX != cropX || worldCropY != cropY ||
             worldCropSize != cropSize || worldCropAngle != cropAngle ||
             this.greeting != greeting || worldFullWallpaper != fullWallpaper
+        if (spec?.moon != true || edge == null) moonTrack.reset()
         worldSpec = spec
         worldState = state
         worldEdge = edge
@@ -413,6 +415,7 @@ class AodTransitionLayer(context: Context) : View(context) {
         heldSurface = null
         heldEdge = null
         worldSpec = null
+        moonTrack.reset()
         worldEdge = null
         worldAodAlpha = 0f
         worldDrawn = false
@@ -732,7 +735,7 @@ class AodTransitionLayer(context: Context) : View(context) {
             if (worldSpec?.lens == true) SailLensMotion.aodWidgetVisibility(worldEdge, worldT, 1f) else 1f
         if (alpha <= .002f) return
         val saved = if (alpha < .999f) canvas.saveLayerAlpha(0f, 0f, w, h, (alpha * 255).toInt()) else -1
-        painter.drawAod(canvas, w, h, bottom, clearance?.safeTop ?: 0f)
+        painter.drawAod(canvas, w, h, bottom, clearance?.safeTop ?: 0f, worldSpec?.superScene != null)
         if (saved >= 0) canvas.restoreToCount(saved)
     }
 
@@ -968,6 +971,14 @@ class AodTransitionLayer(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
+    private var curtainCovered = false
+
+    internal fun bindCurtainCovered(covered: Boolean) {
+        if (curtainCovered == covered) return
+        curtainCovered = covered
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -983,6 +994,7 @@ class AodTransitionLayer(context: Context) : View(context) {
             }
             return
         }
+        if (curtainCovered) return
         if (!WorldDrawPolicy.allowPaint(active, surface)) {
             // 锁屏/桌面面静止期整层透明：效果贴图与整屏压暗同样会盖住系统内容。
             // 自绘时钟不在门内——它替换的就是系统时钟，静止期必须继续出像素。
@@ -1131,11 +1143,16 @@ class AodTransitionLayer(context: Context) : View(context) {
             return true
         }
         val spec = worldSpec ?: return false
-        val drawn = if (spec.moon) {
+        val drawn = if (spec.superScene != null) {
+            AodWorldLayer.drawMoon(
+                canvas, w, h, worldAodAlpha, dim, worldState, worldEdge, worldT,
+                worldMoonLockIndex, worldMoonHomeIndex, moonTrack, spec.superScene,
+            )
+        } else if (spec.moon) {
             AodWorldLayer.drawWallpaperOrMoon(
                 canvas, w, h, worldAodAlpha, dim, worldWallpaperScale,
                 state = worldState, edge = worldEdge, t = worldT,
-                lockIndex = worldMoonLockIndex, homeIndex = worldMoonHomeIndex,
+                lockIndex = worldMoonLockIndex, homeIndex = worldMoonHomeIndex, track = moonTrack,
                 onWallpaperReady = { postInvalidate() },
             )
         } else if (spec.portrait) {

@@ -58,6 +58,9 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
     private var moonHasTexture = false
     private var moonHasNormal = false
     private var earthTex = 0
+    private var nightTex = 0
+    private var nightSampler = 0
+    private var hasNightLoc = 0
     private var marsTex = 0
     private var saturnTex = 0
     private var saturnRingTex = 0
@@ -175,6 +178,10 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
     /** 选择场景种类：球体/几何场景画固定机位主体，雪山场景画山脊环带。 */
     fun setSceneKind(kind: Scene3DKind) {
         sceneKind = kind
+        if (kind == Scene3DKind.EARTH && nightTex == 0) {
+            nightTex = loadAssetTexture("wallpaper/earth_night.jpg")
+            Lg.i(TAG, "3d night texture=$nightTex")
+        }
     }
 
     /** 写入月球场景的球心、朝向欧拉角与朝光源方向（坐标系与场景相机一致）。 */
@@ -400,6 +407,12 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (hasNormal) normalTex else albedoTex)
         GLES20.glUniform1i(moonNormalSampler, 1)
+        val useNight = albedoTex == earthTex && earthTex != 0 && nightTex != 0
+        GLES20.glUniform1f(hasNightLoc, if (useNight) 1f else 0f)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useNight) nightTex else albedoTex)
+        GLES20.glUniform1i(nightSampler, 2)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         vertexBuffer.position(0)
         GLES20.glEnableVertexAttribArray(moonPosAttr)
         GLES20.glVertexAttribPointer(moonPosAttr, 3, GLES20.GL_FLOAT, false, 0, vertexBuffer)
@@ -754,12 +767,13 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
         GLES20.glDeleteProgram(ridgeProgram)
         GLES20.glDeleteProgram(satProgram)
         GLES20.glDeleteProgram(ringProgram)
-        for (tex in intArrayOf(moonAlbedoTex, moonNormalTex, earthTex, marsTex, saturnTex, saturnRingTex)) {
+        for (tex in intArrayOf(moonAlbedoTex, moonNormalTex, earthTex, nightTex, marsTex, saturnTex, saturnRingTex)) {
             if (tex != 0) GLES20.glDeleteTextures(1, intArrayOf(tex), 0)
         }
         moonAlbedoTex = 0
         moonNormalTex = 0
         earthTex = 0
+        nightTex = 0
         marsTex = 0
         saturnTex = 0
         saturnRingTex = 0
@@ -863,6 +877,8 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
         moonCraterMix = GLES20.glGetUniformLocation(moonProgram, "uCraterMix")
         moonAlbedoSampler = GLES20.glGetUniformLocation(moonProgram, "uMoonAlbedo")
         moonNormalSampler = GLES20.glGetUniformLocation(moonProgram, "uMoonNormal")
+        nightSampler = GLES20.glGetUniformLocation(moonProgram, "uNight")
+        hasNightLoc = GLES20.glGetUniformLocation(moonProgram, "uHasNight")
         moonHasTextureLoc = GLES20.glGetUniformLocation(moonProgram, "uHasTexture")
         moonHasNormalLoc = GLES20.glGetUniformLocation(moonProgram, "uHasNormal")
         moonCameraPos = GLES20.glGetUniformLocation(moonProgram, "uCameraPos")
@@ -1305,6 +1321,8 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
             uniform sampler2D uMoonNormal;
             uniform float uHasTexture;
             uniform float uHasNormal;
+            uniform float uHasNight;
+            uniform sampler2D uNight;
             uniform vec3 uCameraPos;
 
             float hash(vec3 p) {
@@ -1399,6 +1417,10 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
                     vec3 nw = normalize(mat3(uModel) * n);
                     float ndl = max(dot(nw, normalize(uLightDir)), 0.0);
                     vec3 col = albedo * (uAmbient + (1.0 - uAmbient) * ndl);
+                    if (uHasNight > 0.5) {
+                        float night = 1.0 - smoothstep(-0.12, 0.18, dot(nw, normalize(uLightDir)));
+                        col += texture2D(uNight, uv).rgb * (night * 0.62);
+                    }
                     vec3 viewDir = normalize(uCameraPos - vWorld);
                     float rim = pow(1.0 - max(dot(nw, viewDir), 0.0), 3.0) * 0.04;
                     col += vec3(0.55, 0.62, 0.78) * rim * ndl;

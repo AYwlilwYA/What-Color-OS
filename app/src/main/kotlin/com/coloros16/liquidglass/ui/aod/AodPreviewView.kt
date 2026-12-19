@@ -65,6 +65,8 @@ import com.coloros16.liquidglass.engine.MaskLayerConfig
 import com.coloros16.liquidglass.engine.LunarDate
 import com.coloros16.liquidglass.engine.MaskShape
 import com.coloros16.liquidglass.engine.MoonSceneCamera
+import com.coloros16.liquidglass.engine.MoonSceneHandoff
+import com.coloros16.liquidglass.engine.MoonLandingGate
 import com.coloros16.liquidglass.engine.MoonSceneLanding
 import com.coloros16.liquidglass.engine.MoonScenePhrase
 import com.coloros16.liquidglass.engine.PhotoStyle
@@ -700,13 +702,19 @@ class AodPreviewView @JvmOverloads constructor(
     private val photoRenderer = PhotoSceneRenderer(context)
     private val photoMotion = PhotoStyleMotion.Values()
     /** 息屏球体渲染器按场景种类缓存：地球/火星/土星各有反照率贴图，月球另有法线。 */
-    private val bodyRenderers = HashMap<Scene3DKind, AodMoonRenderer>()
+    private val superPainter by lazy { SuperScenePainter(context) }
     private val moonRot = FloatArray(9)
     private val moonLight = FloatArray(3)
-    private val moonCenter = FloatArray(3)
+    private val previewFrame = MoonSceneHandoff.Sample()
+    private val moonTrack = MoonSceneHandoff.Track()
+    private val moonGate = MoonLandingGate()
+    private var moonLock = 0
+    private var moonHome = 0
     private var sceneKindCache: Scene3DKind? = null
     private var sceneKindReadAt = 0L
+    private var moonReadStyle: String? = null
     private var moonLightDay: LocalDate? = null
+    private var lightKind: Scene3DKind? = null
     private var moonSkipKey: String? = null
     private var moonLogKey: String? = null
     private var moonLogAt = 0L
@@ -1119,12 +1127,6 @@ class AodPreviewView @JvmOverloads constructor(
         sceneKindReadAt = now
         return next
     }
-
-    /** 该场景种类的球体渲染器；不可画（几何/雪山）返回 null 由调用方留黑底。 */
-    private fun bodyRendererOf(kind: Scene3DKind): AodMoonRenderer? =
-        bodyRenderers[kind] ?: runCatching {
-            AodMoonRenderer(context, AodBodyAssets.albedoOf(kind) ?: "", AodBodyAssets.normalOf(kind))
-        }.getOrNull()?.also { bodyRenderers[kind] = it }
 
     /** 该态的底图：桌面取桌面壁纸，息屏/锁屏取锁屏壁纸，缺一侧回退另一侧。 */
     private fun wallpaperOf(state: SceneState): Bitmap? = when {
@@ -2412,14 +2414,14 @@ class AodPreviewView @JvmOverloads constructor(
     private fun drawMoonScene(canvas: Canvas, w: Float, h: Float) {
         val effEdge = if (scrubP >= 0f) scrubEdge else edge
         val effT = if (scrubP >= 0f) scrubT else t
-        // 跟随壁纸样式本身就是壁纸画面：静态来源不依赖「接管壁纸」开关，直接画所选那张。
-        val backdrop = if (followsWallpaperStyle() && !aodFollowsHomeWallpaper()) {
-            wallpaperOf(SceneState.AOD)
-        } else {
-            backdropSource()
+        val superScene = Scene3DKind.fromStyle(styleId)
+        if (superScene == null) {
+            val backdrop = if (followsWallpaperStyle() && !aodFollowsHomeWallpaper()) {
+                wallpaperOf(SceneState.AOD)
+            } else backdropSource()
+            logBackdrop("moon", backdrop)
+            drawEffectBackdrop(canvas, w, h, backdrop, effEdge, effT)
         }
-        logBackdrop("moon", backdrop)
-        drawEffectBackdrop(canvas, w, h, backdrop, effEdge, effT)
 
         // 整屏压暗先落底、月球后画：球体是内容（与时钟同级），吃满压暗会与黑底不可分。
         fill.style = Paint.Style.FILL
@@ -2428,7 +2430,7 @@ class AodPreviewView @JvmOverloads constructor(
         canvas.drawRect(0f, 0f, w, h, fill)
 
         // 来源不是桌面壁纸时画所选静态壁纸（压暗），不叠月面：与 hook 侧取图同口径。
-        if (!aodFollowsHomeWallpaper()) {
+        if (superScene == null && !aodFollowsHomeWallpaper()) {
             val key = "moon-skip|$styleId|${aodWallpaperSource()}|${homeIsLiveWallpaper()}"
             if (key != moonSkipKey) {
                 moonSkipKey = key
@@ -2438,43 +2440,45 @@ class AodPreviewView @JvmOverloads constructor(
                 )
             }
         }
-        if (aodLayerAlpha > 0.002f && aodFollowsHomeWallpaper()) {
-            val layer = canvas.saveLayerAlpha(0f, 0f, w, h, (aodLayerAlpha * 255f).toInt())
+        val sceneSource = superScene ?: scene3dKind()
+        val today = LocalDate.now()
+        if (today != moonLightDay || sceneSource != lightKind) {
+            moonLightDay = today
+            lightKind = sceneSource
+            if (AodBodyScene.bodyOf(sceneSource) == Scene3DKind.MOON) {
+                MoonScenePhrase.phaseLightDirection(LunarDate.dayOf(today), moonLight)
+            } else AodBodyScene.planetLight(moonLight)
+        }
+        if (moonGate.due(effEdge, effT) || moonReadStyle != styleId) {
+            moonReadStyle = styleId
+            runCatching {
+                val prefs = com.coloros16.liquidglass.App.serviceRef?.let(Prefs::remote) ?: Prefs.read(context)
+                moonLock = prefs.getInt(Prefs.KEY_MOON_LOCK_LANDING, 0)
+                moonHome = prefs.getInt(Prefs.KEY_MOON_HOME_LANDING, 0)
+            }.onFailure { Lg.w(TAG, "moon landing unavailable", it) }
+        }
+        if (effEdge == null || scrubP >= 0f) moonTrack.reset()
+        val moving = effEdge != null && moonTrack.update(effEdge, effT, aodLayerAlpha, moonLock, moonHome, moonLight)
+        if (moving) aodLayerAlpha = moonTrack.alpha
+        if (superScene != null || (aodLayerAlpha > 0.002f && aodFollowsHomeWallpaper())) {
+            val layer = if (superScene != null || aodLayerAlpha >= 0.999f) canvas.save()
+                else canvas.saveLayerAlpha(0f, 0f, w, h, (aodLayerAlpha * 255f).toInt())
             fill.style = Paint.Style.FILL
             fill.shader = null
             fill.color = Color.BLACK
             canvas.drawRect(0f, 0f, w, h, fill)
-            // 画哪颗天体由桌面 3D 场景决定：几何/雪山没有球体，留黑底不再拿月球顶替。
-            val kind = AodBodyScene.bodyOf(scene3dKind())
-            val renderer = kind?.let { bodyRendererOf(it) }
-            val texture = renderer?.hasTexture() == true
-            if (kind == null) {
-                logMoonSkipScene()
-            } else if (texture) {
-                val today = LocalDate.now()
-                if (today != moonLightDay) {
-                    moonLightDay = today
-                    MoonScenePhrase.phaseLightDirection(LunarDate.dayOf(today), moonLight)
-                }
-                MoonSceneLanding.moonRotation(MoonSceneCamera.START_MOON_EULER, moonRot)
-                moonCenter[0] = 0f
-                moonCenter[1] = MoonSceneCamera.MOON_AOD_Y[MoonSceneCamera.AOD_REST_PHASE]
-                moonCenter[2] = MoonSceneCamera.MOON_Z
-                // 防烧屏：只平移球体，黑底不动；与 hook 世界层同一条漂移曲线。
-                val drift = if (driftFrozen()) 0f else {
-                    AodDrift.offsetY(SystemClock.uptimeMillis()) *
-                        AodClockEntry.weightOf(effEdge, effT, scene)
-                }
-                val save = canvas.save()
-                canvas.translate(0f, drift * h)
-                renderer.draw(
-                    canvas, w, h, moonCenter,
-                    MoonSceneCamera.MOON_RADIUS * AodBodyScene.radiusOf(kind),
-                    MoonSceneCamera.FOV_AOD, moonRot, moonLight,
-                    AodBodyScene.ambientOf(kind, MOON_AMBIENT), 1f,
-                )
-                canvas.restoreToCount(save)
+            val kind = AodBodyScene.bodyOf(sceneSource) ?: sceneSource
+            val frame = if (moving && superScene == null) moonTrack.frame else previewFrame.also {
+                MoonSceneHandoff.preview(scene, effEdge, effT, moonLock, moonHome, moonLight, it)
             }
+            MoonSceneLanding.moonRotation(frame.pose.euler, moonRot)
+            val drift = if (driftFrozen()) 0f else AodDrift.offsetY(SystemClock.uptimeMillis()) *
+                AodClockEntry.weightOf(effEdge, effT, scene)
+            canvas.translate(0f, drift * h)
+            val texture = superPainter.draw(
+                canvas, kind, w, h, frame.pose.pos, frame.fovDeg, moonRot, frame.pose.light,
+                SceneTimeline.uOf(effEdge, effT, scene),
+            )
             canvas.restoreToCount(layer)
             logMoon(kind, texture)
         }
@@ -2511,16 +2515,6 @@ class AodPreviewView @JvmOverloads constructor(
             "moon-preview scene=$sceneId tex=$texture alpha=${"%.3f".format(aodLayerAlpha)} " +
                 "fov=${MoonSceneCamera.FOV_AOD} state=$scene",
         )
-    }
-
-    /** 几何/雪山场景在息屏不画球体：留黑底，节流落诊断（与 hook moon-skip-scene 对应）。 */
-    private fun logMoonSkipScene() {
-        val id = scene3dKind().id.ifEmpty { "curve" }
-        val key = "skip|$id|${(aodLayerAlpha * 20f).toInt()}"
-        if (key == moonLogKey && SystemClock.uptimeMillis() - moonLogAt < 1000L) return
-        moonLogKey = key
-        moonLogAt = SystemClock.uptimeMillis()
-        Lg.i(TAG, "moon-skip-scene scene=$id 无球体画法，留黑底 a=${"%.2f".format(aodLayerAlpha)}")
     }
 
     /** 镜片黑幕只画圆外：圆内由镜片自身覆盖，全屏 fill 是每帧一次的无谓绘制。 */
@@ -5043,7 +5037,6 @@ class AodPreviewView @JvmOverloads constructor(
         const val PREVIEW_ASPECT = com.coloros16.liquidglass.engine.SCREEN_ASPECT
 
         /** 月球环境光，与 hook 世界层同源。 */
-        const val MOON_AMBIENT = 0.055f
 
         /** 预览逐帧通道的节流：边内要抓中间帧，静止只要端点。 */
         const val PREVIEW_FRAME_IN_EDGE_MS = 120L

@@ -382,7 +382,7 @@ class AodPreviewEditDelegate(private val host: View) {
             widgetRects.clear()
             pillRects.clear()
         }
-        drawWidgets(canvas, s, w, h, record = current)
+        drawWidgets(canvas, s, w, h, surfaceState, record = current)
         if (surfaceState == SceneState.LOCK) drawPills(canvas, s, w, h, record = current)
     }
 
@@ -671,10 +671,10 @@ class AodPreviewEditDelegate(private val host: View) {
         )
     }
 
-    private fun drawWidgets(canvas: Canvas, s: LockLayoutSettings, w: Float, h: Float, record: Boolean = true) {
+    private fun drawWidgets(canvas: Canvas, s: LockLayoutSettings, w: Float, h: Float, surface: SceneState, record: Boolean = true) {
         for (widget in s.widgets()) {
             if (!widget.enabled) continue
-            val rect = widgetRect(widget, w, h)
+            val rect = widgetRect(widget, w, h, surface)
             if (record) widgetRects.add(widget.typeId to RectF(rect))
             WidgetPlatePainter.draw(
                 canvas, rect, widgetName(widget.typeId), density, platePaint, strokePaint, widgetTextPaint,
@@ -831,7 +831,7 @@ class AodPreviewEditDelegate(private val host: View) {
             }
             Kind.WIDGET -> {
                 val widget = s.widget(targetId ?: "") ?: return
-                solverGrid.solve(w, h, EditLayoutSolver.WIDGET_GRID_TOP)
+                solverGrid.solve(w, h, widgetTop(w, h, state))
                 val vx = startVX + (x - downX)
                 val vy = if (axis == EditAxis.HORIZONTAL_ONLY) startVY else startVY + (y - downY)
                 val cell = EditLayoutSolver.cellFromVisual(vx, vy, widget.size, solverGrid) ?: return
@@ -1020,8 +1020,14 @@ class AodPreviewEditDelegate(private val host: View) {
     private fun nearHandle(x: Float, y: Float, rect: RectF): Boolean =
         EditChromePainter.nearHook(x, y, rect, density, phoneRect.width(), phoneRect.height())
 
-    private fun widgetRect(widget: LockWidget, w: Float, h: Float): RectF {
-        if (!EditLayoutSolver.widgetRect(widget, w, h, EditLayoutSolver.WIDGET_GRID_TOP, solverGrid, solverRect)) {
+    private fun widgetTop(w: Float, h: Float, surface: SceneState): Float {
+        val style = (host as? AodPreviewView)?.style?.id
+        val fixed = surface == SceneState.AOD && com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(style) != null
+        return EditLayoutSolver.widgetGridTop(w, h, fixed)
+    }
+
+    private fun widgetRect(widget: LockWidget, w: Float, h: Float, surface: SceneState = state): RectF {
+        if (!EditLayoutSolver.widgetRect(widget, w, h, widgetTop(w, h, surface), solverGrid, solverRect)) {
             return RectF()
         }
         EditLayoutSolver.clampInto(solverRect, w, h)

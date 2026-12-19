@@ -104,6 +104,7 @@ class Lg3DWallpaperService : WallpaperService() {
         private var ambient = false
         private var lastSceneFrameMs = 0L
         private var lockSettlePending = false
+        private var lockWaitAt = 0L
         private var sceneStateLogged: SceneState? = null
         private var screenReceiver: BroadcastReceiver? = null
         private var landReceiver: BroadcastReceiver? = null
@@ -112,8 +113,8 @@ class Lg3DWallpaperService : WallpaperService() {
         private val lockSettle = Runnable {
             lockSettlePending = false
             if (!sceneActive) return@Runnable
-            if (!SceneModeResolver.lockStillHolds(keyguardLocked())) return@Runnable
-            applySceneState(SceneState.LOCK, snap = false)
+            val next = SceneModeResolver.resolve(ambient, keyguardLocked())
+            applySceneState(next, snap = false)
         }
 
         private val updateConfig = Runnable {
@@ -357,6 +358,7 @@ class Lg3DWallpaperService : WallpaperService() {
 
         override fun onVisibilityChanged(isVisible: Boolean) {
             handler.post {
+                if (isVisible && !visible) advanceHiddenScene()
                 visible = isVisible
                 if (isVisible) {
                     refreshSceneState()
@@ -477,6 +479,9 @@ class Lg3DWallpaperService : WallpaperService() {
          * 按配置切场景模式或曲线模式：场景模式给远面并按当前三态就位。
          */
         private fun applySceneConfig(target: Gl3DSceneRenderer) {
+            lockSettlePending = false
+            lockWaitAt = 0L
+            handler.removeCallbacks(lockSettle)
             if (!WallpaperSettings.validScene(config.sceneId)) {
                 sceneActive = false
                 target.setCamera(config.camera)
@@ -489,16 +494,19 @@ class Lg3DWallpaperService : WallpaperService() {
             driver = if (body) MoonSceneDriver(session = moonLandingSession) else SceneCameraDriver()
             target.setSceneKind(kind)
             target.setSceneCamera(driver.farPlane())
+            (driver as? MoonSceneDriver)?.setHomeLanding(homeLanding)
             if (kind == Scene3DKind.MOON) {
                 val day = LunarDate.dayOf(LocalDate.now())
                 MoonScenePhrase.phaseLightDirection(day, moonLight)
-                (driver as? MoonSceneDriver)?.setHomeLanding(homeLanding)
                 (driver as? MoonSceneDriver)?.setAodLight(moonLight[0], moonLight[1], moonLight[2])
                 Lg.i(
                     WallpaperSettings.TAG,
                     "3d moon lunar-day=$day phase=${MoonScenePhrase.phaseOfLunarDay(day)} " +
                         "lit=${MoonScenePhrase.illuminatedFraction(day)} light=${moonLight.toList()}",
                 )
+            } else if (body) {
+                com.coloros16.liquidglass.engine.AodBodyScene.planetLight(moonLight)
+                (driver as? MoonSceneDriver)?.setAodLight(moonLight[0], moonLight[1], moonLight[2])
             }
             driver.reset(SceneModeResolver.resolve(ambient, keyguardLocked()))
             publishMoonLanding(driver.state)
@@ -558,9 +566,9 @@ class Lg3DWallpaperService : WallpaperService() {
             if (SceneModeResolver.needsLockSettle(driver.state, next, locked)) {
                 if (!lockSettlePending) {
                     lockSettlePending = true
+                    lockWaitAt = SystemClock.elapsedRealtime()
                     handler.postDelayed(lockSettle, SceneModeResolver.LOCK_SETTLE_MS)
                     Lg.i(WallpaperSettings.TAG, "3d scene lock-settle armed")
-                    armSceneFrames()
                 }
                 return
             }
@@ -571,16 +579,30 @@ class Lg3DWallpaperService : WallpaperService() {
             applySceneState(next, snap = false)
         }
 
+        // 隐藏时不申请帧，重新可见或换边时一次性补齐已流逝的相机时间。
+        private fun advanceHiddenScene() {
+            if (!sceneActive || visible || lastSceneFrameMs == 0L) return
+            val now = SystemClock.elapsedRealtime()
+            if (driver.needsFrame()) driver.advance((now - lastSceneFrameMs).coerceAtLeast(0L))
+            lastSceneFrameMs = now
+        }
+
         private fun applySceneState(next: SceneState, snap: Boolean) {
             if (!sceneActive) return
+            advanceHiddenScene()
+            val waited = if (lockWaitAt > 0L && next != SceneState.AOD) {
+                (SystemClock.elapsedRealtime() - lockWaitAt).coerceIn(0L, SceneModeResolver.LOCK_SETTLE_MS)
+            } else 0L
+            lockWaitAt = 0L
             if (next != SceneState.HOME) {
                 shiftActive = false
                 shiftCurrent = shiftTarget
             }
             val changed = driver.retarget(next, snap)
+            if (changed && !snap && waited > 0L) driver.advance(waited)
             if (changed || sceneStateLogged != next) {
                 sceneStateLogged = next
-                Lg.i(WallpaperSettings.TAG, "3d scene state=$next snap=$snap")
+                Lg.i(WallpaperSettings.TAG, "3d scene state=$next snap=$snap waited=$waited visible=$visible")
                 val moon = driver as? MoonSceneDriver
                 if (moon != null) {
                     val pose = moon.moonTargetPose()

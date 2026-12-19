@@ -70,7 +70,8 @@ class TransitionClock(
         val same = this.edge == edge
         if (same && source == ClockSource.INTERNAL_TIMELINE) {
             if (!playing && t >= 1f && value > 0f) return false
-            if (playing && value < t && playFromT > 0f) return false
+            // 系统进度追上同一条正向自播边后才能接管。
+            if (playing && playToT > playFromT && value < t) return false
         }
         if (value >= 1f && (!same || !pumpSawMid)) {
             if (!same) setT(edge, 0f, ClockSource.SYSTEM_PUMP)

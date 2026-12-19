@@ -1,5 +1,6 @@
 package com.coloros16.liquidglass.ui.aod
 
+import com.coloros16.liquidglass.engine.Scene3DKind
 import com.coloros16.liquidglass.engine.ClockAnchor
 import com.coloros16.liquidglass.engine.ContentAnchor
 import com.coloros16.liquidglass.engine.FullAodMotion
@@ -27,6 +28,7 @@ class AodSceneSpec(
     val contentAnchor: ContentAnchor? = null,
     val portrait: Boolean = false,
     val moon: Boolean = false,
+    val superScene: Scene3DKind? = null,
 )
 
 /** 场景样式目录：只有声明为 SCENE 的样式在这里提供世界与时钟锚点。 */
@@ -43,6 +45,8 @@ object AodSceneCatalog {
 
     /** 照片类样式的时钟三态锚点。 */
     private val photoClockAnchors = sailClockAnchors
+    private val superClockAnchors = sailClockAnchors +
+        (SceneState.AOD to ClockAnchor(centerX = 0.5f, centerY = 0.235f, scale = 0.83f))
 
     /** 手绘：花与时钟按官方版式紧贴竖排（画布在上、时钟在下），展开后与锁屏同位。 */
     private val handPaintClockAnchors = mapOf(
@@ -139,12 +143,14 @@ object AodSceneCatalog {
                 handPaintStyle = handPaint,
             )
         }
-        if (styleId == AodStyleCatalog.ID_WALLPAPER) {
+        val superScene = Scene3DKind.fromStyle(styleId)
+        if (styleId == AodStyleCatalog.ID_WALLPAPER || superScene != null) {
             return AodSceneSpec(
-                contract = SceneContract("aod.scene.wallpaper"),
-                clockAnchors = sailClockAnchors,
+                contract = SceneContract(superScene?.styleId ?: "aod.scene.wallpaper"),
+                clockAnchors = if (superScene == null) sailClockAnchors else superClockAnchors,
                 contentAnchor = ContentAnchor(0.50f, 0.435f),
                 moon = true,
+                superScene = superScene,
             )
         }
         val photo = photoOf(styleId) ?: return null

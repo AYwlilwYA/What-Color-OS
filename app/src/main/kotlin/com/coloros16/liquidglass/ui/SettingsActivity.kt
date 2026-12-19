@@ -4557,6 +4557,7 @@ class SettingsActivity : AppCompatActivity() {
         }
         val controller = AodDisplayController(
             context = this,
+            applySuperWallpaper = ::applySuperWallpaper,
             root = view,
             localPrefs = xmlPrefs,
             readString = { key, default -> prefString(key, default) },
@@ -4599,6 +4600,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun bindAodConfigs(view: View) {
         AodConfigsController(
             context = this,
+            applySuperWallpaper = ::applySuperWallpaper,
             root = view,
             localPrefs = xmlPrefs,
             readString = { key, default -> prefString(key, default) },
@@ -5384,6 +5386,18 @@ class SettingsActivity : AppCompatActivity() {
         )
 
         refreshWallpaperSourceText(view)
+    }
+
+    private fun applySuperWallpaper(styleId: String) {
+        val kind = com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(styleId) ?: return
+        writePrefString(Prefs.KEY_WALLPAPER_3D_SCENE, kind.id)
+        val target = ComponentName(this, Lg3DWallpaperService::class.java)
+        val manager = WallpaperManager.getInstance(this)
+        val active = runCatching {
+            manager.wallpaperInfo?.component == target &&
+                (Build.VERSION.SDK_INT < 34 || manager.getWallpaperInfo(WallpaperManager.FLAG_LOCK)?.component == target)
+        }.getOrDefault(false)
+        if (!active) requestWallpaper3d()
     }
 
     private val requestWallpaper3d = wallpaperConfirmation(Lg3DWallpaperService::class.java)

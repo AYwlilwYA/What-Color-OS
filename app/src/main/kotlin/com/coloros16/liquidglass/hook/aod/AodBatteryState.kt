@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
+import com.coloros16.liquidglass.engine.LockUpdateSignal
 import com.coloros16.liquidglass.log.Lg
 
 /**
@@ -26,8 +27,7 @@ object AodBatteryState {
         private set
 
     /** 电量变化回调（主线程）。 */
-    @Volatile
-    var onChange: (() -> Unit)? = null
+    internal val changes = LockUpdateSignal()
 
     private var receiver: BroadcastReceiver? = null
 
@@ -59,12 +59,14 @@ object AodBatteryState {
 
     private fun apply(intent: Intent?) {
         if (intent == null) return
+        val oldLevel = percent
+        val oldCharging = charging
         val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
         val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
         if (level >= 0 && scale > 0) percent = (level * 100 / scale).coerceIn(0, 100)
         val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
         charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
-        onChange?.invoke()
+        if (oldLevel != percent || oldCharging != charging) changes.publish()
     }
 }

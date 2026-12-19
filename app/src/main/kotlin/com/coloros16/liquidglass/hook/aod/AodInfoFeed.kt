@@ -1,18 +1,21 @@
 package com.coloros16.liquidglass.hook.aod
 
 import android.content.Context
+import android.database.ContentObserver
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import com.coloros16.liquidglass.engine.edit.ClockInfo
 import com.coloros16.liquidglass.engine.edit.ClockInfoText
 import com.coloros16.liquidglass.engine.edit.WeatherText
+import com.coloros16.liquidglass.engine.LockUpdateSignal
 import com.coloros16.liquidglass.log.Lg
 import java.time.LocalDate
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 息屏附加信息行的真值来源：农历按当天换算，天气读系统天气库。
  *
- * 绘制线程只读缓存；天气查询在挂载时触发一次，单飞防重入，不做周期刷新。
+ * 绘制线程只读缓存，首次订阅及天气库变化时后台读取。
  */
 object AodInfoFeed {
 
@@ -24,7 +27,16 @@ object AodInfoFeed {
 
     private val weatherUri: Uri = Uri.parse("content://$AUTHORITY/weather_info")
 
-    private val querying = AtomicBoolean(false)
+    private val main = Handler(Looper.getMainLooper())
+    private val changes = LockUpdateSignal()
+    private var observed: Context? = null
+    private var querying = false
+    private var pending = false
+    private val observer = object : ContentObserver(main) {
+        override fun onChange(selfChange: Boolean) {
+            observed?.let(::refreshWeather)
+        }
+    }
 
     @Volatile
     private var dayKey: Long = Long.MIN_VALUE
@@ -35,9 +47,23 @@ object AodInfoFeed {
     @Volatile
     private var weatherLine: String? = null
 
-    /** 天气变化回调（查询线程写入后回调）。 */
-    @Volatile
-    var onWeather: (() -> Unit)? = null
+    fun observe(context: Context, listener: () -> Unit) {
+        if (!changes.add(listener)) return
+        val app = context.applicationContext ?: context
+        observed = app
+        for (uri in listOf(cityUri, weatherUri)) runCatching {
+            app.contentResolver.registerContentObserver(uri, true, observer)
+        }.onFailure { Lg.i(TAG, "weather observer unavailable ${it.javaClass.simpleName}") }
+        refreshWeather(app)
+    }
+
+    fun unobserve(listener: () -> Unit) {
+        if (!changes.remove(listener)) return
+        val app = observed
+        observed = null
+        pending = false
+        runCatching { app?.contentResolver?.unregisterContentObserver(observer) }
+    }
 
     /** 附加信息文案；没有数据返回 null。 */
     fun text(info: ClockInfo): String? = when (info) {
@@ -49,22 +75,32 @@ object AodInfoFeed {
     /** 最近一次天气文案；未取到返回 null。 */
     fun weather(): String? = weatherLine
 
-    /** 触发一次天气读取；已有读取在跑时直接返回。 */
+    // 查询期间收到的更新合并为一次补读，仅在主线程发布。
     fun refreshWeather(context: Context) {
-        if (!querying.compareAndSet(false, true)) return
         val app = context.applicationContext ?: context
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { refreshWeather(app) }
+            return
+        }
+        if (querying) {
+            pending = true
+            return
+        }
+        querying = true
         Thread({
-            val line = try {
-                readWeather(app)
-            } catch (t: Throwable) {
-                Lg.w(TAG, "aod-weather-fail ${t.javaClass.simpleName}: ${t.message}")
-                null
-            } finally {
-                querying.set(false)
+            val result = runCatching { readWeather(app) }
+            main.post {
+                querying = false
+                val again = pending
+                pending = false
+                result.onSuccess { line ->
+                    if (line != weatherLine) {
+                        weatherLine = line
+                        changes.publish()
+                    }
+                }.onFailure { Lg.w(TAG, "aod-weather-fail ${it.javaClass.simpleName}") }
+                if (again && observed != null) refreshWeather(app)
             }
-            weatherLine = line
-            Lg.i(TAG, "aod-weather line=$line")
-            if (line != null) onWeather?.invoke()
         }, "lg-aod-weather").start()
     }
 

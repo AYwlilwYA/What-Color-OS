@@ -81,7 +81,7 @@ class Lg3DWallpaperService : WallpaperService() {
         private var accumulatedMs = 0L
         private var resumeAnchorMs = 0L
         private var lastRenderMs = 0L
-        private var configAtMs = 0L
+        private var configDirty = true
         private var offsetX = 0.5f
         private var offsetStep = 0f
         private var pendingOffsetApply = false
@@ -116,9 +116,18 @@ class Lg3DWallpaperService : WallpaperService() {
             applySceneState(SceneState.LOCK, snap = false)
         }
 
+        private val updateConfig = Runnable {
+            configDirty = true
+            if (visible && surfaceReady) {
+                if (!loopRunning) Lg.i(WallpaperSettings.TAG, "3d resume reason=config")
+                startLoopOnThread()
+            }
+        }
+
         private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == null || key.startsWith("wallpaper_")) {
-                handler.post { configAtMs = 0L }
+            if (key == null || key.startsWith("wallpaper_3d_")) {
+                handler.removeCallbacks(updateConfig)
+                handler.post(updateConfig)
             }
         }
 
@@ -127,7 +136,7 @@ class Lg3DWallpaperService : WallpaperService() {
                 if (!loopRunning) return
                 val now = SystemClock.elapsedRealtime()
                 val interval = if (sceneActive) SCENE_FRAME_MS else if (lastCurveId == "still") 90L else 33L
-                if (now - lastRenderMs >= interval) {
+                if (configDirty || now - lastRenderMs >= interval) {
                     lastRenderMs = now
                     renderFrame(now)
                 }
@@ -155,6 +164,7 @@ class Lg3DWallpaperService : WallpaperService() {
             unregisterLandChange()
             Prefs.read(this@Lg3DWallpaperService).unregisterOnSharedPreferenceChangeListener(prefsListener)
             handler.removeCallbacks(lockSettle)
+            handler.removeCallbacks(updateConfig)
             handler.post {
                 stopLoopOnThread()
                 destroyEgl()
@@ -609,7 +619,7 @@ class Lg3DWallpaperService : WallpaperService() {
             lastSceneFrameMs = resumeAnchorMs
             loopRunning = true
             lastRenderMs = 0L
-            configAtMs = 0L
+            configDirty = true
             choreographer?.postFrameCallback(frameCallback)
             Lg.i(WallpaperSettings.TAG, "3d loop start offset=$offsetX scene=$sceneActive")
         }
@@ -632,8 +642,8 @@ class Lg3DWallpaperService : WallpaperService() {
         private fun renderFrame(now: Long) {
             if (!surfaceReady) return
             if (shiftActive) shiftFrameCount++
-            if (now - configAtMs >= 1000L) {
-                configAtMs = now
+            if (configDirty) {
+                configDirty = false
                 val fresh = WallpaperSettings.read3D(this@Lg3DWallpaperService)
                 val sceneChanged = fresh.sceneId != config.sceneId
                 val curveChanged = fresh.curveId != lastCurveId || fresh.customText != lastCustom

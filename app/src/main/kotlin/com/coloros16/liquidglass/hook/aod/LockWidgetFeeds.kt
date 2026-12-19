@@ -11,6 +11,7 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
+import com.coloros16.liquidglass.engine.LockUpdateSignal
 import com.coloros16.liquidglass.log.Lg
 
 /**
@@ -27,8 +28,7 @@ object AodStepState {
         private set
 
     /** 数据变化回调（主线程）。 */
-    @Volatile
-    var onChange: (() -> Unit)? = null
+    internal val changes = LockUpdateSignal()
 
     private var registered = false
     private var listener: SensorEventListener? = null
@@ -54,7 +54,7 @@ object AodStepState {
                     val value = event.values.firstOrNull()?.toInt() ?: return
                     if (value == steps) return
                     steps = value
-                    onChange?.invoke()
+                    changes.publish()
                 }
 
                 override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -100,8 +100,7 @@ object AodMediaState {
     var playing: Boolean = false
         private set
 
-    @Volatile
-    var onChange: (() -> Unit)? = null
+    internal val changes = LockUpdateSignal()
 
     private var installed = false
     private var manager: MediaSessionManager? = null
@@ -111,12 +110,12 @@ object AodMediaState {
     private val callback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) {
             apply(metadata, controller?.playbackState)
-            onChange?.invoke()
+            changes.publish()
         }
 
         override fun onPlaybackStateChanged(state: PlaybackState?) {
             apply(controller?.metadata, state)
-            onChange?.invoke()
+            changes.publish()
         }
     }
 
@@ -153,7 +152,7 @@ object AodMediaState {
         controller = next
         if (next != null) runCatching { next.registerCallback(callback) }
         apply(next?.metadata, next?.playbackState)
-        onChange?.invoke()
+        changes.publish()
     }
 
     private fun apply(metadata: MediaMetadata?, state: PlaybackState?) {

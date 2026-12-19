@@ -57,7 +57,10 @@ class LockPanelVisibilityTest {
 
     @Test fun realEventsReachStageAndSeparateInteractiveLayers() {
         val stage = File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt").readText()
-        assertTrue(stage.contains("if (installed) mountPanelSignals(api, loader)"))
+        val installed = stage.substringAfter("installed = hook > 0").substringBefore("val stale =")
+        val bindings = installed.substringAfter("if (installed) {", "").substringBefore("}")
+        assertTrue(bindings.contains("mountPanelSignals(api, loader)"))
+        assertTrue(bindings.contains("watchLayout(api)"))
         assertTrue(stage.contains("getDeclaredMethod(\"setQsExpansion\", Float::class.javaPrimitiveType)"))
         assertTrue(stage.contains("getDeclaredMethod(\"setState\", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)"))
         assertTrue(stage.contains("current.invoke(chain.getThisObject())"))

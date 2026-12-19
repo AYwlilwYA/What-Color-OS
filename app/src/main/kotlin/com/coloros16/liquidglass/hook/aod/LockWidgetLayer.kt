@@ -101,34 +101,30 @@ class LockWidgetLayer(context: Context) : View(context) {
     private fun bindFeeds() {
         if (feedsBound) return
         feedsBound = true
-        AodBatteryState.onChange = onFeedChange
+        if (widgets.any { it.typeId == WidgetCatalog.BATTERY }) {
+            AodBatteryState.changes.add(onFeedChange)
+            AodBatteryState.ensure(context)
+        }
         if (widgets.any { it.typeId == WidgetCatalog.STEPS }) {
-            AodStepState.onChange = onFeedChange
+            AodStepState.changes.add(onFeedChange)
             AodStepState.ensure(context)
         }
         if (widgets.any { it.typeId == WidgetCatalog.MUSIC }) {
-            AodMediaState.onChange = onFeedChange
+            AodMediaState.changes.add(onFeedChange)
             AodMediaState.ensure(context)
         }
         if (widgets.any { it.typeId == WidgetCatalog.WEATHER }) {
-            AodInfoFeed.onWeather = onFeedChange
-            AodInfoFeed.refreshWeather(context)
+            AodInfoFeed.observe(context, onFeedChange)
         }
     }
 
     private fun unbindFeeds() {
         if (!feedsBound) return
         feedsBound = false
-        if (AodBatteryState.onChange === onFeedChange) AodBatteryState.onChange = null
-        if (AodStepState.onChange === onFeedChange) {
-            AodStepState.onChange = null
-            AodStepState.release()
-        }
-        if (AodMediaState.onChange === onFeedChange) {
-            AodMediaState.onChange = null
-            AodMediaState.release()
-        }
-        if (AodInfoFeed.onWeather === onFeedChange) AodInfoFeed.onWeather = null
+        AodBatteryState.changes.remove(onFeedChange)
+        if (AodStepState.changes.remove(onFeedChange)) AodStepState.release()
+        if (AodMediaState.changes.remove(onFeedChange)) AodMediaState.release()
+        AodInfoFeed.unobserve(onFeedChange)
     }
 
     /** 按父容器实尺寸自量：宿主是 ConstraintLayout，无约束的 MATCH_PARENT 子项会量成 0 宽。 */

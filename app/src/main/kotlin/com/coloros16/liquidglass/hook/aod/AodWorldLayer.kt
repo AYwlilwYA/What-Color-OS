@@ -45,6 +45,7 @@ import com.coloros16.liquidglass.engine.edit.ElementOffset
 import com.coloros16.liquidglass.engine.edit.ElementOffsetTimeline
 import com.coloros16.liquidglass.engine.from
 import com.coloros16.liquidglass.engine.to
+import com.coloros16.liquidglass.hook.liveOnLock
 import com.coloros16.liquidglass.hook.DeviceHandPaint
 import com.coloros16.liquidglass.hook.HookAssetSource
 import com.coloros16.liquidglass.hook.RuntimeWorkPolicy
@@ -145,6 +146,8 @@ object AodWorldLayer {
     private val moonBasePaint = Paint()
     @Volatile private var sourceKey: Bitmap? = null
     @Volatile private var liveWallpaper = false
+    @Volatile private var liveLockWallpaper = false
+    @Volatile private var wallpaperGeneration = 0L
     @Volatile private var decodeMissLogged = false
 
     /** 壁纸来源配置的惰性读缓存：TTL 内不重读，变更最多滞后一个 TTL。 */
@@ -258,6 +261,7 @@ object AodWorldLayer {
     /** 已解码的锁屏静态壁纸；独立锁屏图有效，跟随桌面的旧图在换动态壁纸后作废。 */
     fun wallpaperOrNull(): Bitmap? {
         if (AodImageCache.images.lock.isNotEmpty()) return AodImageCache.bitmap(home = false)
+        if (liveLockWallpaper) return null
         if (liveWallpaper && wallpaperFlag == WallpaperManager.FLAG_SYSTEM) return null
         return wallpaper?.takeIf { !it.isRecycled }
     }
@@ -506,13 +510,15 @@ object AodWorldLayer {
             val ctx = Lg.processContext() ?: return
             WallpaperManager.getInstance(ctx)
         }.getOrNull() ?: return
+        val generation = wallpaperGeneration
         val info = runCatching { wm.wallpaperInfo }.getOrNull()
         // 桌面动态壁纸只挡桌面静态图：独立静态锁屏图仍要解出来（锁屏/息屏用它）。
         liveWallpaper = info != null
         val lockId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) }.getOrDefault(-1)
         val homeId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
         // 切到动态壁纸后旧静态槽必须作废：getter 已有兜底，这里清槽避免后续误用。
-        if (info != null && lockId <= 0) {
+        liveLockWallpaper = wm.liveOnLock(lockId, info != null)
+        if (liveLockWallpaper) {
             wallpaper = null
             wallpaperId = -1
             wallpaperFlag = 0
@@ -524,7 +530,7 @@ object AodWorldLayer {
         val lockFlag = if (lockId > 0) WallpaperManager.FLAG_LOCK else WallpaperManager.FLAG_SYSTEM
         val lockKey = if (lockId > 0) lockId else homeId
         // 桌面动态壁纸时只有「独立静态锁屏图」可解；未分设锁屏图就没有静态源。
-        val needLock = lockKey > 0 && (info == null || lockId > 0) &&
+        val needLock = !liveLockWallpaper && lockKey > 0 && (info == null || lockId > 0) &&
             (lockKey != wallpaperId || wallpaper == null)
         val needHome = info == null && homeId > 0 && (homeId != homeWallpaperId || homeWallpaper == null)
         if (!needLock && !needHome) return
@@ -535,6 +541,7 @@ object AodWorldLayer {
                     var homeBmp: Bitmap? = null
                     if (needHome) {
                         homeBmp = decode(wm, WallpaperManager.FLAG_SYSTEM)
+                        if (generation != wallpaperGeneration) return@execute
                         if (homeBmp != null) {
                             homeWallpaper = homeBmp
                             homeWallpaperId = homeId
@@ -548,6 +555,7 @@ object AodWorldLayer {
                         } else {
                             decode(wm, lockFlag)
                         }
+                        if (generation != wallpaperGeneration) return@execute
                         if (bmp != null) {
                             wallpaper = bmp
                             wallpaperId = lockKey
@@ -562,7 +570,11 @@ object AodWorldLayer {
                     Lg.w(TAG, "world-wallpaper decode error ${t.javaClass.simpleName}")
                 } finally {
                     decoding.set(false)
-                    runCatching { onReady() }
+                    if (generation != wallpaperGeneration) {
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            AodStageHook.anyLayer()?.let { layer -> ensureWallpaper { layer.postInvalidate() } }
+                        }
+                    } else runCatching { onReady() }
                 }
             }
         }.onFailure {
@@ -1823,14 +1835,20 @@ object AodWorldLayer {
 
     /** 壁纸变更事件：清 id 让下次按需重解码（不主动解码，避免无消费时做功）。 */
     fun noteWallpaperChanged() {
+        wallpaperGeneration++
+        wallpaper = null
+        homeWallpaper = null
         wallpaperId = -1
         wallpaperFlag = 0
         homeWallpaperId = -1
+        AodStageHook.wallpaperChanged()
         logThrottled("world-wallpaper-changed", "壁纸变更，下次按需重解码")
     }
 
     /** 热重载/摘层：释放位图与渲染器，清账本。 */
     fun release() {
+        wallpaperGeneration++
+        liveLockWallpaper = false
         renderer = null
         sourceKey = null
         wallpaper = null

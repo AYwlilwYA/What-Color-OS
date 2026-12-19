@@ -68,7 +68,7 @@ import com.coloros16.liquidglass.engine.WallpaperZoomSettle
 import com.coloros16.liquidglass.engine.TransitionParams
 import com.coloros16.liquidglass.engine.TransitionStartDelay
 import com.coloros16.liquidglass.engine.edit.ClockLayout
-import com.coloros16.liquidglass.engine.edit.ClockInfo
+import com.coloros16.liquidglass.hook.liveOnLock
 import com.coloros16.liquidglass.engine.edit.ClockStyle
 import com.coloros16.liquidglass.engine.edit.EditSurface
 import com.coloros16.liquidglass.engine.edit.ElementLayout
@@ -316,6 +316,30 @@ object AodStageHook {
         Lg.i(TAG, "$key: $msg")
     }
 
+    private var releaseLayoutWatch: (() -> Unit)? = null
+    private val layoutChanged = Runnable {
+        if (installed && releaseLayoutWatch != null) refreshStyle()
+    }
+
+    // 布局和局部偏移由独立编辑器写入，按一次主线程消息合并重绑。
+    private fun watchLayout(api: XposedInterface) {
+        runCatching {
+            val prefs = Prefs.read(api)
+            val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == null || key == Prefs.KEY_LOCK_LAYOUT_CONFIG || key == Prefs.KEY_AOD_LAYOUT_CONFIG ||
+                    key == Prefs.KEY_EFFECT_CONFIG || key == Prefs.KEY_AOD_CLOCK_HIDDEN ||
+                    key == Prefs.KEY_ALIVE_AOD_GLASS || key == Prefs.KEY_ALIVE_AOD_WALLPAPER ||
+                    ((key.startsWith("lock.") || key.startsWith("aod.")) && ".elem." in key)
+                ) {
+                    mainHandler.removeCallbacks(layoutChanged)
+                    mainHandler.post(layoutChanged)
+                }
+            }
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            releaseLayoutWatch = { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+        }.onFailure { Lg.w(TAG, "stage layout observer unavailable", it) }
+    }
+
     fun install(api: XposedInterface, classLoader: ClassLoader) {
         if (installed) {
             logThrottled("stage-dup", "已装载 attach=$attachHits detach=$detachHits")
@@ -331,7 +355,10 @@ object AodStageHook {
         hook += mountLifecycle(api, loader, CLASS_SHADE_ROOT, "窗口根")
         hook += mountAodInvalidate(api, loader)
         installed = hook > 0
-        if (installed) mountPanelSignals(api, loader)
+        if (installed) {
+            mountPanelSignals(api, loader)
+            watchLayout(api)
+        }
         val stale = sweepStaleOnInstall()
         Lg.i(TAG, "stage-install hook=$hook/3 installed=$installed gate=${refreshGate()} stale=$stale")
     }
@@ -630,9 +657,6 @@ object AodStageHook {
                 "size=${stage.width}x${stage.height} " +
                 "at=${fresh.parent.javaClass.simpleName}#${fresh.parent.indexOfChild(layer)}",
         )
-        if (layoutFor(EditSurface.AOD).clock.info == ClockInfo.WEATHER) {
-            AodInfoFeed.refreshWeather(host.context)
-        }
         armFrameLoop(layer)
         resumeSystemEdge(layer)
         return true
@@ -699,6 +723,9 @@ object AodStageHook {
      * 使新一代 install 从干净状态开始（避免旧实例带着旧求值逻辑继续跑）。
      */
     fun shutdownForHotReload() {
+        runCatching { releaseLayoutWatch?.invoke() }
+        releaseLayoutWatch = null
+        mainHandler.removeCallbacks(layoutChanged)
         removeOverlayStage("hot-reload")
         val roots = (sweepRoots() + windowRoots()).distinctBy { System.identityHashCode(it) }
         val hosts = ArrayList(mounted.keys)
@@ -2728,7 +2755,7 @@ object AodStageHook {
         scene3dCached?.let { if (now - scene3dReadAt < SCENE3D_TTL_MS) return it }
         val ctx = Lg.processContext() ?: return scene3dCached ?: false
         val active = try {
-            android.app.WallpaperManager.getInstance(ctx).wallpaperInfo != null
+            android.app.WallpaperManager.getInstance(ctx).liveOnLock()
         } catch (t: Throwable) {
             logThrottled("stage-scene3d-err", "动态壁纸判定失败 ${t.javaClass.simpleName}: ${t.message}")
             scene3dCached ?: false
@@ -3071,7 +3098,41 @@ object AodStageHook {
      */
     fun refreshStyle() {
         styleCache = null
+        layoutCache.clear()
+        clockOffsetCacheAod = null
+        clockOffsetCacheLock = null
+        clockHiddenCache = null
+        settingsCache = null
+        glassReadAt = 0L
+        gateReadAt = 0L
+        displayCache = null
+        backdropCache = null
+        anchorKeys.clear()
         styleId()
+        requestContentUpdate("style")
+    }
+
+    internal fun wallpaperChanged() {
+        scene3dCached = null
+        scene3dReadAt = 0L
+        requestContentUpdate("wallpaper")
+    }
+
+    // 使静止态在下一次预绘制重算，播放中的边继续使用原进度。
+    private fun requestContentUpdate(reason: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { requestContentUpdate(reason) }
+            return
+        }
+        worldCache = null
+        effectReadAt = 0L
+        settledLayers.clear()
+        val layers = mounted.values.toList()
+        for (layer in layers) if (layer.isAttachedToWindow) {
+            lastPumpNanos.remove(layer)
+            layer.invalidate()
+        }
+        logThrottled("stage-content-$reason", "stage-content reason=$reason layers=${layers.size}")
     }
 
     private fun styleId(): String {

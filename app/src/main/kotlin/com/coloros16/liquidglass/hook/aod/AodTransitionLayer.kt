@@ -421,6 +421,7 @@ class AodTransitionLayer(context: Context) : View(context) {
         contentAlpha = 1f
         veilOverHome = false
         selfClock = null
+        AodInfoFeed.unobserve(onInfoChange)
         greeting = false
         lockLayoutAnchor = null
         aodStartX = Float.NaN
@@ -438,7 +439,9 @@ class AodTransitionLayer(context: Context) : View(context) {
      */
     fun bindSelfClock(clock: SelfDrawnClock?) {
         val changed = clock == null && selfClock != null || clock != null && clock.differs(selfClock)
+        val infoChanged = selfClock?.info != clock?.info
         selfClock = clock
+        if (infoChanged) observeClockWeather()
         if (clock == null) {
             lockLayoutAnchor = null
             aodStartX = Float.NaN
@@ -915,18 +918,38 @@ class AodTransitionLayer(context: Context) : View(context) {
         )
     }
 
+    private val onInfoChange: () -> Unit = { invalidate() }
+
+    private fun observeClockWeather() {
+        if (isAttachedToWindow && selfClock?.info == com.coloros16.liquidglass.engine.edit.ClockInfo.WEATHER) {
+            AodInfoFeed.observe(context, onInfoChange)
+        } else {
+            AodInfoFeed.unobserve(onInfoChange)
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        selfClockMinute = Long.MIN_VALUE
         AodBatteryState.ensure(context)
+        AodBatteryState.changes.add(onInfoChange)
+        observeClockWeather()
         if (tickReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (selfClock != null) invalidate()
+                selfClockMinute = Long.MIN_VALUE
+                if (selfClock != null || aodWidgets != null) invalidate()
             }
         }
         tickReceiver = receiver
         runCatching {
-            val filter = IntentFilter(Intent.ACTION_TIME_TICK)
+            val filter = IntentFilter(Intent.ACTION_TIME_TICK).apply {
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(Intent.ACTION_DATE_CHANGED)
+                addAction(Intent.ACTION_LOCALE_CHANGED)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
             context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         }.onFailure {
             tickReceiver = null
@@ -935,6 +958,8 @@ class AodTransitionLayer(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        AodBatteryState.changes.remove(onInfoChange)
+        AodInfoFeed.unobserve(onInfoChange)
         releaseLockLayout()
         releaseAodLayout()
         tickReceiver?.let { runCatching { context.unregisterReceiver(it) } }

@@ -11,6 +11,7 @@ import android.os.*
 import android.view.*
 import android.widget.TextView
 import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.engine.WallpaperReadScope
 import com.coloros16.liquidglass.diagnostics.RuntimeDiagnostics
 import com.coloros16.liquidglass.hook.capture.CapturePolicy
 import com.coloros16.liquidglass.log.Lg
@@ -48,7 +49,8 @@ object KeyguardGlassHook {
     private val watchedRoots=WeakHashMap<View,Boolean>()
     private val visibleRect=Rect() // UI-thread scratch, not allocated per glyph/frame.
     private var nativeWallpaper:WeakReference<Bitmap>?=null
-    private var nativeWallpaperAt=-1000L
+    private var nativeGeneration=0
+    private val wallpaperRead=WallpaperReadScope()
     private var hwSkipAt=0L
     @Volatile private var nativeController:WeakReference<Any>?=null
     private var nativeCopy:java.lang.reflect.Method?=null
@@ -313,7 +315,8 @@ object KeyguardGlassHook {
             api.hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept { chain ->
                 val result=chain.proceed()
                 chain.getThisObject()?.let { nativeController=WeakReference(it) }
-                guarded { (result as? Bitmap)?.let(::acceptWallpaper) };result
+                if(!wallpaperRead.internalRead)guarded { (result as? Bitmap)?.let(::acceptWallpaper) }
+                result
             }
             RuntimeDiagnostics.update("keyguard_controller_route","原生壁纸控制器已接入 copyWallpaperBitmap")
         } catch(error:Throwable) {
@@ -364,7 +367,7 @@ object KeyguardGlassHook {
         liveWallpaperAt=now
         val ctx=application
         liveWallpaper=if(ctx==null) false else try {
-            WallpaperManager.getInstance(ctx).wallpaperInfo!=null
+            WallpaperManager.getInstance(ctx).liveOnLock()
         } catch(_:Throwable) { false }
         return liveWallpaper
     }
@@ -386,7 +389,7 @@ object KeyguardGlassHook {
         // 画面在动→按配置间隔抓；画面连续未变→按 50ms 步进退让、上限 200ms，一变即回满速。
         val ease=(liveStillFrames*50L).coerceAtMost(200L)
         val wait=maxOf(CapturePolicy.periodicCaptureIntervalMs().toLong(),ease)
-        if(now-lastLiveCaptureAt>=wait) {
+        if(!loading.get() && now-lastLiveCaptureAt>=wait) {
             lastLiveCaptureAt=now
             forceRefresh=true
             request(target)
@@ -402,7 +405,7 @@ object KeyguardGlassHook {
     }
     /** 立即重抓一帧背景（亮屏兜底/缩放兜底用）；保留旧帧直到新帧就绪。 */
     private fun refreshSourceOnce() {
-        if(!enabled || loading.get())return
+        if(!enabled)return
         val target=entries.values.firstOrNull { entry -> entry.view.get()?.let { active(it,entry.role) }==true }
             ?.view?.get() ?: return
         forceRefresh=true
@@ -421,8 +424,13 @@ object KeyguardGlassHook {
             }
             return
         }
-        val now=SystemClock.uptimeMillis()
-        if(nativeWallpaper?.get()===image && source!=null || now-nativeWallpaperAt<1000L)return
+        if(nativeWallpaper?.get()===image && nativeGeneration==image.generationId &&
+            (source!=null || pendingWallpaper!=null))return
+        if(liveWallpaperNow() && source!=null) {
+            liveStillFrames=0
+            refreshSourceOnce()
+            return
+        }
         // 上游借出的位图随时可能被 recycle：录一份自有副本，生命周期跟随 node
         val owned=try { image.copy(Bitmap.Config.ARGB_8888,false) } catch(_:Throwable) { null } ?: return
         val node=RenderNode("DreamGlass native wallpaper input")
@@ -434,8 +442,8 @@ object KeyguardGlassHook {
             old.owner?.takeUnless { it.isRecycled }?.recycle()
         }
         pendingWallpaper=WallpaperCapture(node,owned.width,owned.height,owned)
-        nativeWallpaperAt=now;nativeWallpaper=WeakReference(image)
-        epoch++;source=null;ownedWallpaper=null;sourceKey="";loadedKey="";retryAt=0
+        nativeGeneration=image.generationId;nativeWallpaper=WeakReference(image)
+        epoch++;sourceKey="";loadedKey="";retryAt=0
         RuntimeDiagnostics.mark("keyguard_native_source","已取得 SystemUI 当前锁屏壁纸输入，不依赖文件读取权限")
         entries.values.toList().forEach { it.dirty();it.onPreDraw();it.view.get()?.invalidate() }
     }
@@ -525,12 +533,10 @@ object KeyguardGlassHook {
             roots.forEach { describe(it,false,0) }
             lines.joinToString("; ").chunked(450).take(4).forEachIndexed { i,chunk -> RuntimeDiagnostics.update("keyguard_targets_$i",chunk) }
         }
-        // A disabled-at-start module may have missed the wallpaper event. Read only the native
-        // controller's current wallpaper once, when an active lockscreen target actually needs it.
-        if(source==null && pendingWallpaper==null && entries.values.any { e -> e.view.get()?.let { active(it,e.role) }==true }) {
-            nativeController?.get()?.let { controller -> runCatching {
-                (nativeCopy?.invoke(controller) as? Bitmap)?.let(::acceptWallpaper)
-            } }
+        // 首次发现可见目标时与预绘制共用后台读取。
+        if(source==null && pendingWallpaper==null && !loading.get()) {
+            entries.values.firstOrNull { e -> e.view.get()?.let { active(it,e.role) }==true }
+                ?.view?.get()?.let(::request)
         }
     }
     /** 稳定可见性：只看挂载与尺寸；visibility/alpha/可见矩形都是转场瞬时态（AOD↔锁屏会整树压零），不作撤挂依据。 */
@@ -781,6 +787,7 @@ object KeyguardGlassHook {
                         old.owner?.takeUnless { it.isRecycled }?.recycle()
                     }
                     pendingWallpaper=null
+                    liveWallpaperAt=-1000L;liveStillFrames=0;liveRetryCount=0
                     rediscover=true
                     // 壁纸切换（含动态→静态）立即重取一帧；锁屏当时不可见则有限次延迟重试兜住
                     forceRefresh=true
@@ -788,7 +795,11 @@ object KeyguardGlassHook {
                     refreshSourceOnce()
                     for(delay in longArrayOf(400L,1200L))ui.postDelayed({ guarded { refreshSourceOnce() } },delay)
                 } else if(intent?.action==Intent.ACTION_SCREEN_OFF)epoch++
-                else if(intent?.action==Intent.ACTION_SCREEN_ON)rediscover=true
+                else if(intent?.action==Intent.ACTION_SCREEN_ON) {
+                    rediscover=true
+                    liveWallpaperAt=-1000L;liveStillFrames=0;liveRetryCount=0
+                    if(liveWallpaperNow())forceRefresh=true
+                }
                 readAt=-1000L;powerAt=-1000L
                 if(rediscover)discoverWindows()
                 entries.values.toList().forEach { it.onPreDraw();it.view.get()?.invalidate() }
@@ -859,12 +870,14 @@ object KeyguardGlassHook {
         val baseScale=wallpaperScale
         val captured=pendingWallpaper?.also { it.inUse=true }
         val cached=if(refresh) null else ownedWallpaper
+        val previous=if(loadedKey==key && source!=null)ownedWallpaper else null
         val crop=Rect(0,0,dm.widthPixels,dm.heightPixels)
         val keyguardSurface=keyguardSurface(view)
         val live=liveWallpaperNow()
         try { worker.execute {
             var result:Bitmap?=null
             var raw:Bitmap?=null
+            var unchanged=false
             try {
                 val image=if(captured!=null) {
                     val scale=minOf(1f,1600f/captured.width,1600f/captured.height)
@@ -874,9 +887,8 @@ object KeyguardGlassHook {
                 raw=image
                 if(version!=epoch)return@execute
                 if(live) {
-                    // 与已发布上一帧做全像素比对（复用 ownedWallpaper，不再多持一份强引用）
-                    val prev=ownedWallpaper
-                    liveStillFrames=if(prev!=null && !prev.isRecycled && prev.sameAs(image)) (liveStillFrames+1).coerceAtMost(8) else 0
+                    unchanged=previous!=null && !previous.isRecycled && previous.sameAs(image)
+                    if(unchanged)return@execute
                 }
                 val scale=maxOf(dm.widthPixels.toFloat()/image.width,dm.heightPixels.toFloat()/image.height)
                 result=if(radius>0f)HardwareBackdropBlur().use { it.render(image,image.width,image.height,radius/scale) { version!=epoch } } else image
@@ -891,10 +903,20 @@ object KeyguardGlassHook {
                     if(pendingWallpaper===captured)pendingWallpaper=null
                     loading.set(false)
                     if(version==epoch && sourceKey==key) {
-                        source=published;ownedWallpaper=publishedRaw;loadedKey=key
-                        if(published!=null)wallpaperScaleAtCapture=baseScale
-                        if(published==null)retryAt=SystemClock.uptimeMillis()+30_000L
-                        RuntimeDiagnostics.update("keyguard_source",if(published!=null)"锁屏壁纸 GPU 材质已就绪" else "尚未取得锁屏壁纸；等待原生壁纸回调，保留原生外观")
+                        if(unchanged) {
+                            liveStillFrames=(liveStillFrames+1).coerceAtMost(8)
+                            liveRetryCount=0
+                            armLiveFrame()
+                            if(!forceRefresh)return@guarded
+                        } else if(published!=null) {
+                            source=published;ownedWallpaper=publishedRaw;loadedKey=key
+                            wallpaperScaleAtCapture=baseScale
+                            liveStillFrames=0;retryAt=0L
+                            RuntimeDiagnostics.update("keyguard_source","锁屏壁纸 GPU 材质已就绪")
+                        } else {
+                            retryAt=SystemClock.uptimeMillis()+30_000L
+                            RuntimeDiagnostics.update("keyguard_source",if(source!=null)"壁纸更新未就绪，保留上一帧" else "等待原生壁纸回调，保留原生外观")
+                        }
                     } else {
                         RuntimeDiagnostics.mark("keyguard_publish_stale",
                             "丢弃过期结果 epoch=$version/$epoch key=${sourceKey==key} published=${published!=null}")
@@ -920,10 +942,11 @@ object KeyguardGlassHook {
                 RuntimeDiagnostics.mark("keyguard_source_route","display 抓屏(动态) ${it.width}x${it.height} excl=${if(surface!=null)1 else 0}")
                 return it
             }
+            if(source!=null)return null
         }
         val controller=nativeController?.get();val copy=nativeCopy
         if(controller!=null && copy!=null) {
-            val image=runCatching { copy.invoke(controller) as? Bitmap }.getOrNull()
+            val image=runCatching { wallpaperRead.read { copy.invoke(controller) as? Bitmap } }.getOrNull()
             if(image!=null && !image.isRecycled && image.width>0 && image.height>0) {
                 RuntimeDiagnostics.mark("keyguard_source_route","原生壁纸控制器 ${image.width}x${image.height}")
                 return image

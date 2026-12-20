@@ -9910,9 +9910,11 @@ object BlurDrawHook {
     }
 
     /** 激活段白色填充 alpha：开关关 → 0（走玻璃路径）；开关开 → 展开比例 × 宿主父链 alpha。 */
-    private fun controlProgressFillAlpha(elementId: Int): Int {
+    private fun controlProgressFillAlpha(elementId: Int): Int =
+        controlProgressFillAlpha(screenRegionMap[elementId]?.hostViewRef?.get())
+
+    private fun controlProgressFillAlpha(host: View?): Int {
         if (!controlProgressFillEnabled()) return 0
-        val host = screenRegionMap[elementId]?.hostViewRef?.get()
         val chain = hostAlphaChain(host)
         // QS 面板分数是控制中心收起进度的真值；hook 未命中时恒 1，退化为展开比例兜底
         val panel = minOf(qsPanelRawFraction, panelExpansionFraction())
@@ -15125,6 +15127,11 @@ object BlurDrawHook {
      * 挂载失败独立 try-catch（不影响其他 hook，退化为现状 = 填充层照旧盖住高光）。
      */
     private fun mountQsSeekBarActiveDrawable(api: XposedInterface, classLoader: ClassLoader) {
+        QsProgressSolidFill.mount(
+            api,
+            classLoader,
+            { !glassFuseTripped && !isPowerSaveGlassOff() && Prefs.glassEnabled(api) && controlProgressFillEnabled() },
+        )
         try {
             val clazz = Class.forName(CLASS_QS_SEEKBAR_BLUR_MANAGER, false, classLoader)
             val method = QsSeekbarCompat.instance.resolveActiveFactory(clazz)

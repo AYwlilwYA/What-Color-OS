@@ -8,6 +8,28 @@ internal object LauncherFolderStyle {
     const val ROWS = 3
     const val PER_PAGE = COLUMNS * ROWS
 
+    // 超出原厂尺寸时，桌面预览每格对应一个位置。
+    fun expandedGrid(columns: Int, rows: Int): Boolean =
+        columns > 0 && rows > 0 && (columns > 2 || rows > 2)
+
+    data class Preview(val icon: Float, val padX: Float, val padY: Float, val gapX: Float, val gapY: Float)
+
+    fun preview(columns: Int, rows: Int, width: Int, height: Int, nativeIcon: Float,
+                nativePadY: Float, nativeGapY: Float, workspaceIcon: Float): Preview? {
+        if (!expandedGrid(columns, rows) || width <= 0 || height <= 0 ||
+            !nativeIcon.isFinite() || nativeIcon <= 0 || !workspaceIcon.isFinite() || workspaceIcon <= 0) return null
+        // 由系统行距推回标题区占用的高度。
+        val nativeHeight = (nativeGapY * 2f + nativeIcon) * rows + nativePadY * 2f
+        val available = nativeHeight.takeIf { it.isFinite() && it > 0f }
+            ?.coerceIn(height - height.toFloat() / rows * 0.45f, height.toFloat()) ?: height.toFloat()
+        val cell = minOf(width.toFloat() / columns, available / rows)
+        val pad = cell * 0.075f
+        val strideX = (width - 2f * pad) / columns
+        val strideY = (available - 2f * pad) / rows
+        val icon = minOf(workspaceIcon, minOf(strideX, strideY) * 0.72f)
+        return Preview(icon, pad, pad, (strideX - icon) / 2f, (strideY - icon) / 2f)
+    }
+
     // 按本次拖动的起点换算跨度，保留起点前已被占用的区域。
     class DragAxis private constructor(
         private val span: Int, private val baseline: Int, private val pitch: Int, private val limit: Int,

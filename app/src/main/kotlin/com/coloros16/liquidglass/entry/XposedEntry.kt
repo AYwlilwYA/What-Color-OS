@@ -1,6 +1,7 @@
 package com.coloros16.liquidglass.entry
 
 import android.os.Build
+import com.coloros16.liquidglass.BuildConfig
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.LauncherRegistration
 import com.coloros16.liquidglass.hook.AodHandoffHook
@@ -287,7 +288,7 @@ class XposedEntry : XposedModule() {
                 val hostVer = VersionPool.readVersion(PACKAGE_LAUNCHER)
                 val decision = VersionPool.query(PACKAGE_LAUNCHER, hostVer)
                 val profile = decision.profile
-                Lg.i(TAG, "host version: pkg=$PACKAGE_LAUNCHER versionCode=$hostVer profile=${profile.name} match=${decision.match}")
+                Lg.i(TAG, "host version: pkg=$PACKAGE_LAUNCHER versionCode=$hostVer profile=${profile.name} match=${decision.match} module=${BuildConfig.VERSION_NAME}/${BuildConfig.VERSION_CODE}")
                 if (profile.launcherMainHook) {
                     installStep("LauncherFolderStyleHook") { LauncherFolderStyleHook.install(this, classLoader) }
                     installStep("LauncherHook") { LauncherHook.install(this, classLoader) }
@@ -420,6 +421,7 @@ class XposedEntry : XposedModule() {
         installStep("BlurDrawHook") { BlurDrawHook.install(this, classLoader) }
         installStep("IosNotificationCenter") { com.coloros16.liquidglass.hook.IosNotificationCenterHook.install(this, classLoader) }
         installStep("RightBackSidebar") { com.coloros16.liquidglass.hook.RightBackSidebarHook.install(this, classLoader) }
+        installStep("QuickBackSystemUi") { QuickBackHook.installSystemUi(this, classLoader) }
         installStep("SystemUiFeatures") { com.coloros16.liquidglass.hook.SystemUiFeatureObserver.install() }
         // 锁屏玻璃（时钟/卡片/圆钮）：PR #3 DreamGlass 方案，RenderEffect 合成期挂载
         installStep("KeyguardGlassHook") { KeyguardGlassHook.install(this, classLoader) }

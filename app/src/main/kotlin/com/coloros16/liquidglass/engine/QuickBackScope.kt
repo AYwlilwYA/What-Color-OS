@@ -1,21 +1,38 @@
 package com.coloros16.liquidglass.engine
 
-// 将返回分支的判断限定在本次调用和当前线程，不改桌面的全局打断阈值。
+// 生命周期只隶属于当前打开动画。
 internal class QuickBackScope {
-    companion object {
-        const val APP_THRESHOLD = -1f
+    enum class Action { APP, INTERRUPT, IGNORE, PASS }
+
+    private var firstAt: Long? = null
+    private var downTime: Long? = null
+    private var delivered = false
+    private var interrupted = false
+    private var ended = false
+
+    fun finish() { ended = true }
+
+    fun press(now: Long, keyDownTime: Long? = null): Action {
+        if (ended) return Action.PASS
+        val start = firstAt
+        if (start != null) {
+            if (keyDownTime != null && keyDownTime == downTime) return Action.IGNORE
+            // 同一次按键可能同时到达桌面和转场代理。
+            if (now - start < 35L && (keyDownTime == null || downTime == null)) return Action.IGNORE
+            if (interrupted) return Action.PASS
+            interrupted = true
+            return Action.INTERRUPT
+        }
+        downTime = keyDownTime
+        firstAt = now
+        return Action.APP
     }
 
-    private val active = ThreadLocal<String>()
-    fun current(): String? = active.get()
+    val pending get() = firstAt != null && !delivered && !interrupted
 
-    fun <T> dispatch(route: String, action: () -> T): T {
-        val outer = active.get()
-        active.set(route)
-        return try {
-            action()
-        } finally {
-            if (outer == null) active.remove() else active.set(outer)
-        }
+    fun claim(): Boolean {
+        if (!pending) return false
+        delivered = true
+        return true
     }
 }

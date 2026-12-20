@@ -35,7 +35,7 @@ internal object LauncherFolderStyleHook {
     private var source: SharedPreferences? = null
     private var installed = false
     private var enabled = false
-    private var resizeEnabled = false
+    @Volatile private var resizeEnabled = false
 
     private inline fun trace(key: String, text: () -> String) {
         val now = SystemClock.uptimeMillis()
@@ -102,6 +102,7 @@ internal object LauncherFolderStyleHook {
                     Lg.w(TAG, "launcher-folder skip $name", t)
                 }
             }
+            mount("previewGrid") { LauncherFolderGridHook.install(api, loader) { resizeEnabled } }
             mount("resize") { LauncherFolderResizeHook.install(api, loader) { resizeEnabled } }
             val host by lazy { Symbols(loader) }
             mount("paging") { Paging(host).mount(api) }

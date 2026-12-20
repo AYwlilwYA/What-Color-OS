@@ -64,12 +64,12 @@
     <string name="settings_func_misc">杂项</string>
     <string name="settings_func_misc_desc">系统行为修复 · 快速返回</string>
     <string name="quick_back_title">快速返回应用上一级</string>
-    <string name="quick_back_desc">从桌面或最近任务进入应用时，在动画结束前按返回，交给应用处理。已经在首页时仍可能退出应用。</string>
+    <string name="quick_back_desc">从桌面或最近任务打开应用时，第一次返回交给应用，动画内再次返回可打断动画。应用已在首页时仍可能退出。</string>
     <string name="folder_style_title">文件夹</string>
     <string name="folder_style_enable">连续边框与 3×3 分页</string>
     <string name="folder_style_desc">打开文件夹时边框随之放大，每页显示 3 行 3 列。</string>
     <string name="folder_resize_enable">解除文件夹大小限制</string>
-    <string name="folder_resize_desc">在桌面长按文件夹，拖动调整框即可单独改变宽高，最大可铺满当前桌面网格。</string>
+    <string name="folder_resize_desc">长按桌面文件夹，拖动右下角调整宽高。超出 2×2 后，图标随行列重排，例如 4×5 可显示 20 个位置。</string>
     <string name="settings_func_fun_effects">趣味效果</string>
     <string name="settings_func_fun_effects_desc">列表折叠 · 滑动时从中间展开</string>
     <string name="settings_func_seedling">流体云</string>

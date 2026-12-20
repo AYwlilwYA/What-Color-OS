@@ -8,6 +8,36 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LauncherFolderStyleTest {
+    @Test fun largeClosedGridIsIndependentOfOpenPaging() {
+        assertTrue(!LauncherFolderStyle.expandedGrid(1, 1))
+        assertTrue(!LauncherFolderStyle.expandedGrid(2, 2))
+        assertTrue(LauncherFolderStyle.expandedGrid(4, 5))
+        assertEquals(9, LauncherFolderStyle.PER_PAGE)
+        val layout = LauncherFolderStyle.preview(4, 5, 960, 1200, 115f, 24f, 51.7f, 160f)!!
+        assertEquals(960f, (layout.icon + layout.gapX * 2) * 4 + layout.padX * 2, 0.01f)
+        assertEquals(1140f, (layout.icon + layout.gapY * 2) * 5 + layout.padY * 2, 0.01f)
+        assertTrue(layout.icon <= 160f)
+    }
+
+    @Test fun longThinGridsStayInsideEachCell() {
+        for (columns in 1..8) for (rows in 1..10) {
+            val width = 232 * columns
+            val height = 248 * rows
+            val layout = LauncherFolderStyle.preview(columns, rows, width, height, 340f, -20f, -40f, 170f)
+            if (columns <= 2 && rows <= 2) {
+                assertEquals(null, layout)
+                continue
+            }
+            requireNotNull(layout)
+            assertTrue(layout.gapX > 0 && layout.gapY > 0)
+            assertTrue(layout.icon > 0 && layout.icon <= 170f)
+            assertTrue((layout.icon + 2 * layout.gapX) * columns + 2 * layout.padX <= width + 0.01f)
+            assertTrue((layout.icon + 2 * layout.gapY) * rows + 2 * layout.padY <= height + 0.01f)
+        }
+        assertEquals(null, LauncherFolderStyle.preview(4, 5, 0, 1000, 100f, 1f, 2f, 130f))
+        assertEquals(null, LauncherFolderStyle.preview(4, 5, 950, 1000, 100f, 1f, 2f, Float.NaN))
+    }
+
     @Test fun dragBothAxesIndependentlyOnFiveColumnDesktop() {
         val x = DragAxis.start(5, 0, 2, 360, 200)!!
         val y = DragAxis.start(7, 1, 1, 180, 220)!!

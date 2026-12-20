@@ -8,6 +8,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import com.coloros16.liquidglass.engine.HandPaintGeometry
 import com.coloros16.liquidglass.engine.HandPaintMotion
+import com.coloros16.liquidglass.engine.HandPaintPoint
 import com.coloros16.liquidglass.engine.HandPaintSilk
 
 /**
@@ -78,7 +79,7 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
             HandPaintMotion.drawnCount(local, usable[i].points.size)
         }
         val regressed = usable.indices.any { targets[it] < drawnCountAt(it) }
-        if (drawnStyle != style || drawnCounts.size != usable.size || regressed) {
+        if (drawnStyle != style || drawnCounts.size != usable.size || active !== usable.first() || regressed) {
             buffer.eraseColor(Color.TRANSPARENT)
             drawnCounts = IntArray(usable.size)
             drawnCount = 0
@@ -88,17 +89,26 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
         }
         var added = 0
         var rest = 0
+        var remaining = HandPaintGeometry.SEGMENTS_PER_FRAME
         for (i in usable.indices) {
             val silk = usable[i]
             val from = drawnCounts[i]
             val to = targets[i]
             if (to <= from) continue
+            if (rest > 0) {
+                rest += to - from
+                continue
+            }
             val budget = HandPaintGeometry.pointsPerFrame(silk.spirals, silk.rotates, silk.mirror)
-            val end = minOf(to, from + budget)
+            val work = (HandPaintMotion.copiesOf(silk) * (1 + silk.trails.size))
+                .coerceIn(1, HandPaintGeometry.SEGMENTS_PER_FRAME)
+            val end = minOf(to, from + budget).coerceAtMost(from + remaining / work)
+            rest += to - end
+            if (end == from) continue
+            remaining -= (end - from) * work
             drawRange(silk, from, end)
             drawnCounts[i] = end
             added += end - from
-            rest += to - end
         }
         drawnCount = drawnCounts.sum()
         pending = rest
@@ -111,6 +121,18 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
 
     /** 多条丝线的总点数（多丝线收集完成后即可知）。 */
     fun totalPoints(): Int = totalPoints
+
+    // 编辑画板只追加当前笔的新采样，避免重新描整幅图。
+    internal fun appendStroke(silk: HandPaintSilk, from: Int): Int {
+        if (from < silk.points.size) drawRange(silk, from, silk.points.size)
+        return silk.points.size
+    }
+
+    internal fun clearEditor() {
+        buffer.eraseColor(Color.TRANSPARENT)
+        active = null
+        pending = 0
+    }
 
     /** 把累积画布贴到给定矩形（两侧共用 `HandPaintGeometry.presentRect` 定矩形）。 */
     fun present(canvas: Canvas, left: Float, top: Float, drawSide: Float, alpha: Float) {
@@ -151,7 +173,8 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
                     bufferCanvas.scale(scale, scale)
                     if (m == 1) bufferCanvas.scale(-1f, 1f)
                     bufferCanvas.translate(-cx, -cy)
-                    strokeSegment(silk, fit, start, to)
+                    for (k in silk.trails.lastIndex downTo 0) strokeSegment(silk.trails[k], fit, start, to)
+                    strokeSegment(silk.points, fit, start, to)
                     bufferCanvas.restoreToCount(save)
                 }
             }
@@ -159,11 +182,11 @@ class HandPaintRenderer(private val side: Int) : AutoCloseable {
     }
 
     /** 同色相邻点合成一条路径一次描边，换色即提交。 */
-    private fun strokeSegment(silk: HandPaintSilk, fit: FloatArray, from: Int, to: Int) {
+    private fun strokeSegment(points: List<HandPaintPoint>, fit: FloatArray, from: Int, to: Int) {
         var open = false
         var lastColor = 0
         for (i in from until to) {
-            val p = silk.points[i]
+            val p = points[i]
             val color = Color.argb(
                 HandPaintGeometry.strokeAlphaByte(p.a),
                 (p.r.coerceIn(0f, 1f) * 255f).toInt(),

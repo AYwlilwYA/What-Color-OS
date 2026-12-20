@@ -22,6 +22,9 @@ import android.view.SurfaceHolder
 import com.coloros16.liquidglass.App
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.CameraOrientation
+import com.coloros16.liquidglass.engine.WallpaperMix
+import com.coloros16.liquidglass.engine.WallpaperRoute
+import com.coloros16.liquidglass.engine.AodWallpaperImages
 import com.coloros16.liquidglass.engine.LunarDate
 import com.coloros16.liquidglass.engine.MoonLandingSession
 import com.coloros16.liquidglass.engine.MoonSceneCamera
@@ -101,7 +104,61 @@ class Lg3DWallpaperService : WallpaperService() {
         private val moonPose = MoonSceneLanding.Pose()
         private val satelliteWorldPos = FloatArray(3)
         private var sceneActive = false
+        private var photoSources: AodWallpaperImages? = null
+        private val photoMix = WallpaperMix()
+
+        private fun readPhotos(): AodWallpaperImages? {
+            val prefs = Prefs.read(this@Lg3DWallpaperService)
+            if (prefs.getString(WallpaperRoute.KEY, "") != WallpaperRoute.STATIC) return null
+            val raw = prefs.getString(AodWallpaperImages.KEY, "").orEmpty()
+            val photo = com.coloros16.liquidglass.config.EffectConfigStore.read(prefs).aodPhoto
+            return AodWallpaperImages.parse(raw).resolve(photo)
+        }
+
+        private fun bindPhotos(target: Gl3DSceneRenderer, images: AodWallpaperImages) {
+            handler.removeCallbacks(lockSettle)
+            lockSettlePending = false
+            shiftActive = false
+            sceneActive = false
+            photoSources = images
+            photoMix.set(sceneTarget() == SceneState.HOME, SystemClock.elapsedRealtime(), snap = true)
+            target.loadPhotos(this@Lg3DWallpaperService, images)
+        }
+
         private var ambient = false
+        private val unlockWindow = SceneModeResolver.UnlockWindow()
+        private val verifyUnlock = Runnable {
+            unlockWindow.clear()
+            if (!ambient && keyguardLocked()) {
+                Lg.i(WallpaperSettings.TAG, "3d scene unlock cancelled")
+                refreshSceneState()
+            }
+        }
+
+        private fun scheduleSceneCheck(callback: Runnable, delayMs: Long) {
+            handler.removeCallbacks(callback)
+            handler.postDelayed(callback, delayMs)
+        }
+
+        private fun beginUnlock() {
+            ambient = false
+            val now = SystemClock.uptimeMillis()
+            unlockWindow.begin(now)
+            scheduleSceneCheck(verifyUnlock, unlockWindow.remaining(now))
+        }
+
+        private fun beginSleep() {
+            ambient = true
+            unlockWindow.clear()
+            handler.removeCallbacks(verifyUnlock)
+        }
+
+        private fun sceneTarget(locked: Boolean = keyguardLocked()): SceneState {
+            val next = unlockWindow.target(ambient, locked, SystemClock.uptimeMillis())
+            if (!locked) handler.removeCallbacks(verifyUnlock)
+            return next
+        }
+
         private var lastSceneFrameMs = 0L
         private var lockSettlePending = false
         private var lockWaitAt = 0L
@@ -113,7 +170,7 @@ class Lg3DWallpaperService : WallpaperService() {
         private val lockSettle = Runnable {
             lockSettlePending = false
             if (!sceneActive) return@Runnable
-            val next = SceneModeResolver.resolve(ambient, keyguardLocked())
+            val next = sceneTarget()
             applySceneState(next, snap = false)
         }
 
@@ -126,7 +183,8 @@ class Lg3DWallpaperService : WallpaperService() {
         }
 
         private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == null || key.startsWith("wallpaper_3d_")) {
+            if (key == null || key.startsWith("wallpaper_3d_") ||
+                key == AodWallpaperImages.KEY || key == Prefs.KEY_EFFECT_CONFIG) {
                 handler.removeCallbacks(updateConfig)
                 handler.post(updateConfig)
             }
@@ -136,10 +194,15 @@ class Lg3DWallpaperService : WallpaperService() {
             override fun doFrame(frameTimeNanos: Long) {
                 if (!loopRunning) return
                 val now = SystemClock.elapsedRealtime()
-                val interval = if (sceneActive) SCENE_FRAME_MS else if (lastCurveId == "still") 90L else 33L
-                if (configDirty || now - lastRenderMs >= interval) {
+                val interval = if (sceneActive || photoSources != null) SCENE_FRAME_MS else if (lastCurveId == "still") 90L else 33L
+                if (configDirty || photoSources != null || now - lastRenderMs >= interval) {
                     lastRenderMs = now
                     renderFrame(now)
+                }
+                if (photoSources != null && !photoMix.moving(now)) {
+                    loopRunning = false
+                    Lg.i(WallpaperSettings.TAG, "photo settled homeWeight=${photoMix.value(now)}")
+                    return
                 }
                 if (sceneActive && !driver.needsFrame() && !lockSettlePending && !shiftActive) {
                     loopRunning = false
@@ -165,6 +228,7 @@ class Lg3DWallpaperService : WallpaperService() {
             unregisterLandChange()
             Prefs.read(this@Lg3DWallpaperService).unregisterOnSharedPreferenceChangeListener(prefsListener)
             handler.removeCallbacks(lockSettle)
+            handler.removeCallbacks(verifyUnlock)
             handler.removeCallbacks(updateConfig)
             handler.post {
                 stopLoopOnThread()
@@ -192,9 +256,9 @@ class Lg3DWallpaperService : WallpaperService() {
                     val action = intent?.action ?: return
                     handler.post {
                         when (action) {
-                            Intent.ACTION_SCREEN_OFF -> ambient = true
+                            Intent.ACTION_SCREEN_OFF -> beginSleep()
                             Intent.ACTION_SCREEN_ON -> ambient = false
-                            Intent.ACTION_USER_PRESENT -> ambient = false
+                            Intent.ACTION_USER_PRESENT -> beginUnlock()
                         }
                         refreshSceneState()
                     }
@@ -326,7 +390,7 @@ class Lg3DWallpaperService : WallpaperService() {
         ): Bundle? {
             when (action) {
                 COMMAND_GOING_TO_SLEEP -> handler.post {
-                    ambient = true
+                    beginSleep()
                     Lg.i(WallpaperSettings.TAG, "3d cmd=sleep")
                     refreshSceneState()
                 }
@@ -336,13 +400,14 @@ class Lg3DWallpaperService : WallpaperService() {
                     refreshSceneState()
                 }
                 COMMAND_KEYGUARD_GOING_AWAY -> handler.post {
-                    ambient = false
+                    beginUnlock()
                     Lg.i(WallpaperSettings.TAG, "3d cmd=keyguard-away")
                     if (lockSettlePending) {
                         lockSettlePending = false
                         handler.removeCallbacks(lockSettle)
                     }
-                    applySceneState(SceneState.HOME, snap = false)
+                    if (photoSources != null) refreshSceneState()
+                    else applySceneState(SceneState.HOME, snap = false)
                 }
                 COMMAND_LAND -> {
                     val position = extras?.getInt(EXTRA_POSITION, MoonSceneLanding.HOME_DEFAULT_INDEX)
@@ -387,11 +452,16 @@ class Lg3DWallpaperService : WallpaperService() {
                     val sceneRenderer = Gl3DSceneRenderer(this@Lg3DWallpaperService.assets)
                     try {
                         sceneRenderer.onSurfaceChanged(width, height)
-                        sceneRenderer.onSurfaceCreated()
                         config = WallpaperSettings.read3D(this@Lg3DWallpaperService)
                         renderer = sceneRenderer
                         sceneActive = false
-                        applySceneConfig(sceneRenderer)
+                        photoSources = null
+                        val photos = readPhotos()
+                        if (photos != null) bindPhotos(sceneRenderer, photos)
+                        else {
+                            sceneRenderer.onSurfaceCreated()
+                            applySceneConfig(sceneRenderer)
+                        }
                     } catch (t: Throwable) {
                         Lg.e(WallpaperSettings.TAG, "3d renderer init failed", t)
                         sceneRenderer.release()
@@ -407,6 +477,7 @@ class Lg3DWallpaperService : WallpaperService() {
         override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             handler.post {
                 renderer?.onSurfaceChanged(width.coerceAtLeast(1), height.coerceAtLeast(1))
+                if (surfaceReady && visible) startLoopOnThread()
             }
         }
 
@@ -508,7 +579,7 @@ class Lg3DWallpaperService : WallpaperService() {
                 com.coloros16.liquidglass.engine.AodBodyScene.planetLight(moonLight)
                 (driver as? MoonSceneDriver)?.setAodLight(moonLight[0], moonLight[1], moonLight[2])
             }
-            driver.reset(SceneModeResolver.resolve(ambient, keyguardLocked()))
+            driver.reset(sceneTarget())
             publishMoonLanding(driver.state)
             lastSceneFrameMs = SystemClock.elapsedRealtime()
             pushScenePose(target)
@@ -560,14 +631,19 @@ class Lg3DWallpaperService : WallpaperService() {
          * 三态变化：换目标并武装帧回调；亮屏直进锁屏时先等一拍再认。
          */
         private fun refreshSceneState() {
+            if (photoSources != null) {
+                photoMix.set(sceneTarget() == SceneState.HOME, SystemClock.elapsedRealtime())
+                if (visible && surfaceReady) startLoopOnThread()
+                return
+            }
             if (!sceneActive) return
             val locked = keyguardLocked()
-            val next = SceneModeResolver.resolve(ambient, locked)
+            val next = sceneTarget(locked)
             if (SceneModeResolver.needsLockSettle(driver.state, next, locked)) {
                 if (!lockSettlePending) {
                     lockSettlePending = true
                     lockWaitAt = SystemClock.elapsedRealtime()
-                    handler.postDelayed(lockSettle, SceneModeResolver.LOCK_SETTLE_MS)
+                    scheduleSceneCheck(lockSettle, SceneModeResolver.LOCK_SETTLE_MS)
                     Lg.i(WallpaperSettings.TAG, "3d scene lock-settle armed")
                 }
                 return
@@ -671,7 +747,18 @@ class Lg3DWallpaperService : WallpaperService() {
                 val curveChanged = fresh.curveId != lastCurveId || fresh.customText != lastCustom
                 config = fresh
                 val target = renderer
-                if (target != null && sceneChanged) {
+                val photos = readPhotos()
+                if (target != null && photos != null) {
+                    if (photoSources != photos) {
+                        runCatching { bindPhotos(target, photos) }
+                            .onFailure { Lg.e(WallpaperSettings.TAG, "photo switch failed", it) }
+                    }
+                } else if (target != null && (sceneChanged || photoSources != null)) {
+                    if (photoSources != null) {
+                        photoSources = null
+                        target.clearPhotos()
+                        target.onSurfaceCreated()
+                    }
                     lastCurveId = fresh.curveId
                     lastCustom = fresh.customText
                     applySceneConfig(target)
@@ -691,6 +778,11 @@ class Lg3DWallpaperService : WallpaperService() {
             val scene = renderer
             if (scene != null) {
                 try {
+                    if (photoSources != null) {
+                        scene.drawPhotos(photoMix.value(now))
+                        if (!eglSwap()) Lg.w(WallpaperSettings.TAG, "photo swap failed")
+                        return
+                    }
                     if (sceneActive) {
                         val delta = now - lastSceneFrameMs
                         lastSceneFrameMs = now

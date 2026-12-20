@@ -152,6 +152,10 @@ class AodTransitionLayer(context: Context) : View(context) {
     private var worldAccent = 0
     private var worldApi: XposedInterface? = null
     private val moonTrack = com.coloros16.liquidglass.engine.MoonSceneHandoff.Track()
+
+    fun takeMoonFrame(source: AodTransitionLayer, spec: AodSceneSpec?): Boolean =
+        spec?.moon == true && source.worldSpec?.contract?.id == spec.contract.id && moonTrack.takeFrom(source.moonTrack)
+
     private var worldMoonLockIndex = 0
     private var worldMoonHomeIndex = 0
     private var worldUseSystemWallpaper = true

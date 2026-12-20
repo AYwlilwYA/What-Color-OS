@@ -62,6 +62,7 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
             val editor = Prefs.remote(service).edit()
             var n = 0
             for ((key, value) in local.all) {
+                if (key.startsWith("aod.profile.")) continue
                 when (value) {
                     is String -> editor.putString(key, value)
                     is Boolean -> editor.putBoolean(key, value)

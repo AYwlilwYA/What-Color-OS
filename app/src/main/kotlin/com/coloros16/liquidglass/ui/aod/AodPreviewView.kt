@@ -1075,8 +1075,10 @@ class AodPreviewView @JvmOverloads constructor(
     }
 
     /** 跟随壁纸来源（普通字符串键）：home / home_lock / lock。 */
+    internal var wallpaperSourceOverride: String? = null
+
     private fun aodWallpaperSource(): String =
-        Prefs.read(context).getString(Prefs.KEY_AOD_WALLPAPER_SOURCE, Prefs.DEFAULT_AOD_WALLPAPER_SOURCE)
+        wallpaperSourceOverride ?: Prefs.read(context).getString(Prefs.KEY_AOD_WALLPAPER_SOURCE, Prefs.DEFAULT_AOD_WALLPAPER_SOURCE)
             ?: Prefs.DEFAULT_AOD_WALLPAPER_SOURCE
 
     /** 只有「跟随壁纸」样式吃来源选择，其它样式仍按态取图。 */

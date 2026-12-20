@@ -85,8 +85,16 @@ class AodSketchTest {
     @Test fun bothConfigurationEntrypointsAndBothRenderersShareTheSketch() {
         val root = File("src/main/kotlin/com/coloros16/liquidglass")
         for (name in listOf("AodDisplayController", "AodConfigsController")) {
-            assertTrue(root.resolve("ui/aod/$name.kt").readText().contains("writeString(Prefs.KEY_ALIVE_AOD_SKETCH"))
+            val source = root.resolve("ui/aod/$name.kt").readText()
+            val call = if (name == "AodDisplayController") "applyProfile(draftId, configId, draftSketch)"
+                else "applyProfile(config.styleId, config.id, config.sketch)"
+            assertTrue(source.contains(call))
         }
+        val activity = root.resolve("ui/SettingsActivity.kt").readText()
+        assertEquals(2, activity.split("applyProfile = ::applyWallpaperProfile").size - 1)
+        assertTrue(activity.contains("edit.putString(Prefs.KEY_ALIVE_AOD_SKETCH, sketch)"))
+        assertTrue(activity.contains("publish(xmlPrefs, true)"))
+        assertTrue(activity.contains("publish(it, false)"))
         for (file in listOf("ui/aod/AodPreviewView.kt", "hook/aod/AodWorldLayer.kt")) {
             val source = root.resolve(file).readText()
             assertTrue(source.contains("AodSketch.shade("))

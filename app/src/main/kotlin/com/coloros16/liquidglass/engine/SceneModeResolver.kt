@@ -22,6 +22,27 @@ object SceneModeResolver {
         else -> SceneState.HOME
     }
 
+    // 仅在系统解锁事件和锁状态不同步时短暂保留桌面目标。
+    class UnlockWindow {
+        private var deadline = 0L
+
+        fun begin(nowMs: Long) {
+            if (deadline <= nowMs) deadline = nowMs + SystemSceneMotion.LOCK_TO_HOME_MS
+        }
+
+        fun clear() {
+            deadline = 0L
+        }
+
+        fun target(ambient: Boolean, locked: Boolean, nowMs: Long): SceneState {
+            if (ambient || !locked || nowMs >= deadline) clear()
+            if (deadline > nowMs) return SceneState.HOME
+            return resolve(ambient, locked)
+        }
+
+        fun remaining(nowMs: Long): Long = (deadline - nowMs).coerceAtLeast(0L)
+    }
+
     fun modeOf(state: SceneState): Int = when (state) {
         SceneState.AOD -> MODE_AOD
         SceneState.LOCK -> MODE_LOCK

@@ -34,6 +34,92 @@ import kotlin.math.tan
  */
 class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
 
+    private var photoProgram = 0
+    private var lockImage: ImageTexture? = null
+    private var homeImage: ImageTexture? = null
+    private data class ImageTexture(val id: Int, val aspect: Float)
+    private val photoQuad by lazy { floatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)) }
+
+    private fun imageTexture(context: android.content.Context, raw: String): ImageTexture? {
+        if (raw.isBlank()) return null
+        return runCatching {
+            val uri = android.net.Uri.parse(raw)
+            if (uri.scheme != "content" || uri.authority != context.packageName + ".aodphoto") return null
+            val image = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                ?: return null
+            try {
+                val id = uploadTexture(image, false)
+                if (id == 0) return null
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+                ImageTexture(id, image.width.toFloat() / image.height)
+            } finally {
+                image.recycle()
+            }
+        }.onFailure { Lg.w(TAG, "photo decode failed ${it.javaClass.simpleName}") }.getOrNull()
+    }
+
+    fun clearPhotos() {
+        val lock = lockImage?.id
+        val home = homeImage?.id
+        if (lock != null) GLES20.glDeleteTextures(1, intArrayOf(lock), 0)
+        if (home != null && home != lock) GLES20.glDeleteTextures(1, intArrayOf(home), 0)
+        lockImage = null
+        homeImage = null
+    }
+
+    internal fun loadPhotos(context: android.content.Context, sources: com.coloros16.liquidglass.engine.AodWallpaperImages) {
+        if (photoProgram == 0) photoProgram = linkProgram(PHOTO_VERTEX, PHOTO_FRAGMENT)
+        val lock = imageTexture(context, sources.lock)
+        val home = if (sources.home == sources.lock) lock else imageTexture(context, sources.home)
+        clearPhotos()
+        val fallback = if (home == null || lock == null) neutralTexture() else null
+        lockImage = lock ?: fallback
+        homeImage = home ?: fallback
+        Lg.i(TAG, "photo ready lock=${lock != null} home=${home != null}")
+    }
+
+    // 缺图的一面单独显示渐变，避免把另一面的私有照片带过来。
+    private fun neutralTexture(): ImageTexture? {
+        val image = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        return try {
+            image.setPixels(intArrayOf(0xff31445f.toInt(), 0xff253344.toInt(),
+                0xff142131.toInt(), 0xff0d141f.toInt()), 0, 2, 0, 0, 2, 2)
+            uploadTexture(image, false).takeIf { it != 0 }?.let { ImageTexture(it, 1f) }
+        } finally {
+            image.recycle()
+        }
+    }
+
+    fun drawPhotos(homeWeight: Float) {
+        GLES20.glClearColor(.012f, .016f, .024f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        val lock = lockImage ?: return
+        val home = homeImage ?: return
+        val program = photoProgram
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glUseProgram(program)
+        fun bind(unit: Int, name: String, image: ImageTexture) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, image.id)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, name), unit)
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(program, name + "Scale"),
+                minOf(1f, aspect / image.aspect), minOf(1f, image.aspect / aspect))
+        }
+        bind(0, "uLock", lock)
+        bind(1, "uHome", home)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uHomeWeight"), homeWeight)
+        val position = GLES20.glGetAttribLocation(program, "aPos")
+        photoQuad.position(0)
+        GLES20.glEnableVertexAttribArray(position)
+        GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 0, photoQuad)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(position)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+    }
+
     private var moonProgram = 0
     private var skyProgram = 0
     private var starProgram = 0
@@ -760,6 +846,9 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
     }
 
     fun release() {
+        clearPhotos()
+        if (photoProgram != 0) GLES20.glDeleteProgram(photoProgram)
+        photoProgram = 0
         if (!initialized) return
         GLES20.glDeleteProgram(moonProgram)
         GLES20.glDeleteProgram(skyProgram)
@@ -1217,6 +1306,27 @@ class Gl3DSceneRenderer(private val assets: AssetManager? = null) {
 
     companion object {
         private const val TAG = "lg-wallpaper"
+
+        private const val PHOTO_VERTEX = """
+            attribute vec2 aPos;
+            varying vec2 vUv;
+            void main() {
+                vUv = aPos * vec2(0.5, -0.5);
+                gl_Position = vec4(aPos, 0.0, 1.0);
+            }
+        """
+        private const val PHOTO_FRAGMENT = """
+            precision mediump float;
+            varying vec2 vUv;
+            uniform sampler2D uLock, uHome;
+            uniform vec2 uLockScale, uHomeScale;
+            uniform float uHomeWeight;
+            void main() {
+                vec4 a = texture2D(uLock, vUv * uLockScale + 0.5);
+                vec4 b = texture2D(uHome, vUv * uHomeScale + 0.5);
+                gl_FragColor = mix(a, b, uHomeWeight);
+            }
+        """
 
         private const val ALBEDO_ASSET = "wallpaper/moon_albedo.webp"
         private const val NORMAL_ASSET = "wallpaper/moon_normal.webp"

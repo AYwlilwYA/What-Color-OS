@@ -90,6 +90,10 @@ import com.coloros16.liquidglass.sf.SfGlassChannel
 import com.coloros16.liquidglass.log.LogCapture
 import com.coloros16.liquidglass.provider.AodPhotoChannel
 import com.coloros16.liquidglass.engine.AodWallpaperImages
+import com.coloros16.liquidglass.engine.WallpaperProfile
+import com.coloros16.liquidglass.engine.WallpaperRoute
+import com.coloros16.liquidglass.engine.Scene3DKind
+import com.coloros16.liquidglass.ui.aod.AodStyleCatalog
 import com.coloros16.liquidglass.ui.aod.AodConfigsController
 import com.coloros16.liquidglass.ui.aod.LockWallpaperSeparator
 import com.coloros16.liquidglass.ui.aod.AodConfigStore
@@ -427,6 +431,7 @@ class SettingsActivity : AppCompatActivity() {
         })
 
         xmlPrefs = Prefs.read(this)
+        migrateWallpaperProfile()
         contentFrame = findViewById(R.id.settings_content)
         toolbarRow = findViewById(R.id.toolbarRow)
         backHitOverlay = findViewById(R.id.backHitOverlay)
@@ -4438,6 +4443,7 @@ class SettingsActivity : AppCompatActivity() {
             context = this,
             root = view,
             page = page,
+            pickAodStyle = ::applyStandaloneStyle,
             readSettings = { readEffectSettings() },
             writeSettings = { settings -> writeEffectSettings(settings) },
             readBool = { key, default -> prefBoolean(key, default) },
@@ -4536,8 +4542,13 @@ class SettingsActivity : AppCompatActivity() {
 
     /** 效果配置写入：本地权威 + 框架在线同步（配置文本与布尔总闸一次写完）。 */
     private fun writeEffectSettings(settings: EffectSettings) {
-        val photoChanged = EffectConfigStore.read(Prefs.read(this)).aodPhoto != settings.aodPhoto
+        val before = EffectConfigStore.read(xmlPrefs)
+        val photoChanged = before.aodPhoto != settings.aodPhoto || before.aodFramePhoto != settings.aodFramePhoto
         EffectConfigStore.write(Prefs.read(this), settings)
+        if (photoChanged || before.homeFollowLock != settings.homeFollowLock) {
+            val store = AodConfigStore(xmlPrefs)
+            store.remember(xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null), store.current())
+        }
         val fw = frameworkPrefs() ?: return
         try {
             EffectConfigStore.write(fw, settings)
@@ -4557,7 +4568,8 @@ class SettingsActivity : AppCompatActivity() {
         }
         val controller = AodDisplayController(
             context = this,
-            applySuperWallpaper = ::applySuperWallpaper,
+            applyProfile = ::applyWallpaperProfile,
+            bindingMissing = { wallpaperCoverage() != (true to true) },
             root = view,
             localPrefs = xmlPrefs,
             readString = { key, default -> prefString(key, default) },
@@ -4600,7 +4612,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun bindAodConfigs(view: View) {
         AodConfigsController(
             context = this,
-            applySuperWallpaper = ::applySuperWallpaper,
+            applyProfile = ::applyWallpaperProfile,
             root = view,
             localPrefs = xmlPrefs,
             readString = { key, default -> prefString(key, default) },
@@ -4929,14 +4941,26 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun importAodPhoto(uri: Uri) {
         val frame = pendingAodPhotoFrame
+        val editor = currentPage()?.tag as? AodDisplayController
+        val targetId = editor?.targetConfig() ?: xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
+        val targetStyle = editor?.targetStyle() ?: prefString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)
+        val generation = ++wallpaperImportGeneration
         val slot = if (frame) AodPhotoChannel.SLOT_FRAME else AodPhotoChannel.SLOT_STYLE
         Thread {
             val channelUri = AodPhotoChannel.import(this, slot, uri)
             runOnUiThread {
-                val settings = readEffectSettings()
-                if (frame) settings.aodFramePhoto = channelUri ?: uri.toString()
-                else settings.aodPhoto = channelUri ?: uri.toString()
-                writeEffectSettings(settings)
+                if (generation != wallpaperImportGeneration || isDestroyed) return@runOnUiThread
+                if (frame) {
+                    val settings = readEffectSettings()
+                    settings.aodFramePhoto = channelUri ?: uri.toString()
+                    writeEffectSettings(settings)
+                } else {
+                    if (channelUri == null) {
+                        Toast.makeText(this, R.string.settings_aod_wallpaper_failed, Toast.LENGTH_SHORT).show()
+                        return@runOnUiThread
+                    }
+                    applyPickedImage(SceneState.AOD, channelUri, targetId, targetStyle)
+                }
                 Lg.i(TAG, "aod photo picked frame=$frame channel=${channelUri != null} uri=$uri")
                 val display = currentPage()?.tag as? AodDisplayController
                 display?.refresh()
@@ -5084,8 +5108,33 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     /** 写系统壁纸前先备份原图；跟随锁屏时锁屏壁纸同时写桌面。 */
+    private var wallpaperImportGeneration = 0L
+
     private fun applySystemWallpaper(uri: Uri, flag: Int, label: String) {
+        val editor = currentPage()?.tag as? AodDisplayController
+        val config = editor?.targetConfig() ?: xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
+        val style = editor?.targetStyle() ?: prefString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)
+        val generation = ++wallpaperImportGeneration
+        val coverage = wallpaperCoverage()
+        val managed = coverage.first || coverage.second || Scene3DKind.fromStyle(style) != null ||
+            prefBoolean(Prefs.KEY_ALIVE_AOD_WALLPAPER, Prefs.DEFAULT_ALIVE_AOD_WALLPAPER)
         val follow = readEffectSettings().homeFollowLock
+        if (managed) {
+            val lock = flag == WallpaperManager.FLAG_LOCK
+            val slot = if (lock) AodWallpaperImages.LOCK else AodWallpaperImages.HOME
+            Thread {
+                val image = AodPhotoChannel.import(this, slot, uri)
+                runOnUiThread {
+                    if (generation != wallpaperImportGeneration || isDestroyed) return@runOnUiThread
+                    if (image == null) {
+                        Toast.makeText(this, R.string.settings_aod_wallpaper_failed, Toast.LENGTH_SHORT).show()
+                    } else {
+                        applyPickedImage(if (lock) SceneState.LOCK else SceneState.HOME, image, config, style)
+                    }
+                }
+            }.apply { name = "aod-wallpaper-import"; isDaemon = true }.start()
+            return
+        }
         Thread {
             var lockImage: String? = null
             var homeImage: String? = null
@@ -5191,7 +5240,10 @@ class SettingsActivity : AppCompatActivity() {
         spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, selected: View?, position: Int, id: Long) {
                 val sceneId = sceneIds[position]
-                writePrefString(Prefs.KEY_WALLPAPER_3D_SCENE, sceneId)
+                if (prefString(Prefs.KEY_WALLPAPER_3D_SCENE, "") != sceneId) {
+                    writePrefString(Prefs.KEY_WALLPAPER_3D_SCENE, sceneId)
+                    writePrefString(WallpaperRoute.KEY, sceneId)
+                }
                 applySceneLock(view, curveSpinner, sceneId)
                 Lg.i(TAG, "wp3d scene=$sceneId curveLocked=${sceneId.isNotEmpty()}")
             }
@@ -5215,6 +5267,7 @@ class SettingsActivity : AppCompatActivity() {
         view.findViewById<TextView>(R.id.infoWp2d)?.text = getString(R.string.wp_2d_desc)
 
         view.findViewById<View>(R.id.btnSetWallpaper3d)?.setOnClickListener {
+            writePrefString(WallpaperRoute.KEY, prefString(Prefs.KEY_WALLPAPER_3D_SCENE, ""))
             requestWallpaper3d()
         }
         view.findViewById<View>(R.id.btnSetWallpaper2d)?.setOnClickListener {
@@ -5388,16 +5441,105 @@ class SettingsActivity : AppCompatActivity() {
         refreshWallpaperSourceText(view)
     }
 
-    private fun applySuperWallpaper(styleId: String) {
-        val kind = com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(styleId) ?: return
-        writePrefString(Prefs.KEY_WALLPAPER_3D_SCENE, kind.id)
+    private fun wallpaperCoverage(): Pair<Boolean, Boolean> {
         val target = ComponentName(this, Lg3DWallpaperService::class.java)
-        val manager = WallpaperManager.getInstance(this)
-        val active = runCatching {
-            manager.wallpaperInfo?.component == target &&
-                (Build.VERSION.SDK_INT < 34 || manager.getWallpaperInfo(WallpaperManager.FLAG_LOCK)?.component == target)
+        val wm = WallpaperManager.getInstance(this)
+        val home = runCatching { wm.wallpaperInfo?.component == target }.getOrDefault(false)
+        val lock = if (Build.VERSION.SDK_INT < 34) home else runCatching {
+            val info = wm.getWallpaperInfo(WallpaperManager.FLAG_LOCK)
+            val lockId = wm.getWallpaperId(WallpaperManager.FLAG_LOCK)
+            info?.component == target || (home && info == null &&
+                (lockId <= 0 || lockId == wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM)))
         }.getOrDefault(false)
-        if (!active) requestWallpaper3d()
+        return home to lock
+    }
+
+    private fun applyStandaloneStyle(style: String) {
+        val store = AodConfigStore(xmlPrefs)
+        val recent = store.list().lastOrNull { it.styleId == style }
+        fun apply(sketch: String) {
+            val record = recent?.takeIf { it.sketch == sketch }
+                ?: store.add(style, getString(AodStyleCatalog.find(style).nameRes), sketch)
+            applyWallpaperProfile(style, record.id, record.sketch)
+            (currentPage()?.tag as? AodSettingsController)?.let { it.bind() }
+        }
+        if (style == AodStyleCatalog.ID_HANDPAINT) {
+            com.coloros16.liquidglass.ui.aod.AodSketchPad(this, recent?.sketch.orEmpty()).show(::apply)
+        } else apply("")
+    }
+
+    private fun migrateWallpaperProfile() {
+        if (xmlPrefs.contains(WallpaperRoute.KEY)) return
+        val store = AodConfigStore(xmlPrefs)
+        val profile = store.current()
+        store.list().forEach { store.seed(it.id, profile) }
+        val id = xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
+        val record = store.find(id) ?: return
+        if (record.styleId != xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_STYLE_ID, null) ||
+            !xmlPrefs.getBoolean(Prefs.KEY_ALIVE_AOD_STYLE, false) ||
+            !xmlPrefs.getBoolean(Prefs.KEY_ALIVE_AOD_WALLPAPER, false) ||
+            profile.resolved().empty || Scene3DKind.fromStyle(record.styleId) != null) return
+        if (wallpaperCoverage() == (true to true)) {
+            publishWallpaperProfile(record.styleId, record.id, record.sketch, profile, allowPicker = false)
+        }
+    }
+
+    private fun applyWallpaperProfile(style: String, config: String?, sketch: String) {
+        val store = AodConfigStore(xmlPrefs)
+        val active = xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
+        val profile = if (config == active) store.current() else store.profile(config)
+        publishWallpaperProfile(style, config, sketch, profile)
+    }
+
+    private fun publishWallpaperProfile(
+        style: String, config: String?, sketch: String, profile: WallpaperProfile, allowPicker: Boolean = true,
+    ) {
+        wallpaperImportGeneration++
+        val store = AodConfigStore(xmlPrefs)
+        val old = xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
+        val previous = store.current()
+        if (old != config) store.remember(old, previous)
+        val (home, lock) = wallpaperCoverage()
+        val route = WallpaperRoute.select(style, home || lock, profile)
+        val settings = readEffectSettings()
+        profile.bind(settings)
+        settings.aodStyleId = style
+        val kind = Scene3DKind.fromStyle(style)
+        val snapshot = profile.images.text()
+        val text = settings.toText()
+        fun publish(prefs: SharedPreferences, local: Boolean) {
+            val edit = prefs.edit()
+                .putString(Prefs.KEY_EFFECT_CONFIG, text)
+                .putString(Prefs.KEY_ALIVE_AOD_STYLE_ID, style)
+                .putBoolean(Prefs.KEY_ALIVE_AOD_STYLE, true)
+                .putString(Prefs.KEY_WALLPAPER_3D_SCENE, kind?.id.orEmpty())
+                .putString(WallpaperRoute.KEY, route)
+                .putString(AodWallpaperImages.KEY, snapshot)
+                .putString(Prefs.KEY_AOD_WALLPAPER_SOURCE, profile.source)
+            if (style == AodStyleCatalog.ID_HANDPAINT) edit.putString(Prefs.KEY_ALIVE_AOD_SKETCH, sketch)
+            if (local) edit.putString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, config)
+            edit.apply()
+        }
+        store.remember(config, profile)
+        publish(xmlPrefs, true)
+        runCatching {
+            frameworkPrefs()?.let { publish(it, false) }
+            contentResolver.notifyChange(Uri.parse(Prefs.SYSTEM_UI_FEATURES_URI), null, 0)
+        }.onFailure { Lg.w(TAG, "wallpaper profile sync failed", it) }
+        Lg.i(TAG, "wallpaper profile style=$style route=$route home=$home lock=$lock")
+        if (allowPicker && route.isNotEmpty() && (!home || !lock)) requestWallpaper3d()
+    }
+
+    private fun applyPickedImage(state: SceneState, image: String, config: String?, style: String) {
+        val store = AodConfigStore(xmlPrefs)
+        val active = xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
+        val base = if (config == active) store.current() else store.profile(config)
+        val profile = base.withImage(state, image)
+        val record = if (Scene3DKind.fromStyle(style) != null) {
+            store.add(AodStyleCatalog.ID_FULLSCREEN, getString(R.string.aod_style_fullscreen))
+        } else store.find(config) ?: store.add(style, getString(AodStyleCatalog.find(style).nameRes))
+        publishWallpaperProfile(record.styleId, record.id, record.sketch, profile)
+        (aodDisplayView?.tag as? AodDisplayController)?.onImageApplied(record)
     }
 
     private val requestWallpaper3d = wallpaperConfirmation(Lg3DWallpaperService::class.java)

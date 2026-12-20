@@ -17,6 +17,7 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.FrameLayout
+import com.coloros16.liquidglass.BuildConfig
 import com.coloros16.liquidglass.config.EffectConfigStore
 import com.coloros16.liquidglass.config.ElementOffsetStore
 import com.coloros16.liquidglass.config.LayoutConfigStore
@@ -30,7 +31,9 @@ import com.coloros16.liquidglass.engine.AodFramePacing
 import com.coloros16.liquidglass.engine.AodMotionWindow
 import com.coloros16.liquidglass.engine.AodSpinGate
 import com.coloros16.liquidglass.engine.AodStageAnchors
+import com.coloros16.liquidglass.engine.AodStaticSource
 import com.coloros16.liquidglass.engine.AodStaticSurfacePolicy
+import com.coloros16.liquidglass.engine.WallpaperRoute
 import com.coloros16.liquidglass.engine.BouncerVeilPolicy
 import com.coloros16.liquidglass.engine.EdgeResumePolicy
 import com.coloros16.liquidglass.engine.LazyMountPolicy
@@ -101,6 +104,7 @@ import com.coloros16.liquidglass.ui.aod.AodStyleCatalog
 import com.coloros16.liquidglass.ui.aod.ClockGlyphPainter
 import com.coloros16.liquidglass.ui.aod.ClockTypefaces
 import com.coloros16.liquidglass.log.Lg
+import com.coloros16.liquidglass.wallpaper.Lg3DWallpaperService
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import java.lang.ref.WeakReference
@@ -622,6 +626,8 @@ object AodStageHook {
      */
     private fun mountLayerNow(layer: AodTransitionLayer, host: View, stage: ViewGroup): Boolean {
         if (mounted[host] !== layer) return false
+        // 已停画的旧宿主不能由先前排队的挂载任务重新驱动。
+        if (unlockHandoff?.sources?.any { it.first === host && it.second === layer } == true) return false
         val point = mountPointOf(stage)
         val parent = point.parent
         if (!parent.isAttachedToWindow) {
@@ -1341,6 +1347,8 @@ object AodStageHook {
         }
         val params = bridge.evaluateNow()
         val edge = params.edge
+        // 预挂的解锁窗只消费解锁边，旧边清空时由原宿主保留末帧。
+        if (unlockHandoff?.target === layer && edge != TransitionEdge.LOCK_TO_HOME) return false
         // 已离开锁屏才兜底撤压暗：完结的旧边会一直挂在桥上，按「有边就撤」会在密码盘出现时撤掉让位。
         // V2 门开时旧桥停在冻结边（可能正是 LOCK_TO_HOME），让位只能由 V2 或系统显隐信号清。
         if (!TransitionSignalBus.gateOpen() && BouncerVeilPolicy.clearOnEdge(edge)) {
@@ -2254,7 +2262,7 @@ object AodStageHook {
         val fullAod = aodGlassWallpaper() && staticState(layer) == SceneState.AOD
         val surface = staticState(layer)
         val wall = mediaA ?: if (fullAod) {
-            AodWorldLayer.wallpaperOrNull() ?: AodWorldLayer.homeWallpaperOrNull()
+            AodWorldLayer.wallpaperOrNull()
         } else if (surface == SceneState.AOD && styleId() == AodStyleCatalog.ID_WALLPAPER) {
             // 跟随壁纸样式：效果纹理与 AOD 底图取同一张（见 AodWorldLayer.aodBaseOrNull）。
             AodWorldLayer.aodBaseOrNull(src.useSystemWallpaper)
@@ -2760,6 +2768,26 @@ object AodStageHook {
         return has
     }
 
+    // 只为本模块服务承载的静态图片解除动态场景限制。
+    internal fun moduleStaticWallpaper(ctx: Context, home: Boolean): Boolean {
+        val a = api ?: return false
+        return runCatching {
+            val route = Prefs.read(a).getString(WallpaperRoute.KEY, "")
+            if (route != WallpaperRoute.STATIC) return false
+            val wm = android.app.WallpaperManager.getInstance(ctx)
+            val target = android.content.ComponentName(BuildConfig.APPLICATION_ID, Lg3DWallpaperService::class.java.name)
+            if (home) return wm.wallpaperInfo?.component == target
+            val lock = if (Build.VERSION.SDK_INT >= 34) {
+                wm.getWallpaperInfo(android.app.WallpaperManager.FLAG_LOCK)?.component
+            } else null
+            val lockId = wm.getWallpaperId(android.app.WallpaperManager.FLAG_LOCK)
+            val homeOwned = lock == null && lockId <= 0 && wm.wallpaperInfo?.component == target
+            AodStaticSource.moduleStaticLock(route, lockId, lock?.let { it == target }, homeOwned)
+        }.onFailure {
+            logThrottled("stage-static-lock-err", "静态壁纸组件判定失败 ${it.javaClass.simpleName}")
+        }.getOrDefault(false)
+    }
+
     /**
      * 3D/动态壁纸在场判定：贴图类壁纸效果叠不进连续场景。
      *
@@ -2770,7 +2798,7 @@ object AodStageHook {
         scene3dCached?.let { if (now - scene3dReadAt < SCENE3D_TTL_MS) return it }
         val ctx = Lg.processContext() ?: return scene3dCached ?: false
         val active = try {
-            android.app.WallpaperManager.getInstance(ctx).liveOnLock()
+            android.app.WallpaperManager.getInstance(ctx).liveOnLock() && !moduleStaticWallpaper(ctx, home = false)
         } catch (t: Throwable) {
             logThrottled("stage-scene3d-err", "动态壁纸判定失败 ${t.javaClass.simpleName}: ${t.message}")
             scene3dCached ?: false
@@ -3006,10 +3034,11 @@ object AodStageHook {
         if (bridge.ensurePlaying(edge, duration)) {
             Lg.i(
                 TAG,
-                "stage-play edge=$edge duration=$duration delay=${TransitionStartDelay.forEdge(edge)} " +
+                "stage-play edge=$edge duration=$duration delay=${bridge.lastStartDelayMs} " +
                     "style=${styleId()} att=${layer.isAttachedToWindow} " +
                     "par=${layer.parent?.javaClass?.simpleName ?: "null"} " +
-                    "saw=${bridge.clock.pumpSawMovement()} src=${bridge.clock.state().source}",
+                    "saw=${bridge.clock.pumpSawMovement()} src=${bridge.clock.state().source} " +
+                    "from=${bridge.clock.state().t} base-delay=${TransitionStartDelay.forEdge(edge)}",
             )
             startChoreographer(layer)
         } else {
@@ -3112,6 +3141,9 @@ object AodStageHook {
      * 样式开关关闭时回默认样式（与预览侧同一口径：未启用样式即按默认样式的时长走）。
      */
     fun refreshStyle() {
+        AodWorldLayer.noteSourcesChanged()
+        scene3dCached = null
+        scene3dReadAt = 0L
         styleCache = null
         layoutCache.clear()
         clockOffsetCacheAod = null
@@ -3128,6 +3160,7 @@ object AodStageHook {
     }
 
     internal fun wallpaperChanged() {
+        backdropCache = null
         scene3dCached = null
         scene3dReadAt = 0L
         requestContentUpdate("wallpaper")
@@ -4689,6 +4722,10 @@ object AodStageHook {
         if (!mountOverlayStage(edge, ctx)) return false
         val overlay = overlayHost ?: return false
         val target = mounted[overlay] ?: return false
+        val spec = worldSpec()
+        val carried = spec?.moon == true && sources.any { (_, source) ->
+            source.isAttachedToWindow && target.takeMoonFrame(source, spec)
+        }
         if (sources.any { it.second.selfClockBound && it.second.isAttachedToWindow }) {
             // 冻结旧舞台最后一帧及其压钟守卫，等覆盖窗口能画钟再撤。
             val handoff = UnlockClockHandoff(overlay, target, sources)
@@ -4698,7 +4735,7 @@ object AodStageHook {
         } else {
             for ((host, layer) in sources) if (mounted[host] === layer) onDetach(host)
         }
-        Lg.i(TAG, "stage-overlay-migrate edge=$edge hosts=${sources.size} hold=${unlockHandoff != null}")
+        Lg.i(TAG, "stage-overlay-migrate edge=$edge hosts=${sources.size} hold=${unlockHandoff != null} camera=$carried")
         return true
     }
 
@@ -4892,11 +4929,13 @@ object AodStageHook {
      * 不撤的话解锁被取消/中途熄屏时整窗留在屏幕上盖住锁屏，帧回调也再没人叫停。
      */
     private fun releaseOverlayForEdge(current: TransitionEdge?) {
-        if (current != TransitionEdge.LOCK_TO_HOME) unlockHandoff?.finish("edge-change")
         val mountedEdge = overlayEdge ?: return
         when (StageOverlayReleasePolicy.onEdge(current, mountedEdge)) {
             StageOverlayReleasePolicy.Action.NONE -> return
-            StageOverlayReleasePolicy.Action.NOW -> removeOverlayStage("edge-switch")
+            StageOverlayReleasePolicy.Action.NOW -> {
+                unlockHandoff?.finish("edge-change")
+                removeOverlayStage("edge-switch")
+            }
             StageOverlayReleasePolicy.Action.AFTER_GRACE -> releaseOverlayAfterClear()
         }
     }
@@ -4904,6 +4943,8 @@ object AodStageHook {
     /** 边清空走一次延时复核：同态子步骤会把边瞬时清成 null，立即撤会切断仍在跑的边。 */
     private fun releaseOverlayAfterClear() {
         val host = overlayHost ?: return
+        // 旧边结束和新边开始之间允许短暂空信号。
+        if (unlockHandoff != null) Lg.i(TAG, "stage-unlock-handoff pending=edge-clear")
         val token = ++overlayReleaseToken
         val check = Runnable {
             if (token != overlayReleaseToken) return@Runnable

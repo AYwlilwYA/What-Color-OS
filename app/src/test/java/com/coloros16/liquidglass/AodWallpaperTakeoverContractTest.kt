@@ -118,7 +118,7 @@ class AodWallpaperTakeoverContractTest {
         assertTrue("声明清除控件", ui.contains("object ClearStylePhoto : AodItem()"))
         assertTrue("只在选过图时显示", ui.contains("if (settings.aodPhoto.isNotEmpty())"))
         assertTrue("清空配置键", ui.contains("settings.aodPhoto = \"\""))
-        assertTrue("删掉已导入图", ui.contains("AodPhotoChannel.fileFor(context, AodPhotoChannel.SLOT_STYLE).delete()"))
+        assertFalse("清除仅解绑定，保留其他配置的图片", ui.contains("AodPhotoChannel.fileFor(context, AodPhotoChannel.SLOT_STYLE).delete()"))
         assertTrue("清完走统一落盘+同步", ui.contains("persist()\n                        Toast.makeText("))
         assertTrue("留诊断", ui.contains("aod style photo cleared"))
         val display = src("ui/aod/AodDisplayController.kt")

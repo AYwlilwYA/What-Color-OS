@@ -114,6 +114,18 @@ object MoonSceneHandoff {
             alpha = 0f
         }
 
+        // 独立窗接力时只复制上一次实际绘制的结果。
+        fun takeFrom(source: Track): Boolean {
+            if (source === this || source.previous == null || source.lastT >= 1f || source.alpha <= 0.002f) return false
+            previous = source.previous
+            lastT = source.lastT
+            frame.pose.copyFrom(source.frame.pose)
+            frame.fovDeg = source.frame.fovDeg
+            alpha = source.alpha
+            carrying = false
+            return true
+        }
+
         fun update(
             edge: TransitionEdge, progress: Float, coverage: Float, lock: Int, home: Int, light: FloatArray,
         ): Boolean {
@@ -133,6 +145,12 @@ object MoonSceneHandoff {
             alpha = if (sampled) coverage.coerceIn(0f, 1f) else 0f
             if (!carrying) return sampled
             val u = ((t - startT) / minOf(0.28f, 1f - startT)).coerceIn(0f, 1f)
+            if (u <= 0f) {
+                frame.pose.copyFrom(prior)
+                frame.fovDeg = priorFov
+                alpha = priorAlpha
+                return true
+            }
             if (u >= 1f) {
                 carrying = false
                 return sampled
@@ -141,6 +159,13 @@ object MoonSceneHandoff {
             if (sampled) {
                 MoonSceneLanding.lerpPose(prior, frame.pose, mix, frame.pose)
                 frame.fovDeg = priorFov + (frame.fovDeg - priorFov) * mix
+            } else {
+                // 解锁接力期间沿当前镜头向实际落点继续运动。
+                MoonSceneLanding.target(edge.to, indexOf(edge.to, lock, home), light, frame.to)
+                val elapsed = (t - startT).coerceAtLeast(0f) * SystemSceneMotion.durationOf(edge)
+                val blend = fraction(edge.to, elapsed)
+                MoonSceneLanding.lerpPose(prior, frame.to, blend, frame.pose)
+                frame.fovDeg = priorFov + (MoonSceneCamera.fovOf(edge.to) - priorFov) * blend
             }
             alpha = priorAlpha + (alpha - priorAlpha) * mix
             return true

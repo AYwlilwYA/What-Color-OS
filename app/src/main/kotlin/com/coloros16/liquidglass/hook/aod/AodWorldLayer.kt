@@ -10,6 +10,8 @@ import android.os.SystemClock
 import com.coloros16.liquidglass.engine.AodBodyScene
 import com.coloros16.liquidglass.engine.AodClockEntry
 import com.coloros16.liquidglass.engine.AodDrift
+import com.coloros16.liquidglass.engine.AodPhotoRequests
+import com.coloros16.liquidglass.engine.AodStaticSource
 import com.coloros16.liquidglass.engine.BackdropFit
 import com.coloros16.liquidglass.engine.AodWallpaperImages
 import com.coloros16.liquidglass.engine.BackdropSourcePolicy
@@ -100,7 +102,9 @@ object AodWorldLayer {
     private var fastDoneEdge: TransitionEdge? = null
     private val worker = RuntimeWorkPolicy.executor("lg-aod-world")
     private val photoWorker = RuntimeWorkPolicy.executor("lg-aod-photo")
+    private val main by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     private val decoding = AtomicBoolean(false)
+    private var refreshImages = true
 
     @Volatile private var wallpaper: Bitmap? = null
     @Volatile private var wallpaperId = -1
@@ -121,7 +125,7 @@ object AodWorldLayer {
     @Volatile private var stylePhotoUri = ""
     /** 用户配置的原始 URI；与受理键分开，失败后受理键变哨兵但这里仍是真值供重试。 */
     @Volatile private var stylePhotoOrigin = ""
-    private val stylePhotoLoading = AtomicBoolean(false)
+    private val stylePhotoLoading = AodPhotoRequests()
     /** 用户照片连续解码失败次数与下次允许重试时刻；提供方（模块 App 进程）没起来时靠它退避重试。 */
     @Volatile private var stylePhotoFails = 0
     @Volatile private var stylePhotoRetryAt = 0L
@@ -134,7 +138,7 @@ object AodWorldLayer {
     @Volatile private var framePhotoBitmap: Bitmap? = null
     @Volatile private var framePhotoUri = ""
     @Volatile private var framePhotoOrigin = ""
-    private val framePhotoLoading = AtomicBoolean(false)
+    private val framePhotoLoading = AodPhotoRequests()
     @Volatile private var framePhotoFails = 0
     @Volatile private var framePhotoRetryAt = 0L
     @Volatile private var coverAspect = 0f
@@ -165,6 +169,7 @@ object AodWorldLayer {
 
     /** 按来源请求解码的额度：来源变化重置，结构性无源耗尽后不再发请求。 */
     private var wallRequestSource: String? = null
+    private var moduleStaticSource = false
     private var wallRequestTries = 0
     private var wallRequestAt = 0L
 
@@ -333,7 +338,7 @@ object AodWorldLayer {
      */
     private fun wallpaperForSourceOrNull(): Bitmap? = when (wallpaperSource()) {
         Prefs.AOD_WALLPAPER_SOURCE_HOME -> homeWallpaperOrNull()
-        else -> wallpaperOrNull() ?: homeWallpaperOrNull()
+        else -> wallpaperOrNull()
     }
 
     /**
@@ -360,13 +365,18 @@ object AodWorldLayer {
         if (src != wallRequestSource) {
             wallRequestSource = src
             wallRequestTries = 0
+            wallRequestAt = 0L
         }
         if (wallRequestTries >= WALL_REQUEST_MAX) return
         val now = SystemClock.uptimeMillis()
-        if (now - wallRequestAt < WALL_REQUEST_RETRY_MS) return
+        if (wallRequestTries > 0 && now - wallRequestAt < WALL_REQUEST_RETRY_MS) return
         wallRequestAt = now
         wallRequestTries++
         ensureWallpaper(onReady)
+        val home = src == Prefs.AOD_WALLPAPER_SOURCE_HOME
+        val live = if (home) liveWallpaper else liveLockWallpaper
+        moduleStaticSource = AodStaticSource.resolve(AodImageCache.images, home, live) == AodStaticSource.LIVE &&
+            Lg.processContext()?.let { AodStageHook.moduleStaticWallpaper(it, home) } == true
     }
 
     /** 已解码的用户照片；未选或尚未解码时为 null。 */
@@ -388,13 +398,9 @@ object AodWorldLayer {
     fun backdropOrNull(useSystemWallpaper: Boolean): Bitmap? {
         val home = frameEdge?.from == SceneState.HOME
         val selected = if (home) AodImageCache.images.home else AodImageCache.images.lock
-        if (AodWallpaperImages.custom(selected)) AodImageCache.bitmap(home)?.let { return it }
+        if (AodWallpaperImages.custom(selected)) return AodImageCache.bitmap(home)
         // 边内底图取源态那张：桌面起手用桌面图，其余（息屏/锁屏）用锁屏图。
-        val wall = if (frameEdge?.from == SceneState.HOME) {
-            homeWallpaperOrNull() ?: wallpaperOrNull()
-        } else {
-            wallpaperOrNull() ?: homeWallpaperOrNull()
-        }
+        val wall = if (home) homeWallpaperOrNull() else wallpaperOrNull()
         return when (
             BackdropSourcePolicy.backdropKind(
                 stylePhotoOrNull() != null, useSystemWallpaper, wall != null, sceneSkyOrNull() != null,
@@ -506,76 +512,73 @@ object AodWorldLayer {
      * 由挂载/换样式/壁纸变更事件调用，解码在后台单飞，完成回调重绘。
      */
     fun ensureWallpaper(onReady: () -> Unit) {
-        if (AodImageCache.ensure(api, ready = onReady)) return
+        AodImageCache.ensure(api, force = refreshImages, ready = onReady)
+        refreshImages = false
+        val images = AodImageCache.images
+        if (images.lock.isNotEmpty() && images.home.isNotEmpty()) return
         val wm = runCatching {
             val ctx = Lg.processContext() ?: return
             WallpaperManager.getInstance(ctx)
         }.getOrNull() ?: return
-        val generation = wallpaperGeneration
         val info = runCatching { wm.wallpaperInfo }.getOrNull()
         // 桌面动态壁纸只挡桌面静态图：独立静态锁屏图仍要解出来（锁屏/息屏用它）。
         liveWallpaper = info != null
         val lockId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) }.getOrDefault(-1)
         val homeId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
+        val lockFlag = if (lockId > 0) WallpaperManager.FLAG_LOCK else WallpaperManager.FLAG_SYSTEM
+        val lockKey = if (lockId > 0) lockId else homeId
         // 切到动态壁纸后旧静态槽必须作废：getter 已有兜底，这里清槽避免后续误用。
         liveLockWallpaper = wm.liveOnLock(lockId, info != null)
-        if (liveLockWallpaper) {
+        if (liveLockWallpaper || lockKey != wallpaperId || lockFlag != wallpaperFlag) {
             wallpaper = null
             wallpaperId = -1
             wallpaperFlag = 0
         }
-        if (info != null) {
+        if (info != null || homeId != homeWallpaperId) {
             homeWallpaper = null
             homeWallpaperId = -1
         }
-        val lockFlag = if (lockId > 0) WallpaperManager.FLAG_LOCK else WallpaperManager.FLAG_SYSTEM
-        val lockKey = if (lockId > 0) lockId else homeId
         // 桌面动态壁纸时只有「独立静态锁屏图」可解；未分设锁屏图就没有静态源。
-        val needLock = !liveLockWallpaper && lockKey > 0 && (info == null || lockId > 0) &&
-            (lockKey != wallpaperId || wallpaper == null)
-        val needHome = info == null && homeId > 0 && (homeId != homeWallpaperId || homeWallpaper == null)
+        val needLock = AodStaticSource.resolve(images, false, liveLockWallpaper) == AodStaticSource.SYSTEM &&
+            lockKey > 0 && (info == null || lockId > 0) && wallpaper == null
+        val needHome = AodStaticSource.resolve(images, true, liveWallpaper) == AodStaticSource.SYSTEM &&
+            homeId > 0 && homeWallpaper == null
         if (!needLock && !needHome) return
         if (!decoding.compareAndSet(false, true)) return
+        val generation = wallpaperGeneration
         runCatching {
             worker.execute {
-                try {
-                    var homeBmp: Bitmap? = null
-                    if (needHome) {
-                        homeBmp = decode(wm, WallpaperManager.FLAG_SYSTEM)
-                        if (generation != wallpaperGeneration) return@execute
-                        if (homeBmp != null) {
-                            homeWallpaper = homeBmp
-                            homeWallpaperId = homeId
-                            Lg.i(TAG, "world-home-wallpaper decoded ${homeBmp.width}x${homeBmp.height} id=$homeId")
-                        }
-                    }
-                    if (needLock) {
-                        // 未分设锁屏壁纸时锁屏跟随桌面：复用同一张，不重复解码。
-                        val bmp = if (lockFlag == WallpaperManager.FLAG_SYSTEM && homeBmp != null) {
-                            homeBmp
-                        } else {
-                            decode(wm, lockFlag)
-                        }
-                        if (generation != wallpaperGeneration) return@execute
-                        if (bmp != null) {
-                            wallpaper = bmp
-                            wallpaperId = lockKey
-                            wallpaperFlag = lockFlag
-                            Lg.i(TAG, "world-wallpaper decoded ${bmp.width}x${bmp.height} id=$lockKey flag=$lockFlag")
-                        } else if (!decodeMissLogged) {
-                            decodeMissLogged = true
-                            Lg.i(TAG, "world-wallpaper decode failed id=$lockKey")
-                        }
-                    }
-                } catch (t: Throwable) {
-                    Lg.w(TAG, "world-wallpaper decode error ${t.javaClass.simpleName}")
-                } finally {
+                fun load(flag: Int) = runCatching { decode(wm, flag) }.onFailure {
+                    Lg.w(TAG, "world-wallpaper decode error ${it.javaClass.simpleName}")
+                }.getOrNull()
+                val homeBmp = if (needHome) load(WallpaperManager.FLAG_SYSTEM) else null
+                val bmp = when {
+                    !needLock || generation != wallpaperGeneration -> null
+                    lockFlag == WallpaperManager.FLAG_SYSTEM && homeBmp != null -> homeBmp
+                    else -> load(lockFlag)
+                }
+                // 主线程核对代次后一起发布，防止变更通知夹在检查与写槽之间。
+                main.post {
                     decoding.set(false)
-                    if (generation != wallpaperGeneration) {
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            AodStageHook.anyLayer()?.let { layer -> ensureWallpaper { layer.postInvalidate() } }
-                        }
-                    } else runCatching { onReady() }
+                    if (generation != wallpaperGeneration || images != AodImageCache.images) {
+                        AodStageHook.anyLayer()?.let { layer -> ensureWallpaper { layer.postInvalidate() } }
+                        return@post
+                    }
+                    if (homeBmp != null) {
+                        homeWallpaper = homeBmp
+                        homeWallpaperId = homeId
+                        Lg.i(TAG, "world-home-wallpaper decoded ${homeBmp.width}x${homeBmp.height} id=$homeId")
+                    }
+                    if (bmp != null) {
+                        wallpaper = bmp
+                        wallpaperId = lockKey
+                        wallpaperFlag = lockFlag
+                        Lg.i(TAG, "world-wallpaper decoded ${bmp.width}x${bmp.height} id=$lockKey flag=$lockFlag")
+                    } else if (needLock && !decodeMissLogged) {
+                        decodeMissLogged = true
+                        Lg.i(TAG, "world-wallpaper decode failed id=$lockKey")
+                    }
+                    runCatching { onReady() }
                 }
             }
         }.onFailure {
@@ -638,6 +641,11 @@ object AodWorldLayer {
      */
     fun ensureStylePhoto(uri: String, onReady: () -> Unit) {
         if (AodImageCache.contains(uri)) {
+            if (stylePhotoOrigin != uri || stylePhotoUri != RETRY_PENDING) {
+                stylePhotoLoading.invalidate()
+                stylePhotoFails = 0
+                stylePhotoRetryAt = 0L
+            }
             stylePhotoOrigin = uri
             stylePhotoUri = RETRY_PENDING
             if (stylePhoto != null) releaseStylePhoto()
@@ -645,6 +653,8 @@ object AodWorldLayer {
         }
         if (uri == stylePhotoUri) return
         if (uri != stylePhotoOrigin) {
+            stylePhotoLoading.invalidate()
+            releaseStylePhoto()
             stylePhotoOrigin = uri
             stylePhotoFails = 0
             stylePhotoRetryAt = 0L
@@ -680,6 +690,8 @@ object AodWorldLayer {
     fun ensureFramePhoto(uri: String, onReady: () -> Unit) {
         if (uri == framePhotoUri) return
         if (uri != framePhotoOrigin) {
+            framePhotoLoading.invalidate()
+            releaseFramePhoto()
             framePhotoOrigin = uri
             framePhotoFails = 0
             framePhotoRetryAt = 0L
@@ -718,38 +730,39 @@ object AodWorldLayer {
     private fun decodeUserPhoto(
         uri: String,
         label: String,
-        loading: AtomicBoolean,
+        loading: AodPhotoRequests,
         onReady: () -> Unit,
         accept: (Bitmap) -> Unit,
         onFail: () -> Unit = NOOP,
     ) {
-        if (!loading.compareAndSet(false, true)) return
-        val ctx = Lg.processContext() ?: run {
-            loading.set(false)
-            logThrottled("world-$label-noctx", "进程 context 为空，用户照片不解码")
-            return
-        }
-        runCatching {
-            photoWorker.execute {
-                try {
-                    val bmp = decodeContentUri(ctx, uri, label)
-                    if (bmp != null) {
-                        accept(bmp)
-                        Lg.i(TAG, "world-$label decoded ${bmp.width}x${bmp.height}")
-                    } else {
-                        onFail()
+        loading.submit { ticket ->
+            runCatching {
+                photoWorker.execute {
+                    val bmp = runCatching {
+                        val ctx = checkNotNull(Lg.processContext())
+                        decodeContentUri(ctx, uri, label)
+                    }.onFailure {
+                        logThrottled("world-$label-fail", "解码失败 ${it.javaClass.simpleName}")
+                    }.getOrNull()
+                    main.post {
+                        loading.complete(ticket) {
+                            if (bmp != null) {
+                                accept(bmp)
+                                Lg.i(TAG, "world-$label decoded ${bmp.width}x${bmp.height}")
+                            } else {
+                                onFail()
+                            }
+                            runCatching { onReady() }
+                        }
                     }
-                } catch (t: Throwable) {
-                    logThrottled("world-$label-fail", "解码失败 ${t.javaClass.simpleName}")
+                }
+            }.onFailure {
+                logThrottled("world-$label-noworker", "解码任务未入队 ${it.javaClass.simpleName}")
+                loading.complete(ticket) {
                     onFail()
-                } finally {
-                    loading.set(false)
                     runCatching { onReady() }
                 }
             }
-        }.onFailure {
-            loading.set(false)
-            logThrottled("world-$label-noworker", "解码任务未入队 ${it.javaClass.simpleName}")
         }
     }
 
@@ -904,6 +917,14 @@ object AodWorldLayer {
         val wall = aodBaseOrNull(useSystemWallpaper)
         if (wall == null) {
             requestWallpaperForSource(onWallpaperReady)
+            val home = wallpaperSource() == Prefs.AOD_WALLPAPER_SOURCE_HOME
+            val live = if (home) liveWallpaper else liveLockWallpaper
+            val source = AodStaticSource.resolve(AodImageCache.images, home, live, moduleStaticSource)
+            if (source != AodStaticSource.LIVE) {
+                track.reset()
+                logThrottled("world-static-pending", "静态底图未就绪 home=$home source=$source")
+                return false
+            }
             return drawMoon(
                 canvas, width, height, aodAlpha, dim,
                 state = state, edge = edge, t = t, lockIndex = lockIndex, homeIndex = homeIndex, track = track,
@@ -1046,11 +1067,7 @@ object AodWorldLayer {
         val aodEdge = edge == TransitionEdge.AOD_TO_LOCK || edge == TransitionEdge.AOD_TO_HOME ||
             edge == TransitionEdge.LOCK_TO_AOD || edge == TransitionEdge.HOME_TO_AOD
         val wallpaperBase = if (aodEdge) {
-            if (edge?.from == SceneState.HOME) {
-                homeWallpaperOrNull() ?: wallpaperOrNull()
-            } else {
-                wallpaperOrNull() ?: homeWallpaperOrNull()
-            }
+            if (edge?.from == SceneState.HOME) homeWallpaperOrNull() else wallpaperOrNull()
         } else {
             null
         }
@@ -1306,13 +1323,8 @@ object AodWorldLayer {
         wallpaperScale: Float,
     ): Boolean {
         if (width <= 0f || height <= 0f) return false
-        val lock = wallpaperOrNull()
-        val bmp = lock ?: homeWallpaperOrNull()
-        val src = when {
-            bmp == null -> "none"
-            bmp === lock -> "wall"
-            else -> "wall-home"
-        }
+        val bmp = wallpaperOrNull()
+        val src = if (bmp == null) "none" else "wall"
         if (bmp != null) {
             drawBackdrop(canvas, width, height, bmp, wallpaperScale, crossfade = false)
         } else {
@@ -1828,9 +1840,28 @@ object AodWorldLayer {
         return created
     }
 
+    // 来源切换时清掉样式判断和请求额度，下一次消费时再读缓存。
+    internal fun noteSourcesChanged() {
+        frameEdge = null
+        frameT = 0f
+        wallpaperSourceCache = null
+        styleIdCache = null
+        sceneKindCache = null
+        wallRequestSource = null
+        moduleStaticSource = false
+        wallRequestTries = 0
+        wallRequestAt = 0L
+        refreshImages = true
+        decodeMissLogged = false
+        logThrottled("world-sources-changed", "下次绘制重读静态图片与壁纸来源")
+    }
+
     /** 壁纸变更事件：清 id 让下次按需重解码（不主动解码，避免无消费时做功）。 */
     fun noteWallpaperChanged() {
+        noteSourcesChanged()
         wallpaperGeneration++
+        liveWallpaper = false
+        liveLockWallpaper = false
         wallpaper = null
         homeWallpaper = null
         wallpaperId = -1
@@ -1842,6 +1873,7 @@ object AodWorldLayer {
 
     /** 热重载/摘层：释放位图与渲染器，清账本。 */
     fun release() {
+        noteSourcesChanged()
         wallpaperGeneration++
         liveLockWallpaper = false
         renderer = null
@@ -1858,13 +1890,13 @@ object AodWorldLayer {
         stylePhotoOrigin = ""
         stylePhotoFails = 0
         stylePhotoRetryAt = 0L
-        stylePhotoLoading.set(false)
+        stylePhotoLoading.invalidate()
         releaseFramePhoto()
         framePhotoUri = ""
         framePhotoOrigin = ""
         framePhotoFails = 0
         framePhotoRetryAt = 0L
-        framePhotoLoading.set(false)
+        framePhotoLoading.invalidate()
         releaseSceneSky()
         sceneSkyLoading.set(false)
         sceneSkyMissLogged = false

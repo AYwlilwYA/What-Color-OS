@@ -28,7 +28,8 @@ class ReviewFixContractTest {
     fun worldLayerCarriesLockAndHomeWallpapers() {
         val s = src("hook/aod/AodWorldLayer.kt")
         assertTrue("桌面壁纸独立缓存", s.contains("homeWallpaper") && s.contains("homeWallpaperId"))
-        assertTrue("底图按边起点取态", s.contains("if (frameEdge?.from == SceneState.HOME)"))
+        assertTrue("底图按边起点取态", s.contains("val home = frameEdge?.from == SceneState.HOME") &&
+            s.contains("if (home) AodImageCache.images.home else AodImageCache.images.lock"))
         assertTrue("目标态壁纸按可见度叠", s.contains("private fun drawTargetWallpaper("))
         assertTrue("目标透明度取目标内容层", s.contains("crossfadeLayers.homeAlpha"))
         assertTrue("动态桌面不挡独立锁屏图", s.contains("(info == null || lockId > 0)"))

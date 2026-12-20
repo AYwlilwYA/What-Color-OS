@@ -2,6 +2,9 @@ package com.coloros16.liquidglass.ui.aod
 
 import android.content.SharedPreferences
 import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.config.EffectConfigStore
+import com.coloros16.liquidglass.engine.AodWallpaperImages
+import com.coloros16.liquidglass.engine.WallpaperProfile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -16,6 +19,39 @@ data class AodConfig(
 
 /** 配置列表的本地存储（只进模块 XML，不写框架侧）。 */
 class AodConfigStore(private val prefs: SharedPreferences) {
+
+    private fun key(id: String) = "aod.profile.$id"
+
+    internal fun current(): WallpaperProfile {
+        val s = EffectConfigStore.read(prefs)
+        return WallpaperProfile(
+            AodWallpaperImages.parse(prefs.getString(AodWallpaperImages.KEY, "").orEmpty()),
+            s.aodPhoto, s.aodFramePhoto, s.homeFollowLock,
+            prefs.getString(Prefs.KEY_AOD_WALLPAPER_SOURCE, Prefs.DEFAULT_AOD_WALLPAPER_SOURCE)
+                ?: Prefs.DEFAULT_AOD_WALLPAPER_SOURCE,
+        )
+    }
+
+    internal fun profile(id: String?): WallpaperProfile {
+        val raw = id?.let { prefs.getString(key(it), null) } ?: return current()
+        return runCatching {
+            val o = JSONObject(raw)
+            WallpaperProfile(AodWallpaperImages.parse(o.optString("images")), o.optString("photo"),
+                o.optString("frame"), o.optBoolean("follow", true),
+                o.optString("source", Prefs.DEFAULT_AOD_WALLPAPER_SOURCE))
+        }.getOrElse { current() }
+    }
+
+    internal fun seed(id: String, initial: WallpaperProfile) {
+        if (!prefs.contains(key(id))) remember(id, initial)
+    }
+
+    internal fun remember(id: String?, profile: WallpaperProfile) {
+        if (id.isNullOrBlank()) return
+        val raw = JSONObject().put("images", profile.images.text()).put("photo", profile.photo)
+            .put("frame", profile.frame).put("follow", profile.follow).put("source", profile.source)
+        prefs.edit().putString(key(id), raw.toString()).apply()
+    }
 
     fun list(): List<AodConfig> {
         val raw = prefs.getString(Prefs.KEY_ALIVE_AOD_CONFIGS, null) ?: return emptyList()
@@ -38,6 +74,7 @@ class AodConfigStore(private val prefs: SharedPreferences) {
     fun add(styleId: String, name: String, sketch: String = ""): AodConfig {
         val config = AodConfig(UUID.randomUUID().toString().substring(0, 8), name, styleId, sketch)
         save(list() + config)
+        remember(config.id, current())
         return config
     }
 
@@ -47,6 +84,7 @@ class AodConfigStore(private val prefs: SharedPreferences) {
 
     fun remove(id: String) {
         save(list().filterNot { it.id == id })
+        prefs.edit().remove(key(id)).apply()
     }
 
     fun find(id: String?): AodConfig? = id?.let { target -> list().firstOrNull { it.id == target } }

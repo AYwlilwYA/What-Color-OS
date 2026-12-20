@@ -2,9 +2,8 @@ package com.coloros16.liquidglass.ui.aod
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -15,6 +14,11 @@ import android.widget.Toast
 import com.coloros16.liquidglass.engine.AodSketch
 import com.coloros16.liquidglass.engine.AodSketch.Dot
 import com.coloros16.liquidglass.engine.AodSketch.Stroke
+import com.coloros16.liquidglass.engine.AodSketchInk
+import com.coloros16.liquidglass.engine.HandPaintGeometry
+import com.coloros16.liquidglass.engine.HandPaintSilk
+import com.coloros16.liquidglass.engine.HandPaintTimeline
+import com.coloros16.liquidglass.log.Lg
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import kotlin.math.roundToInt
@@ -23,13 +27,16 @@ internal class AodSketchPad(private val context: Context, value: String) {
     private val lines = AodSketch.decode(value).toMutableList()
     private val history = mutableListOf<List<Stroke>>()
     private val redo = mutableListOf<List<Stroke>>()
-    private var colorIndex = lines.lastOrNull()?.color ?: 1
-    private var widthIndex = lines.lastOrNull()?.width ?: 1
+    private val lastInk = lines.lastOrNull()?.takeIf { it.pattern != 0 }
+    private var patternIndex = lastInk?.pattern ?: 1
+    private var colorIndex = lastInk?.color ?: 4
+    private var widthIndex = lastInk?.width ?: 0
     private val canvas = Board(context)
     private lateinit var save: TextView
     private lateinit var undo: TextView
     private lateinit var forward: TextView
     private lateinit var clear: TextView
+    private lateinit var replay: TextView
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
 
     fun show(onSave: (String) -> Unit) {
@@ -56,27 +63,55 @@ internal class AodSketchPad(private val context: Context, value: String) {
         save = button(title, "保存") {
             if (lines.isNotEmpty()) {
                 onSave(AodSketch.encode(lines))
+                Lg.i("AodPreview", "handpaint saved strokes=${lines.size} pattern=$patternIndex")
                 dialog.dismiss()
             }
         }.apply { setTextColor(0xFF80F3D3.toInt()) }
         panel.addView(canvas, -1, -2)
-        val palette = row()
-        val labels = listOf("白色", "薄荷绿", "蓝色", "紫色", "粉色", "金色")
+        val palette = row().apply { gravity = Gravity.CENTER }
+        val labels = listOf("白色", "粉橙", "橙金", "金黄", "黄绿", "青蓝", "蓝紫", "紫灰", "银灰")
         fun showColor() {
             for (i in labels.indices) {
                 val dot = palette.getChildAt(i) as TextView
                 dot.isSelected = i == colorIndex
-                dot.text = if (dot.isSelected) "◉" else "●"
-                dot.textSize = if (dot.isSelected) 30f else 24f
+                val tint = AodSketchInk.palette[i]
+                val size = dp(if (dot.isSelected) 28 else 22)
+                val swatch = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(tint.base or 0xFF000000.toInt(), tint.light or 0xFF000000.toInt())).apply {
+                    shape = GradientDrawable.OVAL
+                    setSize(size, size)
+                    if (dot.isSelected) setStroke(dp(2), 0xFFFFFFFF.toInt())
+                }
+                dot.setCompoundDrawablesWithIntrinsicBounds(null, swatch, null, null)
             }
         }
         labels.forEachIndexed { i, label ->
-            button(palette, label) { colorIndex = i; showColor() }.apply {
+            button(palette, "") { colorIndex = i; showColor() }.apply {
                 contentDescription = label
-                setTextColor(AodSketch.colors[i])
+                textSize = 0f
             }
         }
         showColor()
+        val shapes = listOf("五瓣", "六芒", "三角", "镜像", "自由", "双环", "四叠", "三瓣", "旋花", "万花筒")
+        val choices = mutableListOf<TextView>()
+        fun showShape() {
+            choices.forEachIndexed { i, item ->
+                item.isSelected = i + 1 == patternIndex
+                item.setTextColor(if (item.isSelected) 0xFF80F3D3.toInt() else 0xFFC8CAD2.toInt())
+                item.background = if (item.isSelected) GradientDrawable().apply {
+                    setColor(0x243CE2AE)
+                    cornerRadius = dp(16).toFloat()
+                } else null
+            }
+        }
+        for (group in shapes.chunked(5)) {
+            val strip = row()
+            group.forEach { name ->
+                val pattern = choices.size + 1
+                choices.add(button(strip, name) { patternIndex = pattern; showShape() })
+            }
+        }
+        showShape()
         val actions = row()
         val widths = listOf("细笔", "中笔", "粗笔")
         button(actions, widths[widthIndex]) {
@@ -85,9 +120,11 @@ internal class AodSketchPad(private val context: Context, value: String) {
         }
         undo = button(actions, "撤销") { move(history, redo) }
         forward = button(actions, "重做") { move(redo, history) }
+        replay = button(actions, "回放") { canvas.replay() }
         clear = button(actions, "清空") {
             record()
             lines.clear()
+            canvas.reset()
             refresh()
         }
         refresh()
@@ -109,6 +146,7 @@ internal class AodSketchPad(private val context: Context, value: String) {
         dest.add(lines.toList())
         lines.clear()
         lines.addAll(source.removeAt(source.lastIndex))
+        canvas.reset()
         refresh()
     }
 
@@ -119,18 +157,19 @@ internal class AodSketchPad(private val context: Context, value: String) {
         }
         save.enable(lines.isNotEmpty())
         clear.enable(lines.isNotEmpty())
+        replay.enable(lines.isNotEmpty())
         undo.enable(history.isNotEmpty())
         forward.enable(redo.isNotEmpty())
         canvas.invalidate()
     }
 
     private inner class Board(context: Context) : View(context) {
-        private val brush = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val path = Path()
+        private var renderer: HandPaintRenderer? = null
+        private val play = HandPaintTimeline.Play()
+        private var base = emptyList<HandPaintSilk>()
+        private var pen: AodSketchInk.Pen? = null
+        private var drawn = 0
+        private val finished = mutableListOf<Pair<HandPaintSilk, Int>>()
         private var current: MutableList<Dot>? = null
         private var pointer = -1
         private var remaining = 0
@@ -151,22 +190,55 @@ internal class AodSketchPad(private val context: Context, value: String) {
             setMeasuredDimension(side, side)
         }
 
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            reset()
+        }
+
+        fun reset() {
+            play.reset()
+            renderer?.clearEditor()
+            base = AodSketch.silks(lines)
+            finished.clear()
+            drawn = 0
+            invalidate()
+        }
+
+        fun replay() {
+            reset()
+            HandPaintTimeline.start(play, 1, SystemClock.uptimeMillis(),
+                base.sumOf { it.points.size }, HandPaintGeometry.totalFrames(base))
+            Lg.i("AodPreview", "handpaint editor replay strokes=${base.size} dur=${play.durationMs}ms")
+        }
+
         override fun onDraw(canvas: Canvas) {
-            val saved = canvas.save()
-            canvas.scale(width.toFloat() / AodSketch.SIDE, height.toFloat() / AodSketch.SIDE)
-            fun drawLine(line: Stroke) {
-                val first = line.points.firstOrNull() ?: return
-                brush.color = AodSketch.colors[line.color]
-                brush.strokeWidth = AodSketch.widths[line.width].toFloat()
-                path.rewind()
-                path.moveTo(first.x.toFloat(), first.y.toFloat())
-                for (point in line.points) path.lineTo(point.x.toFloat(), point.y.toFloat())
-                if (line.points.size == 1) canvas.drawPoint(first.x.toFloat(), first.y.toFloat(), brush)
-                else canvas.drawPath(path, brush)
+            val r = renderer ?: HandPaintRenderer(HandPaintRenderer.sideFor(width, height)).also { renderer = it }
+            if (base.isNotEmpty()) {
+                val t = if (play.running) HandPaintTimeline.progressAt(play, SystemClock.uptimeMillis()) else 1f
+                r.advance(1, base, t)
+                if (t < 1f || r.pending() > 0) postInvalidateOnAnimation()
+                else {
+                    base = emptyList()
+                    play.reset()
+                }
             }
-            lines.forEach { drawLine(it) }
-            currentStroke?.let { drawLine(it) }
-            canvas.restoreToCount(saved)
+            for ((silk, from) in finished) r.appendStroke(silk, from)
+            finished.clear()
+            pen?.let { drawn = r.appendStroke(it.current(), drawn) }
+            r.present(canvas, 0f, 0f, width.toFloat(), 1f)
+        }
+
+        override fun onDetachedFromWindow() {
+            play.reset()
+            pen = null
+            current = null
+            currentStroke = null
+            pointer = -1
+            finished.clear()
+            base = emptyList()
+            renderer?.close()
+            renderer = null
+            super.onDetachedFromWindow()
         }
 
         private fun point(x: Float, y: Float) {
@@ -182,19 +254,23 @@ internal class AodSketchPad(private val context: Context, value: String) {
                 return
             }
             points.add(dot)
+            pen?.add(dot)
             remaining--
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             val action = event.actionMasked
             if (action == MotionEvent.ACTION_DOWN) {
+                if (play.running) reset()
                 parent.requestDisallowInterceptTouchEvent(true)
                 pointer = event.getPointerId(0)
                 remaining = if (lines.size >= AodSketch.MAX_STROKES) 0
                 else AodSketch.MAX_POINTS - lines.sumOf { it.points.size }
                 full = false
                 current = mutableListOf()
-                currentStroke = Stroke(colorIndex, widthIndex, checkNotNull(current))
+                currentStroke = Stroke(colorIndex, widthIndex, checkNotNull(current), patternIndex)
+                pen = AodSketchInk.Pen(patternIndex, colorIndex, widthIndex)
+                drawn = 0
             }
             val index = event.findPointerIndex(pointer)
             val finish = action == MotionEvent.ACTION_UP ||
@@ -208,7 +284,10 @@ internal class AodSketchPad(private val context: Context, value: String) {
                 if (finish) currentStroke?.takeIf { it.points.isNotEmpty() }?.let {
                     record()
                     lines.add(it)
+                    pen?.let { brush -> finished.add(brush.finish(lines.lastIndex, 3) to drawn) }
                 }
+                pen = null
+                if (!finish) reset()
                 current = null
                 currentStroke = null
                 pointer = -1

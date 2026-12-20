@@ -70,8 +70,11 @@ class EffectInputBackdropParityContractTest {
         assertTrue(
             "全景息屏按面直取锁屏壁纸",
             src.contains("val fullAod = aodGlassWallpaper() && staticState(layer) == SceneState.AOD") &&
-                src.contains("AodWorldLayer.wallpaperOrNull() ?: AodWorldLayer.homeWallpaperOrNull()"),
+                src.contains("AodWorldLayer.wallpaperOrNull()") &&
+                !src.contains("AodWorldLayer.homeWallpaperOrNull()"),
         )
+        val full = body(world(), "drawFullWallpaperBase")
+        assertTrue("全景底图不借用独立桌面图", full.contains("wallpaperOrNull()") && !full.contains("homeWallpaperOrNull()"))
         assertTrue("锁屏壁纸直取只在全景息屏分支", src.contains("if (fullAod) {"))
         assertFalse(
             "不得再用开关三元门控",

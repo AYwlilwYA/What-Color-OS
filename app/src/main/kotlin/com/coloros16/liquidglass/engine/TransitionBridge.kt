@@ -35,6 +35,8 @@ class TransitionBridge(
         segmented.sample(edge, t, segmentSample)
 
     private var lastAdvanceAtMs: Long = 0L
+    var lastStartDelayMs: Long = 0L
+        private set
 
     /** 无原生进度的边：起播内部时间轴，由调用方按帧 [advance]。 */
     fun startSelfTimed(
@@ -43,7 +45,8 @@ class TransitionBridge(
         nowMs: Long = nowMs(),
         startDelayMs: Long = 0L,
     ) {
-        clock.play(edge, durationMs, 0f, ClockSource.INTERNAL_TIMELINE, startDelayMs)
+        lastStartDelayMs = startDelayMs.coerceAtLeast(0L)
+        clock.play(edge, durationMs, 0f, ClockSource.INTERNAL_TIMELINE, lastStartDelayMs)
         lastAdvanceAtMs = nowMs
     }
 
@@ -86,12 +89,15 @@ class TransitionBridge(
         ) {
             return false
         }
-        if (stalled) {
+        // 首个系统采样也可能在半程，续播从该帧开始。
+        val sampled = state.source == ClockSource.SYSTEM_PUMP && state.t > 0f && state.t < 1f
+        if (stalled || (sameEdge && sampled)) {
+            lastStartDelayMs = 0L
             clock.play(edge, durationMs, state.t, ClockSource.INTERNAL_TIMELINE, 0L)
             lastAdvanceAtMs = nowMs()
             return true
         }
-        val interrupted = state.playing && state.edge != null && state.edge != edge
+        val interrupted = (state.playing || sampled) && state.edge != null && state.edge != edge
         startSelfTimed(edge, durationMs, nowMs(), TransitionStartDelay.forRestart(edge, interrupted))
         return true
     }

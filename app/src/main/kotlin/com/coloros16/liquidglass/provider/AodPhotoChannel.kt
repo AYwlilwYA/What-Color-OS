@@ -29,7 +29,7 @@ object AodPhotoChannel {
     const val SLOT_FRAME = "frame"
 
     private const val DIR = "aod-photo"
-    private const val MAX_EDGE = 1600
+    private const val MAX_EDGE = 2560
     private const val JPEG_QUALITY = 90
 
     private val STAMP_NAME = Regex("""\d{1,19}\.jpg""")
@@ -60,15 +60,31 @@ object AodPhotoChannel {
 
     fun fileFor(context: Context, slot: String): File = File(dir(context), "$slot.jpg")
 
+    private fun version(context: Context, slot: String, stamp: Long) =
+        File(dir(context), "$slot-$stamp.jpg")
+
+    // 新配置用不可变版本，历史 URI 仍能读取旧槽位。
+    fun versionFor(context: Context, path: String?): File? {
+        val slot = slotForPath(path) ?: return null
+        val stamp = path?.substringAfterLast('/')?.removeSuffix(".jpg")?.toLongOrNull() ?: return null
+        return version(context, slot, stamp).takeIf { it.isFile }
+    }
+
+    @Synchronized
+    private fun publish(context: Context, slot: String, tmp: File): String? {
+        var stamp = System.currentTimeMillis()
+        while (version(context, slot, stamp).exists()) stamp++
+        if (!tmp.renameTo(version(context, slot, stamp))) return null
+        return uriString(context.packageName, slot, stamp)
+    }
+
     // 后台写入分面壁纸，完成后用带版本号的只读地址通知系统进程。
     @Synchronized
     internal fun saveWallpaper(context: Context, slot: String, bitmap: Bitmap): String? {
         if (slotOf(slot) == null || slot == SLOT_STYLE || slot == SLOT_FRAME) return null
-        val file = fileFor(context, slot)
         val tmp = File(dir(context), "$slot.tmp")
         return runCatching {
             dir(context).mkdirs()
-            val stamp = maxOf(file.lastModified() + 1, System.currentTimeMillis())
             val edge = maxOf(bitmap.width, bitmap.height)
             val image = if (edge <= 2560) bitmap else Bitmap.createScaledBitmap(
                 bitmap, (bitmap.width * 2560L / edge).toInt().coerceAtLeast(1),
@@ -76,8 +92,7 @@ object AodPhotoChannel {
             )
             try {
                 FileOutputStream(tmp).use { check(image.compress(Bitmap.CompressFormat.JPEG, 95, it)) }
-                check(tmp.renameTo(file))
-                uriString(context.packageName, slot, stamp)
+                publish(context, slot, tmp)
             } finally {
                 if (image !== bitmap) image.recycle()
             }
@@ -88,6 +103,7 @@ object AodPhotoChannel {
      * 把用户选的照片采样压缩落盘，返回给 hook 读的 content URI；失败返回 null。
      * 先写临时文件再改名，避免 hook 读到半截文件。
      */
+    @Synchronized
     fun import(context: Context, slot: String, source: Uri): String? {
         val target = slotOf(slot) ?: return null
         val tmp = File(dir(context).apply { mkdirs() }, "$target.tmp")
@@ -119,13 +135,8 @@ object AodPhotoChannel {
                 tmp.delete()
                 return null
             }
-            val dest = fileFor(context, target)
-            if (!tmp.renameTo(dest)) {
-                tmp.delete()
-                return null
-            }
-            val uri = uriString(context.packageName, target, System.currentTimeMillis()) ?: return null
-            Lg.i(TAG, "aod-photo-import ok slot=$target bytes=${dest.length()} uri=$uri")
+            val uri = publish(context, target, tmp) ?: return null
+            Lg.i(TAG, "aod-photo-import ok slot=$target")
             uri
         } catch (t: Throwable) {
             tmp.delete()

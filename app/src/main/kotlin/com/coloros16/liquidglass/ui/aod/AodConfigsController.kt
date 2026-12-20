@@ -24,7 +24,7 @@ class AodConfigsController(
     private val readString: (String, String) -> String,
     private val writeString: (String, String) -> Unit,
     private val writeBoolean: (String, Boolean) -> Unit,
-    private val applySuperWallpaper: (String) -> Unit = {},
+    private val applyProfile: (String, String?, String) -> Unit,
 ) {
 
     private companion object {
@@ -133,12 +133,8 @@ class AodConfigsController(
     }
 
     private fun useConfig(config: AodConfig) {
-        if (config.styleId == AodStyleCatalog.ID_HANDPAINT) writeString(Prefs.KEY_ALIVE_AOD_SKETCH, config.sketch)
-        writeString(Prefs.KEY_ALIVE_AOD_STYLE_ID, config.styleId)
-        writeBoolean(Prefs.KEY_ALIVE_AOD_STYLE, true)
-        localPrefs.edit().putString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, config.id).apply()
+        applyProfile(config.styleId, config.id, config.sketch)
         render()
-        applySuperWallpaper(config.styleId)
         toast(context.getString(R.string.settings_aod_applied))
         Lg.i(TAG, "config use id=${config.id} style=${config.styleId}")
     }

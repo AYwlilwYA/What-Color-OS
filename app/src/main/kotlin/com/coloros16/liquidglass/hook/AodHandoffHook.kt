@@ -353,6 +353,11 @@ object AodHandoffHook {
             if (from == lastFrom && to == lastTo) cancelSystemEdge()
             return
         }
+        if (SceneStateMapper.lateWakeFrame(currentEdge, from, to, stateName, SystemClock.uptimeMillis() - edgeStartAt)) {
+            replayDrops.incrementAndGet()
+            logThrottled("aod-late-wake", "skip wake tail during unlock state=$stateName from=$from to=$to")
+            return
+        }
         if (from != null) lastFrom = from
         if (to != null) lastTo = to
         lastProgress = normalizeProgress(stepValueGetter?.invoke(step) as? Float ?: Float.NaN)

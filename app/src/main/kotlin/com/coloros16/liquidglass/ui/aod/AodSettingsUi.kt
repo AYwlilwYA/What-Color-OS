@@ -34,7 +34,6 @@ import com.coloros16.liquidglass.engine.effect.EffectResolver
 import com.coloros16.liquidglass.engine.effect.EffectSettings
 import com.coloros16.liquidglass.engine.effect.LockWallpaperPolicy
 import com.coloros16.liquidglass.log.Lg
-import com.coloros16.liquidglass.provider.AodPhotoChannel
 import kotlin.math.roundToInt
 
 /** 页面内一个可选项。 */
@@ -883,6 +882,7 @@ class AodSettingsController(
     private val context: Context,
     private val root: View,
     private val page: AodPage,
+    private val pickAodStyle: (String) -> Unit,
     private val readSettings: () -> EffectSettings,
     private val writeSettings: (EffectSettings) -> Unit,
     private val readBool: (String, Boolean) -> Boolean,
@@ -967,9 +967,6 @@ class AodSettingsController(
                 if (settings.aodPhoto.isNotEmpty()) {
                     plate.addView(actionRow(R.string.settings_aod_wallpaper_clear_photo) {
                         settings.aodPhoto = ""
-                        runCatching {
-                            AodPhotoChannel.fileFor(context, AodPhotoChannel.SLOT_STYLE).delete()
-                        }
                         persist()
                         Toast.makeText(
                             context,
@@ -1142,8 +1139,12 @@ class AodSettingsController(
             }
             is AodItem.Styles -> plate.addView(
                 styleGrid(item.titleRes, item.get(settings), item.showTitle) { id ->
-                    item.set(settings, id)
-                    persist()
+                    if (page.id == AodSettingsPages.PAGE_AOD_STYLE) {
+                        pickAodStyle(id)
+                    } else {
+                        item.set(settings, id)
+                        persist()
+                    }
                     Lg.i(TAG, "aod style -> $id")
                 },
             )

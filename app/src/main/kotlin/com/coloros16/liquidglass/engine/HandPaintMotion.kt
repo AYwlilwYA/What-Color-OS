@@ -23,6 +23,7 @@ data class HandPaintSilk(
     val points: List<HandPaintPoint>,
     /** 该丝线自身的帧数；全部丝线之和即厂商总帧数，用于按帧折算播放时长。 */
     val totalFrames: Int = 0,
+    val trails: List<List<HandPaintPoint>> = emptyList(),
 )
 
 /**

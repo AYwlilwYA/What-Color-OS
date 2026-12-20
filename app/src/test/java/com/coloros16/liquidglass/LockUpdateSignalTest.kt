@@ -59,7 +59,11 @@ class LockUpdateSignalTest {
         assertTrue(wake.contains("visible && surfaceReady"))
         assertTrue(wake.contains("startLoopOnThread()"))
         assertTrue(source.contains("handler.post(updateConfig)"))
-        assertTrue(source.contains("if (configDirty || now - lastRenderMs >= interval)"))
+        assertTrue(source.contains("if (configDirty || photoSources != null || now - lastRenderMs >= interval)"))
+        val park = source.substringAfter("if (photoSources != null && !photoMix.moving(now))")
+            .substringBefore("if (sceneActive && !driver.needsFrame()")
+        assertTrue(park.contains("loopRunning = false"))
+        assertTrue(park.contains("return"))
         assertFalse(source.contains("now - configAtMs"))
     }
 

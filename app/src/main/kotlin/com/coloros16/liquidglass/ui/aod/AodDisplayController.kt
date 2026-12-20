@@ -60,7 +60,8 @@ class AodDisplayController(
     private val readBoolean: (String, Boolean) -> Boolean,
     private val writeString: (String, String) -> Unit,
     private val writeBoolean: (String, Boolean) -> Unit,
-    private val applySuperWallpaper: (String) -> Unit = {},
+    private val bindingMissing: () -> Boolean,
+    private val applyProfile: (String, String?, String) -> Unit,
     private val close: () -> Unit,
     private val readSettings: () -> com.coloros16.liquidglass.engine.effect.EffectSettings,
     private val writeSettings: (com.coloros16.liquidglass.engine.effect.EffectSettings) -> Unit,
@@ -548,13 +549,17 @@ class AodDisplayController(
             effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.HOME_ICON_DURATION)
         preview.homeIconTravelPercent =
             effects.param(com.coloros16.liquidglass.engine.effect.EffectParams.HOME_ICON_TRAVEL)
+        val profile = draftWallpaper()
+        preview.wallpaperSourceOverride = profile.source
+        profile.bind(effects)
         loadFramePhoto(effects.aodFramePhoto)
         loadStylePhoto(effects.aodPhoto)
         header.text = context.getString(style.nameRes)
         bar.setActive(indexOf(current))
         rebuildDock()
         val dirty = draftId != appliedId || draftConfigId != appliedConfigId
-        val canApply = dirty || !appliedEnabled
+        val canApply = dirty || !appliedEnabled ||
+            (com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(draftId) != null && bindingMissing())
         apply.isEnabled = canApply
         apply.alpha = if (canApply) 1f else 0.45f
         cancel.isEnabled = true
@@ -563,15 +568,8 @@ class AodDisplayController(
     }
 
     private fun applyDraft() {
-        if (draftId == AodStyleCatalog.ID_HANDPAINT) writeString(Prefs.KEY_ALIVE_AOD_SKETCH, draftSketch)
-        writeString(Prefs.KEY_ALIVE_AOD_STYLE_ID, draftId)
-        writeBoolean(Prefs.KEY_ALIVE_AOD_STYLE, true)
         val configId = draftConfigId
-        if (configId == null) {
-            localPrefs.edit().remove(Prefs.KEY_ALIVE_AOD_CONFIG_ID).apply()
-        } else {
-            localPrefs.edit().putString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, configId).apply()
-        }
+        applyProfile(draftId, configId, draftSketch)
         appliedId = draftId
         appliedConfigId = configId
         appliedEnabled = true
@@ -579,7 +577,6 @@ class AodDisplayController(
         toast(context.getString(R.string.settings_aod_applied))
         Lg.i(TAG, "apply style=$draftId config=$configId")
         close()
-        applySuperWallpaper(draftId)
     }
 
     private fun cancelDraft() {
@@ -777,7 +774,8 @@ class AodDisplayController(
         hint.text = defaultHint
         apply.text = context.getString(R.string.settings_aod_apply)
         val dirty = draftId != appliedId || draftConfigId != appliedConfigId
-        val canApply = dirty || !appliedEnabled
+        val canApply = dirty || !appliedEnabled ||
+            (com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(draftId) != null && bindingMissing())
         apply.isEnabled = canApply
         apply.alpha = if (canApply) 1f else 0.45f
         bar.visibility = View.VISIBLE
@@ -1010,6 +1008,7 @@ class AodDisplayController(
             context = context,
             root = panel,
             page = page,
+            pickAodStyle = { pickTemplate(styleOf(it)) },
             readSettings = readSettings,
             writeSettings = writeSettings,
             readBool = readBoolean,
@@ -1106,15 +1105,29 @@ class AodDisplayController(
         }.apply { name = "aod-frame-photo"; isDaemon = true }.start()
     }
 
+    internal fun onImageApplied(record: AodConfig) {
+        draftId = record.styleId
+        draftConfigId = record.id
+        draftSketch = record.sketch
+        refresh()
+        refreshSettingsPanel()
+    }
+
+    internal fun targetConfig(): String? = draftConfigId
+    internal fun targetStyle(): String = draftId
+
+    private fun draftWallpaper() =
+        if (draftConfigId == appliedConfigId) store.current() else store.profile(draftConfigId)
+
     private fun imageSources(): AodWallpaperImages {
-        val raw = localPrefs.getString(AodWallpaperImages.KEY, "").orEmpty()
-        return AodWallpaperImages.parse(raw).resolve(readSettings().aodPhoto)
+        return draftWallpaper().resolved()
     }
 
     private fun loadWallpaper() {
         if (wallpaperLoaded) return
         wallpaperLoaded = true
         val images = imageSources()
+        if (loadedImages != null && loadedImages != images) preview.setWallpapers(null, null, images)
         loadedImages = images
         val request = ++imageRequest
         Thread {
@@ -1129,6 +1142,10 @@ class AodDisplayController(
                 if (images.empty && !set.sources.empty) {
                     loadedImages = set.sources
                     writeString(AodWallpaperImages.KEY, set.sources.text())
+                    store.remember(appliedConfigId, store.current())
+                    if (draftConfigId != appliedConfigId) {
+                        store.remember(draftConfigId, draftWallpaper().copy(images = set.sources))
+                    }
                 }
                 Lg.i(TAG, "wallpaper loaded lockId=${set.lockId} homeId=${set.homeId} " +
                     "lock=${set.lock?.width}x${set.lock?.height} home=${set.home?.width}x${set.home?.height} " +

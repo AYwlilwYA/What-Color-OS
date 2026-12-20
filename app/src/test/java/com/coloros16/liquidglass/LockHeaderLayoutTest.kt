@@ -91,7 +91,12 @@ class LockHeaderLayoutTest {
 
     @Test fun unlockAbortsOnCancellationDetachOrTimeoutAndRejectsStaleCallbacks() {
         val code = java.io.File("src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt").readText()
-        assertTrue(code.contains("if (current != TransitionEdge.LOCK_TO_HOME) unlockHandoff?.finish(\"edge-change\")"))
+        val release = code.substringAfter("private fun releaseOverlayForEdge(").substringBefore("private fun releaseOverlayAfterClear(")
+        val switch = release.substringAfter("StageOverlayReleasePolicy.Action.NOW ->").substringBefore("StageOverlayReleasePolicy.Action.AFTER_GRACE")
+        assertTrue(switch.contains("unlockHandoff?.finish(\"edge-change\")"))
+        assertFalse(release.substringBefore("StageOverlayReleasePolicy.Action.NOW ->").contains("unlockHandoff?.finish"))
+        assertFalse(release.substringAfter("StageOverlayReleasePolicy.Action.AFTER_GRACE").contains("unlockHandoff?.finish"))
+        assertTrue(release.contains("StageOverlayReleasePolicy.Action.AFTER_GRACE -> releaseOverlayAfterClear()"))
         assertTrue(code.contains("it.overlay === host }?.finish(\"overlay-detach\")"))
         assertTrue(code.contains("postDelayed(handoff, OVERLAY_CLEAR_GRACE_MS)"))
         assertTrue(code.contains("override fun run() = finish(\"timeout\")"))

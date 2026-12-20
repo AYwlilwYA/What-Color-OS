@@ -76,6 +76,12 @@ object SceneStateMapper {
         edge?.to == SceneState.AOD && isAmbiguousStart(from) &&
             fromTransitionStateName(to) == SceneState.AOD && elapsed in 0..1500L
 
+    // 解锁已经开始时，上一段唤醒的进度不能撤掉解锁窗口。
+    fun lateWakeFrame(active: TransitionEdge?, from: String?, to: String?, state: String?, elapsed: Long): Boolean =
+        active == TransitionEdge.LOCK_TO_HOME && elapsed in 0..SystemSceneMotion.LOCK_TO_HOME_MS &&
+            (state == "RUNNING" || state == TransitionInstanceGuard.FINISHED) &&
+            fromTransitionStateName(from) == SceneState.AOD && fromTransitionStateName(to) == SceneState.LOCK
+
     // 同步的锁屏回调不能重新启动正在播放的直接转场。
     fun suppressDuplicate(edge: TransitionEdge?, signal: TransitionEdge, elapsed: Long): Boolean {
         if (elapsed !in 0..1500L) return false

@@ -50,7 +50,7 @@ class AodPhotoProvider : ContentProvider() {
         val slot = AodPhotoChannel.slotForPath(uri.path) ?: return null
         if (mode != "r") return null
         val ctx = context ?: return null
-        val file = AodPhotoChannel.fileFor(ctx, slot)
+        val file = AodPhotoChannel.versionFor(ctx, uri.path) ?: AodPhotoChannel.fileFor(ctx, slot)
         if (!file.isFile || file.length() <= 0L) {
             Lg.w(TAG, "aod-photo-open missing slot=$slot")
             return null

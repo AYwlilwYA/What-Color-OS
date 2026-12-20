@@ -23,6 +23,7 @@ import com.coloros16.liquidglass.engine.SeamProfilePolicy
 import com.coloros16.liquidglass.engine.ScreenMetrics
 import com.coloros16.liquidglass.engine.StyleCapabilities
 import com.coloros16.liquidglass.engine.TransitionBridge
+import com.coloros16.liquidglass.engine.DirectUnlockPolicy
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.TransitionEvaluator
 import com.coloros16.liquidglass.engine.TransitionInstanceGuard
@@ -135,6 +136,9 @@ object AodHandoffHook {
     /** 最近一次由确定来源（完整转场 / 锁屏边沿）记录的真实态；起点名不具判定力时兜底。 */
     @Volatile private var lastRealScene: SceneState? = null
     @Volatile private var edgeStartAt = 0L
+    private val directUnlock = DirectUnlockPolicy()
+
+    fun directUnlockActive(): Boolean = directUnlock.active(SystemClock.uptimeMillis())
 
     fun ownsKeyguardSignal(signal: TransitionEdge): Boolean =
         !instanceGuard.isDone() && SceneStateMapper.suppressDuplicate(
@@ -266,6 +270,7 @@ object AodHandoffHook {
         emitMounted = false
         bridge = null
         currentEdge = null
+        directUnlock.reset()
         lastRealScene = null
         fromGetter = null
         toGetter = null
@@ -353,17 +358,23 @@ object AodHandoffHook {
             if (from == lastFrom && to == lastTo) cancelSystemEdge()
             return
         }
-        if (SceneStateMapper.lateWakeFrame(currentEdge, from, to, stateName, SystemClock.uptimeMillis() - edgeStartAt)) {
+        val progress = normalizeProgress(stepValueGetter?.invoke(step) as? Float ?: Float.NaN)
+        val now = SystemClock.uptimeMillis()
+        if (!v2Active() && directUnlock.staleWake(from, to, stateName, progress, now)) {
+            replayDrops.incrementAndGet()
+            logThrottled("aod-direct-wake-drop", "state=$stateName t=$progress edge=$currentEdge")
+            return
+        }
+        if (SceneStateMapper.lateWakeFrame(currentEdge, from, to, stateName, now - edgeStartAt)) {
             replayDrops.incrementAndGet()
             logThrottled("aod-late-wake", "skip wake tail during unlock state=$stateName from=$from to=$to")
             return
         }
         if (from != null) lastFrom = from
         if (to != null) lastTo = to
-        lastProgress = normalizeProgress(stepValueGetter?.invoke(step) as? Float ?: Float.NaN)
+        lastProgress = progress
         lastState = stateName
         val previousEdge = currentEdge
-        val now = SystemClock.uptimeMillis()
         val edge = if (SceneStateMapper.retainOrigin(previousEdge, lastFrom, lastTo, now - edgeStartAt)) {
             previousEdge
         } else resolveEdge()
@@ -668,6 +679,7 @@ object AodHandoffHook {
         instanceGuard.onState(TransitionInstanceGuard.CANCELED)
         selfTimeSerial.incrementAndGet()
         val edge = currentEdge ?: return
+        if (edge == TransitionEdge.LOCK_TO_HOME) directUnlock.reset()
         currentEdge = null
         lastState = TransitionInstanceGuard.CANCELED
         lastProgress = Float.NaN
@@ -691,11 +703,14 @@ object AodHandoffHook {
 
     /** 供确定来源（锁屏边沿等）记录当前真实态。 */
     fun noteScene(state: SceneState) {
+        if (state == SceneState.HOME) directUnlock.note(TransitionEdge.LOCK_TO_HOME, SystemClock.uptimeMillis())
+        else directUnlock.reset()
         lastRealScene = state
     }
 
     /** 边变化通知舞台武装帧回调；舞台异常不影响进度记账（fail-open）。 */
     private fun notifyStageEdge(edge: TransitionEdge?) {
+        directUnlock.note(edge, SystemClock.uptimeMillis())
         SeedlingSceneGate.onAodEdge(edge)
         try {
             if (com.coloros16.liquidglass.hook.aod.v2.TransitionSignalBus.dispatch(edge, "handoff")) return

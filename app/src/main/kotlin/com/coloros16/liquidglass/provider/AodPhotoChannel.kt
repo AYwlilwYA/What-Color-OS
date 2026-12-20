@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import com.coloros16.liquidglass.engine.PresetBackdrop
 import com.coloros16.liquidglass.engine.AodWallpaperImages
 import com.coloros16.liquidglass.log.Lg
 import java.io.File
@@ -36,7 +37,7 @@ object AodPhotoChannel {
 
     /** 槽位白名单（写入与 provider 出图共用，杜绝任意路径）。 */
     fun slotOf(raw: String?): String? = when (raw) {
-        SLOT_STYLE, SLOT_FRAME, AodWallpaperImages.LOCK, AodWallpaperImages.HOME,
+        PresetBackdrop.SLOT, SLOT_STYLE, SLOT_FRAME, AodWallpaperImages.LOCK, AodWallpaperImages.HOME,
         AodWallpaperImages.INITIAL_LOCK, AodWallpaperImages.INITIAL_HOME -> raw
         else -> null
     }
@@ -46,6 +47,10 @@ object AodPhotoChannel {
         val parts = path?.trim('/')?.split('/') ?: return null
         if (parts.size != 2) return null
         if (!STAMP_NAME.matches(parts[1])) return null
+        if (parts[0] == PresetBackdrop.SLOT) {
+            val id = parts[1].removeSuffix(".jpg").toIntOrNull() ?: return null
+            if (PresetBackdrop.asset(id) == null) return null
+        }
         return slotOf(parts[0])
     }
 

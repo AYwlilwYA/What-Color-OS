@@ -922,6 +922,8 @@ class AodPreviewView @JvmOverloads constructor(
     private var sketchValue = ""
     private var sketchSilks: List<com.coloros16.liquidglass.engine.HandPaintSilk>? = null
 
+    internal val greetingPainter = AodGreetingPainter()
+
     fun setSketch(value: String) {
         if (value == sketchValue) return
         sketchValue = value
@@ -1923,7 +1925,7 @@ class AodPreviewView @JvmOverloads constructor(
             val greetingOff = stateOffset(ElementLayout.TEXT, SceneState.AOD)
             val greetingY = h * 0.5f - (if (full) h * 0.20f else h * 0.16f) +
                 greetingDrift * h + greetingOff.dy * h
-            canvas.drawText("晚安，好梦", w / 2f + greetingOff.dx * w, greetingY, text)
+            greetingPainter.draw(canvas, text, w, w / 2f + greetingOff.dx * w, greetingY)
         }
 
         val base = if (full) h * 0.198f else h * 0.142f

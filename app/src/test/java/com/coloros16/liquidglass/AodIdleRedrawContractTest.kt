@@ -51,7 +51,7 @@ class AodIdleRedrawContractTest {
     fun releaseOnlyInvalidatesWhenSomethingWasCleared() {
         // 窗口按函数边界截断：release 与 onDraw 之间还夹着别的绑定函数，
         // 它们的 invalidate 不属于 release 的账（bind 类自己已做变化判定）。
-        val fn = layerFn("fun release(", "override fun onDraw(").substringBefore("fun bindNotifSafeTop(")
+        val fn = layerFn("fun release(", "fun bindSelfClock(")
         assertTrue("重复撤离不该续帧", Regex("if \\(had\\) invalidate\\(\\)").containsMatchIn(fn))
         val bare = fn.lines().count { it.trim() == "invalidate()" }
         assertTrue("release 不允许无条件 invalidate，实际 $bare 条", bare == 0)

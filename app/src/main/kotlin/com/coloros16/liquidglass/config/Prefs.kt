@@ -32,6 +32,7 @@ object Prefs {
     /** 模块总开关，默认关闭（false = 模块完全不生效） */
     const val KEY_MASTER = "master_enabled"
     const val KEY_RIGHT_BACK_SIDEBAR = "right_back_sidebar_enabled"
+    const val KEY_RIGHT_BACK_SIDEBAR_HOLD_MS = "right_back_sidebar_hold_ms"
     const val SYSTEM_UI_FEATURES_URI = "content://com.coloros16.liquidglass.sfbridge/ui-features"
     const val KEY_IOS_NOTIFICATION_CENTER = "ios_notification_center_enabled"
     const val DEFAULT_IOS_NOTIFICATION_CENTER = false
@@ -619,6 +620,7 @@ object Prefs {
 
     /** 当前息屏样式 id（AodStyleCatalog 稳定 id）；按 [KEY_ALIVE_AOD_STYLE] 门控生效。 */
     const val KEY_ALIVE_AOD_STYLE_ID = "alive_aod_style_id"
+    const val KEY_ALIVE_AOD_GREETING = "alive_aod_greeting"
     const val KEY_ALIVE_AOD_SKETCH = "alive_aod_sketch"
     /** 息屏样式 id 默认值（启航）。 */
     const val DEFAULT_ALIVE_AOD_STYLE_ID = "aod.sail"

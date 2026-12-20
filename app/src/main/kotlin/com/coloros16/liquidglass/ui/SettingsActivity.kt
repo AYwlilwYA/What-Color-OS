@@ -2527,6 +2527,13 @@ class SettingsActivity : AppCompatActivity() {
             writePrefBoolean(Prefs.KEY_RIGHT_BACK_SIDEBAR, checked)
         }
         refreshBooleanSwitch(toggle, listener, Prefs.KEY_RIGHT_BACK_SIDEBAR, false)
+        val timing = com.coloros16.liquidglass.engine.RightBackHold
+        bindIntSeekBarStep(
+            view.findViewById(R.id.seekSidebarHold),
+            view.findViewById(R.id.tvSidebarHoldValue),
+            Prefs.KEY_RIGHT_BACK_SIDEBAR_HOLD_MS, timing.HOLD_MS.toInt(),
+            max = timing.STEPS, step = timing.STEP_MS, offset = timing.MIN_MS,
+        ) { getString(R.string.settings_sidebar_hold_ms, it) }
     }
 
     /** 总开关。 */
@@ -5459,11 +5466,18 @@ class SettingsActivity : AppCompatActivity() {
         val recent = store.list().lastOrNull { it.styleId == style }
         fun apply(sketch: String) {
             val record = recent?.takeIf { it.sketch == sketch }
-                ?: store.add(style, getString(AodStyleCatalog.find(style).nameRes), sketch)
+                ?: store.add(style, getString(AodStyleCatalog.find(style).nameRes), sketch, template = true)
             applyWallpaperProfile(style, record.id, record.sketch)
             (currentPage()?.tag as? AodSettingsController)?.let { it.bind() }
         }
-        if (style == AodStyleCatalog.ID_HANDPAINT) {
+        if (style == AodStyleCatalog.ID_TEXT) {
+            com.coloros16.liquidglass.ui.aod.editAodGreeting(this, recent?.greeting.orEmpty()) { value ->
+                val record = recent ?: store.add(style, getString(AodStyleCatalog.find(style).nameRes))
+                store.setGreeting(record.id, value)
+                applyWallpaperProfile(style, record.id, "")
+                (currentPage()?.tag as? AodSettingsController)?.bind()
+            }
+        } else if (style == AodStyleCatalog.ID_HANDPAINT) {
             com.coloros16.liquidglass.ui.aod.AodSketchPad(this, recent?.sketch.orEmpty()).show(::apply)
         } else apply("")
     }
@@ -5488,7 +5502,7 @@ class SettingsActivity : AppCompatActivity() {
         val store = AodConfigStore(xmlPrefs)
         val active = xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
         val profile = if (config == active) store.current() else store.profile(config)
-        publishWallpaperProfile(style, config, sketch, profile)
+        publishWallpaperProfile(style, config, sketch, store.forStyle(style, profile))
     }
 
     private fun publishWallpaperProfile(
@@ -5505,12 +5519,16 @@ class SettingsActivity : AppCompatActivity() {
         profile.bind(settings)
         settings.aodStyleId = style
         val kind = Scene3DKind.fromStyle(style)
+        val greeting = if (style == AodStyleCatalog.ID_TEXT) {
+            com.coloros16.liquidglass.engine.AodGreeting.display(store.find(config)?.greeting.orEmpty())
+        } else ""
         val snapshot = profile.images.text()
         val text = settings.toText()
         fun publish(prefs: SharedPreferences, local: Boolean) {
             val edit = prefs.edit()
                 .putString(Prefs.KEY_EFFECT_CONFIG, text)
                 .putString(Prefs.KEY_ALIVE_AOD_STYLE_ID, style)
+                .putString(Prefs.KEY_ALIVE_AOD_GREETING, greeting)
                 .putBoolean(Prefs.KEY_ALIVE_AOD_STYLE, true)
                 .putString(Prefs.KEY_WALLPAPER_3D_SCENE, kind?.id.orEmpty())
                 .putString(WallpaperRoute.KEY, route)
@@ -5534,7 +5552,7 @@ class SettingsActivity : AppCompatActivity() {
         val store = AodConfigStore(xmlPrefs)
         val active = xmlPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
         val base = if (config == active) store.current() else store.profile(config)
-        val profile = base.withImage(state, image)
+        val profile = store.forStyle(style, base).withImage(state, image)
         val record = if (Scene3DKind.fromStyle(style) != null) {
             store.add(AodStyleCatalog.ID_FULLSCREEN, getString(R.string.aod_style_fullscreen))
         } else store.find(config) ?: store.add(style, getString(AodStyleCatalog.find(style).nameRes))
@@ -6545,7 +6563,8 @@ class SettingsActivity : AppCompatActivity() {
             if (key == Prefs.KEY_IOS_NOTIFICATION_CENTER || key == Prefs.KEY_NOTIF_CLOCK_SCALE ||
                 key == AodWallpaperImages.KEY || key == Prefs.KEY_ALIVE_AOD_STYLE ||
                 key == Prefs.KEY_ALIVE_AOD_SKETCH || key == Prefs.KEY_ALIVE_AOD_STYLE_ID ||
-                key == Prefs.KEY_RIGHT_BACK_SIDEBAR || key == Prefs.KEY_MASTER) {
+                key == Prefs.KEY_RIGHT_BACK_SIDEBAR || key == Prefs.KEY_RIGHT_BACK_SIDEBAR_HOLD_MS ||
+                key == Prefs.KEY_MASTER) {
                 runCatching {
                     contentResolver.notifyChange(android.net.Uri.parse(Prefs.SYSTEM_UI_FEATURES_URI), null, 0)
                 }.onFailure { Lg.w(TAG, "ui-feature notify failed", it) }

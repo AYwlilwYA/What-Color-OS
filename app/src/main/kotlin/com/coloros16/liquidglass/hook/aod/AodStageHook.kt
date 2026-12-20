@@ -33,6 +33,7 @@ import com.coloros16.liquidglass.engine.AodSpinGate
 import com.coloros16.liquidglass.engine.AodStageAnchors
 import com.coloros16.liquidglass.engine.AodStaticSource
 import com.coloros16.liquidglass.engine.AodStaticSurfacePolicy
+import com.coloros16.liquidglass.engine.AodNotificationVisibility
 import com.coloros16.liquidglass.engine.WallpaperRoute
 import com.coloros16.liquidglass.engine.BouncerVeilPolicy
 import com.coloros16.liquidglass.engine.EdgeResumePolicy
@@ -66,6 +67,7 @@ import com.coloros16.liquidglass.engine.StageOverlayReleasePolicy
 import com.coloros16.liquidglass.engine.StageRenderSnapshot
 import com.coloros16.liquidglass.engine.StageSnapshotEvaluator
 import com.coloros16.liquidglass.engine.SystemSceneMotion
+import com.coloros16.liquidglass.engine.DirectUnlockPolicy
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.WallpaperZoomSettle
 import com.coloros16.liquidglass.engine.TransitionParams
@@ -101,6 +103,7 @@ import com.coloros16.liquidglass.ui.aod.AiunitMattingSource
 import com.coloros16.liquidglass.ui.aod.AodSceneCatalog
 import com.coloros16.liquidglass.ui.aod.AodSceneSpec
 import com.coloros16.liquidglass.ui.aod.AodStyleCatalog
+import com.coloros16.liquidglass.ui.aod.AodForm
 import com.coloros16.liquidglass.ui.aod.ClockGlyphPainter
 import com.coloros16.liquidglass.ui.aod.ClockTypefaces
 import com.coloros16.liquidglass.log.Lg
@@ -267,7 +270,7 @@ object AodStageHook {
 
     @Volatile private var displayCache: DisplayEntry? = null
 
-    private data class StyleEntry(val styleId: String, val readAtMs: Long)
+    private data class StyleEntry(val styleId: String, val readAtMs: Long, val partial: Boolean)
 
     @Volatile private var styleCache: StyleEntry? = null
 
@@ -705,7 +708,6 @@ object AodStageHook {
         releaseContentLayers(layer)
         ContentLayerApply.forget(layer.parent as? View)
         ContentLayerApply.forget(findLockRoot(layer))
-        ContentLayerApply.forget(findLockNotifications(layer))
         (layer.parent as? ViewGroup)?.let {
             ClockAnchorApply.forget(aodClockTarget(it))
             ClockAnchorApply.forget(findLockClock(it))
@@ -1472,7 +1474,9 @@ object AodStageHook {
         if (overlay != null && mounted[overlay] === layer) {
             if (overlayEdge == edge) {
                 // 一律走尾淡：息屏→桌面也不能按息屏进度提前淡，桌面窗口合成前淡完会露黑底
-                val fade = StageOverlayFadePolicy.alpha(edge, params.t, sceneLayers.homeAlpha)
+                val fade = if (layer.unlockPaint == DirectUnlockPolicy.Paint.NORMAL) {
+                    StageOverlayFadePolicy.alpha(edge, params.t, sceneLayers.homeAlpha)
+                } else 0f
                 layer.veilOverHome = edge == TransitionEdge.AOD_TO_HOME
                 if (overlay.alpha != 1f) overlay.alpha = 1f
                 layer.bindContentAlpha(fade)
@@ -1722,12 +1726,12 @@ object AodStageHook {
             sceneLayers.wallpaperScale,
         )
         releaseContentLayers(layer, keepClocks = true)
+        syncLockNotifications(layer, findNotificationTarget(layer), null, 1f)
         if (state == SceneState.AOD && hostSurface(layer) != SceneState.AOD &&
             !AodContentClearance.panoramic(layer) && !bouncerVisible && displayDozing()
         ) {
             hiddenLockPose.set(0f, 1f, 0f, 0f)
             ContentLayerApply.apply(findLockRoot(layer), SceneState.LOCK, hiddenLockPose)
-            ContentLayerApply.apply(findLockNotifications(layer), SceneState.LOCK, hiddenLockPose)
         }
         applyStaticClock(layer, state)
         // 小组件与时钟同属静止期内容：只在边内挂、边末就撤，等于设置里那堆开关白配
@@ -2046,14 +2050,14 @@ object AodStageHook {
         val stage = layer.parent as? View
         val aodContainer = if (surfaceOf(layer) == EditSurface.AOD) stage else null
         val lockContainer = findLockRoot(layer)
-        val lockNotifs = findLockNotifications(layer)
-        ContentLayerApply.apply(aodContainer, SceneState.AOD, contentPoses.aod)
-        ContentLayerApply.apply(lockContainer, SceneState.LOCK, contentPoses.lock)
-        if (edge != null && AodStaticSurfacePolicy.edgeHitsAod(edge) && AodContentClearance.panoramic(layer)) {
-            ContentLayerApply.restore(lockNotifs, SceneState.LOCK)
+        val lockNotifs = findNotificationTarget(layer)
+        if (aodContainer != null && AodNotificationGate.containsStack(aodContainer, lockNotifs)) {
+            ContentLayerApply.restore(aodContainer, SceneState.AOD)
         } else {
-            ContentLayerApply.apply(lockNotifs, SceneState.LOCK, contentPoses.lock)
+            ContentLayerApply.apply(aodContainer, SceneState.AOD, contentPoses.aod)
         }
+        ContentLayerApply.apply(lockContainer, SceneState.LOCK, contentPoses.lock)
+        syncLockNotifications(layer, lockNotifs, edge, contentPoses.lock.alpha)
         if (contentPoses.home.identity.not() && !homeLogged) {
             homeLogged = true
             Lg.i(TAG, "stage-content-home: 桌面容器在 Launcher 进程，本进程不写")
@@ -2065,8 +2069,8 @@ object AodStageHook {
         val stage = layer.parent as? View
         ContentLayerApply.restore(stage, SceneState.AOD)
         ContentLayerApply.restore(findLockRoot(layer), SceneState.LOCK)
-        ContentLayerApply.restore(findLockNotifications(layer), SceneState.LOCK)
         if (!keepClocks) {
+            AodNotificationGate.release(layer)
             restoreClocks(layer)
             DesktopClockAnchorBridge.releaseHandoff("teardown")
         }
@@ -2085,7 +2089,38 @@ object AodStageHook {
         ClockAnchorApply.restore(findLockClock(stage), SceneState.LOCK)
     }
 
-    /** 锁屏通知列表容器：与 keyguard_root_view 同级，息屏期一起隐去避免盖在启航球上。 */
+    // 优先在列表外层调节可见性，保留系统对列表及通知行的动画控制。
+    private fun findNotificationTarget(layer: AodTransitionLayer): View? {
+        val shared = id("shared_notification_container")
+        if (shared != 0) layer.rootView.findViewById<View>(shared)?.let { return it }
+        return findLockNotifications(layer)
+    }
+
+    private fun syncLockNotifications(
+        layer: AodTransitionLayer, target: View?, edge: TransitionEdge?, lockAlpha: Float,
+    ) {
+        if (target == null || (edge == null && layer.surface != SceneState.AOD) ||
+            (edge != null && !AodStaticSurfacePolicy.edgeHitsAod(edge))
+        ) {
+            AodNotificationGate.release(layer)
+            return
+        }
+        val style = styleId()
+        val partial = styleCache?.partial == true
+        val panoramic = !partial && AodContentClearance.panoramic(layer)
+        val factor = AodNotificationVisibility.factor(
+            layer.surface, edge, partial, panoramic, bouncerVisible, lockAlpha,
+        )
+        if (AodNotificationGate.apply(layer, target, factor)) {
+            logThrottled(
+                "stage-notif-gate",
+                "style=$style edge=$edge state=${layer.surface} partial=$partial panoramic=$panoramic " +
+                    "target=${target.javaClass.simpleName} factor=$factor",
+            )
+        }
+    }
+
+    // 通知安全线使用真实列表的内边距。
     private fun findLockNotifications(layer: AodTransitionLayer): View? {
         val root = layer.rootView as? ViewGroup ?: return null
         val scrollerId = id("notification_stack_scroller")
@@ -3183,25 +3218,32 @@ object AodStageHook {
         logThrottled("stage-content-$reason", "stage-content reason=$reason layers=${layers.size}")
     }
 
+    @Volatile internal var greetingText = com.coloros16.liquidglass.engine.AodGreeting.DEFAULT
+        private set
+
     private fun styleId(): String {
         val now = SystemClock.uptimeMillis()
         val cached = styleCache
         if (cached != null && KeyedTtlCache.fresh(cached.readAtMs, now, EFFECT_TTL_MS)) return cached.styleId
         val a = api ?: return cached?.styleId ?: Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
+        var partial = cached?.partial ?: false
         val next = try {
             val prefs = Prefs.read(a)
             val on = prefs.getBoolean(Prefs.KEY_ALIVE_AOD_STYLE, false)
+            greetingText = prefs.getString(Prefs.KEY_ALIVE_AOD_GREETING, "").orEmpty()
+                .ifBlank { com.coloros16.liquidglass.engine.AodGreeting.DEFAULT }
             val sketch = prefs.getString(Prefs.KEY_ALIVE_AOD_SKETCH, "").orEmpty()
             if (com.coloros16.liquidglass.engine.AodSketch.applied != sketch) {
                 com.coloros16.liquidglass.engine.AodSketch.applied = sketch
             }
             val id = prefs.getString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)
+            partial = on && !id.isNullOrEmpty() && AodStyleCatalog.find(id).form == AodForm.PARTIAL
             if (on && !id.isNullOrEmpty()) id else Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
         } catch (t: Throwable) {
             logThrottled("stage-style-read", "样式键读失败 ${t.javaClass.simpleName}")
             cached?.styleId ?: Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
         }
-        styleCache = StyleEntry(next, now)
+        styleCache = StyleEntry(next, now, partial)
         return next
     }
 
@@ -4689,6 +4731,9 @@ object AodStageHook {
             logThrottled("stage-aod-exit-ov-noctx", "取不到 SystemUI context edge=$edge")
             return false
         }
+        val source = mounted.values.firstOrNull {
+            it.surface == SceneState.AOD && it.isAttachedToWindow && it.isShown && it.alpha > 0.002f
+        }
         if (!mountOverlayStage(edge, ctx, SceneState.AOD)) {
             logThrottled("stage-aod-exit-ov-nomount", "独立窗口上没挂成层 edge=$edge")
             return false
@@ -4696,6 +4741,10 @@ object AodStageHook {
         val host = overlayHost
         val layer = host?.let { mounted[it] }
         val stage = layer?.let { layerStage[it] }
+        if (edge == TransitionEdge.AOD_TO_HOME && layer != null) {
+            layer.unlockPaint = DirectUnlockPolicy.paint(true, source != null, source?.visibleClock == true)
+            Lg.i(TAG, "stage-direct-home paint=${layer.unlockPaint}")
+        }
         if (host != null && layer != null && stage != null) {
             // 唤醒边只有几百毫秒：post 排队会整条边错过，pre-draw 里直接挂
             runCatching { mountLayerNow(layer, host, stage) }
@@ -4723,9 +4772,16 @@ object AodStageHook {
         val overlay = overlayHost ?: return false
         val target = mounted[overlay] ?: return false
         val spec = worldSpec()
-        val carried = spec?.moon == true && sources.any { (_, source) ->
+        val direct = AodHandoffHook.directUnlockActive()
+        val carried = !direct && spec?.moon == true && sources.any { (_, source) ->
             source.isAttachedToWindow && target.takeMoonFrame(source, spec)
         }
+        val visible = sources.filter { (_, source) ->
+            source.isAttachedToWindow && source.isShown && source.alpha > 0.002f
+        }
+        target.unlockPaint = DirectUnlockPolicy.paint(
+            direct || carried, visible.isNotEmpty(), visible.any { it.second.visibleClock },
+        )
         if (sources.any { it.second.selfClockBound && it.second.isAttachedToWindow }) {
             // 冻结旧舞台最后一帧及其压钟守卫，等覆盖窗口能画钟再撤。
             val handoff = UnlockClockHandoff(overlay, target, sources)
@@ -4735,7 +4791,11 @@ object AodStageHook {
         } else {
             for ((host, layer) in sources) if (mounted[host] === layer) onDetach(host)
         }
-        Lg.i(TAG, "stage-overlay-migrate edge=$edge hosts=${sources.size} hold=${unlockHandoff != null} camera=$carried")
+        Lg.i(
+            TAG,
+            "stage-overlay-migrate edge=$edge hosts=${sources.size} hold=${unlockHandoff != null} " +
+                "camera=$carried direct=$direct visible=${visible.size} paint=${target.unlockPaint}",
+        )
         return true
     }
 

@@ -118,7 +118,8 @@ class AodConfigsController(
         val name = nextName(configs)
         val styleId = readString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)
         val sketch = if (styleId == AodStyleCatalog.ID_HANDPAINT) readString(Prefs.KEY_ALIVE_AOD_SKETCH, "") else ""
-        store.add(styleId, name, sketch)
+        val greeting = if (styleId == AodStyleCatalog.ID_TEXT) readString(Prefs.KEY_ALIVE_AOD_GREETING, "") else ""
+        store.add(styleId, name, sketch, greeting)
         render()
         toast(context.getString(R.string.settings_aod_config_created))
         Lg.i(TAG, "config create name=$name style=$styleId")

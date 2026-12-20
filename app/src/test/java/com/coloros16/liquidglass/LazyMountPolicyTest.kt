@@ -207,6 +207,8 @@ class LazyMountPolicyTest {
         assertTrue("持握要记住服务的那条边", branch.contains("holdAodSurface(layer, exitEdge!!)"))
 
         val fn = funBody(hook, "mountOverlayStageForAodExit")
+        assertTrue("直达桌面时独立窗不再补画壁纸", fn.contains("DirectUnlockPolicy.paint(true, source != null"))
+        assertTrue("先限制补画再挂层", fn.indexOf("layer.unlockPaint") < fn.indexOf("mountLayerNow("))
         assertTrue("同一条边只接管一次", fn.contains("if (aodExitOverlayEdge == edge) return false"))
         assertTrue("挂的是独立窗口（息屏系边按息屏面放行）", fn.contains("mountOverlayStage(edge, ctx, SceneState.AOD)"))
         assertTrue("没挂成层不许打接管成功日志", fn.contains("stage-aod-exit-ov-nomount"))

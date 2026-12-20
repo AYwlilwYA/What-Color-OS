@@ -50,7 +50,10 @@ class AodPhotoProvider : ContentProvider() {
         val slot = AodPhotoChannel.slotForPath(uri.path) ?: return null
         if (mode != "r") return null
         val ctx = context ?: return null
-        val file = AodPhotoChannel.versionFor(ctx, uri.path) ?: AodPhotoChannel.fileFor(ctx, slot)
+        val file = if (slot == com.coloros16.liquidglass.engine.PresetBackdrop.SLOT) {
+            val id = uri.lastPathSegment?.removeSuffix(".jpg")?.toIntOrNull() ?: return null
+            PresetWallpaperFile.read(ctx, id) ?: return null
+        } else AodPhotoChannel.versionFor(ctx, uri.path) ?: AodPhotoChannel.fileFor(ctx, slot)
         if (!file.isFile || file.length() <= 0L) {
             Lg.w(TAG, "aod-photo-open missing slot=$slot")
             return null

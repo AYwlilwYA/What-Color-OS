@@ -32,6 +32,41 @@ class RightBackHoldTest {
         assertEquals(RightBackHold.GRID_STEPS, RightBackHold.gridStep(5000))
     }
 
+    @Test fun bothEdgesUseAllSelectableDelaysForEachPull() {
+        assertEquals(37, RightBackHold.STEPS)
+        for (ms in 150..2000 step 50) both { x ->
+            val dueAt = 100L + ms
+            assertEquals(dueAt, move(100, x(90), 800f, true, ms))
+            val first = cycle
+            assertFalse(ready(dueAt - 1, first))
+            assertTrue(displayed(dueAt, first))
+            assertEquals(none, move(dueAt + 10, x(34), 800f, true, ms))
+            val second = dueAt + 50 + ms
+            assertEquals(second, move(dueAt + 50, x(90), 800f, true, ms))
+            assertFalse(ready(second, first))
+            assertFalse(ready(second - 1, cycle))
+            assertTrue(displayed(second, cycle))
+            assertTrue(release(x(90), true))
+        }
+    }
+
+    @Test fun hotChangeTakesEffectWhenRearmedWithoutMovingCurrentDeadline() = both { x ->
+        assertEquals(2000L, move(0, x(95), 400f, true, 2000))
+        assertEquals(2000L, move(50, x(96), 410f, true, 150))
+        assertEquals(none, move(80, x(39), 410f, true, 150))
+        assertEquals(250L, move(100, x(90), 410f, true, 150))
+        assertFalse(displayed(249, cycle))
+        assertTrue(displayed(250, cycle))
+    }
+
+    @Test fun malformedTimesAreBoundedAndAlignedWithSlider() {
+        assertEquals(150, RightBackHold.normalize(Int.MIN_VALUE))
+        assertEquals(150, RightBackHold.normalize(149))
+        assertEquals(450, RightBackHold.normalize(499))
+        assertEquals(500, RightBackHold.normalize(500))
+        assertEquals(2000, RightBackHold.normalize(Int.MAX_VALUE))
+    }
+
     @Test fun shallowPullAndWrongDirectionStayNative() = both { x ->
         for (distance in listOf(-5, 0, 12, 35, 44))
             assertEquals(none, move(10, x(distance), 700f, true))

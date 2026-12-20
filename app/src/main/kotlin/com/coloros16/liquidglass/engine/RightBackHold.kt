@@ -4,6 +4,14 @@ package com.coloros16.liquidglass.engine
 internal class RightBackHold(val left: Boolean, private val edgeX: Float, private val density: Float) {
     companion object {
         const val HOLD_MS = 500L
+        const val MIN_MS = 150
+        const val MAX_MS = 2000
+        const val STEP_MS = 50
+        const val STEPS = (MAX_MS - MIN_MS) / STEP_MS
+
+        fun normalize(ms: Int): Int =
+            MIN_MS + (ms.coerceIn(MIN_MS, MAX_MS) - MIN_MS) / STEP_MS * STEP_MS
+
         const val GRID_STEPS = 6
 
         fun gridStep(elapsed: Long): Int = (elapsed.coerceIn(0L, 90L) * GRID_STEPS / 90L).toInt()
@@ -32,7 +40,7 @@ internal class RightBackHold(val left: Boolean, private val edgeX: Float, privat
 
     private fun retreat(d: Float) = d < 28f || deepest - d >= 32f
 
-    fun move(now: Long, px: Float, py: Float, arrow: Boolean): Long {
+    fun move(now: Long, px: Float, py: Float, arrow: Boolean, holdMs: Int = HOLD_MS.toInt()): Long {
         if (ended) return NONE
         val d = distance(px)
         if (!d.isFinite() || !py.isFinite() || density <= 0f) {
@@ -58,7 +66,7 @@ internal class RightBackHold(val left: Boolean, private val edgeX: Float, privat
             deepest = d
             mustPull = false
             cycle = ++nextId
-            due = now + HOLD_MS
+            due = now + normalize(holdMs)
         }
         return due
     }

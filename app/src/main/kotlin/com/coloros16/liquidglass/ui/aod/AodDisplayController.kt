@@ -121,6 +121,7 @@ class AodDisplayController(
     private var appliedId = Prefs.DEFAULT_ALIVE_AOD_STYLE_ID
     private var draftConfigId: String? = null
     private var draftSketch = ""
+    private var pendingGreeting: String? = null
     private var appliedConfigId: String? = null
     private var appliedEnabled = false
     private var wallpaperLoaded = false
@@ -243,6 +244,7 @@ class AodDisplayController(
         appliedEnabled = readBoolean(Prefs.KEY_ALIVE_AOD_STYLE, Prefs.DEFAULT_ALIVE_AOD_STYLE)
 
         preview.setSketch(draftSketch)
+        preview.greetingPainter.set(currentGreeting())
         preview.style = styleOf(draftId)
         bar.listener = this
         bar.setActive(0)
@@ -290,7 +292,7 @@ class AodDisplayController(
         val newConfigId = localPrefs.getString(Prefs.KEY_ALIVE_AOD_CONFIG_ID, null)
         val newApplied = store.find(newConfigId)?.styleId
             ?: styleOf(readString(Prefs.KEY_ALIVE_AOD_STYLE_ID, Prefs.DEFAULT_ALIVE_AOD_STYLE_ID)).id
-        val wasClean = draftId == appliedId && draftConfigId == appliedConfigId
+        val wasClean = draftId == appliedId && draftConfigId == appliedConfigId && pendingGreeting == null
         appliedId = newApplied
         appliedConfigId = newConfigId
         if (wasClean) {
@@ -491,6 +493,7 @@ class AodDisplayController(
         refreshWallpapersIfChanged()
         val style = styleOf(draftId)
         preview.setSketch(draftSketch)
+        preview.greetingPainter.set(currentGreeting())
         preview.style = style
         preview.useSystemWallpaper = readBoolean(
             Prefs.KEY_ALIVE_AOD_WALLPAPER,
@@ -557,9 +560,8 @@ class AodDisplayController(
         header.text = context.getString(style.nameRes)
         bar.setActive(indexOf(current))
         rebuildDock()
-        val dirty = draftId != appliedId || draftConfigId != appliedConfigId
-        val canApply = dirty || !appliedEnabled ||
-            (com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(draftId) != null && bindingMissing())
+        val dirty = draftId != appliedId || draftConfigId != appliedConfigId || pendingGreeting != null
+        val canApply = dirty || !appliedEnabled || missingWallpaper()
         apply.isEnabled = canApply
         apply.alpha = if (canApply) 1f else 0.45f
         cancel.isEnabled = true
@@ -569,6 +571,8 @@ class AodDisplayController(
 
     private fun applyDraft() {
         val configId = draftConfigId
+        pendingGreeting?.let { if (configId != null) store.setGreeting(configId, it) }
+        pendingGreeting = null
         applyProfile(draftId, configId, draftSketch)
         appliedId = draftId
         appliedConfigId = configId
@@ -580,6 +584,7 @@ class AodDisplayController(
     }
 
     private fun cancelDraft() {
+        pendingGreeting = null
         draftId = appliedId
         draftConfigId = appliedConfigId
         draftSketch = appliedSketch()
@@ -603,11 +608,12 @@ class AodDisplayController(
     }
 
     private fun pickConfig(config: AodConfig) {
+        pendingGreeting = null
         draftId = config.styleId
         draftConfigId = config.id
         draftSketch = config.sketch
         updateUi()
-        if (draftId == AodStyleCatalog.ID_HANDPAINT || draftId == AodStyleCatalog.ID_GALAXY ||
+        if (draftId == AodStyleCatalog.ID_TEXT || draftId == AodStyleCatalog.ID_HANDPAINT || draftId == AodStyleCatalog.ID_GALAXY ||
             com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(draftId) != null) onTap(SceneState.AOD.ordinal)
         Lg.i(TAG, "pick config=${config.id} style=$draftId")
     }
@@ -630,7 +636,32 @@ class AodDisplayController(
         }
     }
 
+    private fun currentGreeting(): String {
+        if (draftId != AodStyleCatalog.ID_TEXT) return ""
+        return pendingGreeting ?: store.find(draftConfigId)?.greeting
+            ?: readString(Prefs.KEY_ALIVE_AOD_GREETING, "")
+    }
+
+    private fun editGreeting(newTemplate: Boolean) {
+        val style = styleOf(AodStyleCatalog.ID_TEXT)
+        val initial = if (newTemplate) "" else currentGreeting()
+        editAodGreeting(context, initial) { value ->
+            if (newTemplate || draftConfigId == null) {
+                pickConfig(store.add(style.id, nextConfigName(style), greeting = value))
+            } else {
+                pendingGreeting = value.takeUnless { it == store.find(draftConfigId)?.greeting }
+                updateUi()
+                preview.invalidate()
+            }
+            Lg.i(TAG, "greeting edited length=${value.length}")
+        }
+    }
+
     private fun pickTemplate(style: AodStyle) {
+        if (style.id == AodStyleCatalog.ID_TEXT) {
+            editGreeting(newTemplate = true)
+            return
+        }
         if (style.id == AodStyleCatalog.ID_HANDPAINT) {
             editSketch("")
             return
@@ -642,7 +673,7 @@ class AodDisplayController(
             }
         }
         val name = nextConfigName(style)
-        val config = store.add(style.id, name)
+        val config = store.add(style.id, name, template = true)
         pickConfig(config)
         Lg.i(TAG, "pick template=${style.id} new config=${config.id} name=$name")
     }
@@ -773,9 +804,8 @@ class AodDisplayController(
         header.text = context.getString(styleOf(draftId).nameRes)
         hint.text = defaultHint
         apply.text = context.getString(R.string.settings_aod_apply)
-        val dirty = draftId != appliedId || draftConfigId != appliedConfigId
-        val canApply = dirty || !appliedEnabled ||
-            (com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(draftId) != null && bindingMissing())
+        val dirty = draftId != appliedId || draftConfigId != appliedConfigId || pendingGreeting != null
+        val canApply = dirty || !appliedEnabled || missingWallpaper()
         apply.isEnabled = canApply
         apply.alpha = if (canApply) 1f else 0.45f
         bar.visibility = View.VISIBLE
@@ -850,7 +880,8 @@ class AodDisplayController(
      */
     private fun rebuildDock() {
         val showSketch = current == SceneState.AOD && draftId == AodStyleCatalog.ID_HANDPAINT
-        val key = "$current|$elementEdit|$showSketch"
+        val showText = current == SceneState.AOD && draftId == AodStyleCatalog.ID_TEXT
+        val key = "$current|$elementEdit|$showSketch|$showText"
         if (!::dockBar.isInitialized || dockKey == key) return
         dockKey = key
         dockBar.removeAllViews()
@@ -906,10 +937,18 @@ class AodDisplayController(
             Lg.i(TAG, "dock rebuilt state=$current mode=elements chips=${elementSpecs.size}")
             return
         }
-        val pages = AodSettingsPages.categoriesOf(current) + if (showSketch) listOf("sketch") else emptyList()
+        val pages = AodSettingsPages.categoriesOf(current) + when {
+            showSketch -> listOf("sketch")
+            showText -> listOf("greeting")
+            else -> emptyList()
+        }
         for (pageId in pages) {
             val pad = pageId == "sketch"
-            val label = if (pad) "画板" else context.getString(AodSettingsPages.categoryLabel(pageId))
+            val label = when (pageId) {
+                "sketch" -> "画板"
+                "greeting" -> context.getString(R.string.aod_greeting_edit)
+                else -> context.getString(AodSettingsPages.categoryLabel(pageId))
+            }
             val item = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
@@ -917,12 +956,22 @@ class AodDisplayController(
                 setBackgroundResource(R.drawable.bg_aod_dock_press)
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { if (pad) editSketch(draftSketch) else openCategory(pageId) }
+                setOnClickListener {
+                    when (pageId) {
+                        "sketch" -> editSketch(draftSketch)
+                        "greeting" -> editGreeting(newTemplate = false)
+                        else -> openCategory(pageId)
+                    }
+                }
             }
             item.addView(
                 android.widget.ImageView(context).apply {
                     setBackgroundResource(R.drawable.bg_aod_dock)
-                    setImageResource(if (pad) R.drawable.ic_row_image else AodSettingsPages.categoryIcon(pageId))
+                    setImageResource(when {
+                        pad -> R.drawable.ic_row_image
+                        pageId == "greeting" -> R.drawable.ic_aod_greeting
+                        else -> AodSettingsPages.categoryIcon(pageId)
+                    })
                     setColorFilter(0xF2FFFFFF.toInt())
                     setPadding(dpi(10f), dpi(10f), dpi(10f), dpi(10f))
                     contentDescription = label
@@ -1116,8 +1165,15 @@ class AodDisplayController(
     internal fun targetConfig(): String? = draftConfigId
     internal fun targetStyle(): String = draftId
 
-    private fun draftWallpaper() =
-        if (draftConfigId == appliedConfigId) store.current() else store.profile(draftConfigId)
+    private fun draftWallpaper() = store.forStyle(
+        draftId, if (draftConfigId == appliedConfigId) store.current() else store.profile(draftConfigId),
+    )
+
+    private fun missingWallpaper(): Boolean {
+        if (com.coloros16.liquidglass.engine.Scene3DKind.fromStyle(draftId) != null) return bindingMissing()
+        if (com.coloros16.liquidglass.engine.PresetBackdrop.of(draftId) == null) return false
+        return draftWallpaper().resolved() != store.current().resolved() || bindingMissing()
+    }
 
     private fun imageSources(): AodWallpaperImages {
         return draftWallpaper().resolved()

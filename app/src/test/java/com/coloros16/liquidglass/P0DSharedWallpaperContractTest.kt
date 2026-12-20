@@ -24,8 +24,13 @@ class P0DSharedWallpaperContractTest {
         "src/main/kotlin/com/coloros16/liquidglass/hook/aod/AodStageHook.kt",
     ).readText()
 
-    private fun body(source: String, marker: String, endMarker: String): String =
-        source.substring(source.indexOf(marker), source.indexOf(endMarker))
+    private fun body(source: String, marker: String, endMarker: String): String {
+        val from = source.indexOf(marker)
+        require(from >= 0) { marker }
+        val until = source.indexOf(endMarker, from + marker.length)
+        require(until > from) { endMarker }
+        return source.substring(from, until)
+    }
 
     private val intercept = body(hook, "api.hook(draw)", "Lg.i(TAG, \"mounted:")
     private val applyStatic = body(stage, "private fun applyStatic(", "private fun prewarmOverlayStage(")

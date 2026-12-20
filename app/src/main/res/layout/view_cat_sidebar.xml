@@ -42,6 +42,39 @@
                     android:text="@string/settings_right_back_sidebar_desc"
                     android:textAppearance="?attr/textAppearanceBodySmall"
                     android:textColor="?android:attr/textColorSecondary" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:labelFor="@+id/seekSidebarHold"
+                        android:text="@string/settings_sidebar_hold"
+                        android:textColor="@color/lg_ink_100"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:id="@+id/tvSidebarHoldValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:textColor="@color/lg_blued_ink"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <SeekBar
+                    android:id="@id/seekSidebarHold"
+                    android:layout_width="match_parent"
+                    android:layout_height="48dp"
+                    android:progressDrawable="@drawable/lg_seek_track"
+                    android:splitTrack="false"
+                    android:thumb="@drawable/lg_seek_thumb" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
     </LinearLayout>

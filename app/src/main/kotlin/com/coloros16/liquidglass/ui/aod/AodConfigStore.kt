@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.config.EffectConfigStore
 import com.coloros16.liquidglass.engine.AodWallpaperImages
+import com.coloros16.liquidglass.engine.PresetBackdrop
 import com.coloros16.liquidglass.engine.WallpaperProfile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,6 +16,7 @@ data class AodConfig(
     val name: String,
     val styleId: String,
     val sketch: String = "",
+    val greeting: String = "",
 )
 
 /** 配置列表的本地存储（只进模块 XML，不写框架侧）。 */
@@ -63,7 +65,7 @@ class AodConfigStore(private val prefs: SharedPreferences) {
                     val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
                     val name = item.optString("name").takeIf { it.isNotBlank() } ?: continue
                     val styleId = item.optString("style").takeIf { AodStyleCatalog.find(it).id == it } ?: continue
-                    add(AodConfig(id, name, styleId, item.optString("sketch", "")))
+                    add(AodConfig(id, name, styleId, item.optString("sketch", ""), item.optString("greeting", "")))
                 }
             }
         } catch (t: Throwable) {
@@ -71,11 +73,18 @@ class AodConfigStore(private val prefs: SharedPreferences) {
         }
     }
 
-    fun add(styleId: String, name: String, sketch: String = ""): AodConfig {
-        val config = AodConfig(UUID.randomUUID().toString().substring(0, 8), name, styleId, sketch)
+    internal fun forStyle(style: String, base: WallpaperProfile, fresh: Boolean = false) =
+        PresetBackdrop.resolve(style, base, com.coloros16.liquidglass.BuildConfig.APPLICATION_ID + ".aodphoto", fresh)
+
+    fun add(styleId: String, name: String, sketch: String = "", greeting: String = "", template: Boolean = false): AodConfig {
+        val config = AodConfig(UUID.randomUUID().toString().substring(0, 8), name, styleId, sketch, greeting)
         save(list() + config)
-        remember(config.id, current())
+        remember(config.id, forStyle(styleId, current(), template))
         return config
+    }
+
+    fun setGreeting(id: String, value: String) {
+        save(list().map { if (it.id == id && it.styleId == AodStyleCatalog.ID_TEXT) it.copy(greeting = value) else it })
     }
 
     fun rename(id: String, name: String) {
@@ -97,7 +106,8 @@ class AodConfigStore(private val prefs: SharedPreferences) {
                     .put("id", config.id)
                     .put("name", config.name)
                     .put("style", config.styleId)
-                    .put("sketch", config.sketch),
+                    .put("sketch", config.sketch)
+                    .put("greeting", config.greeting),
             )
         }
         prefs.edit().putString(Prefs.KEY_ALIVE_AOD_CONFIGS, array.toString()).apply()

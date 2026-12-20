@@ -109,7 +109,7 @@ class BouncerUnlockGapContractTest {
         assertTrue("绑定时接收问候旗标", bind.contains("greeting: Boolean = false"))
         assertTrue("同参判重含问候", bind.contains("this.greeting != greeting"))
         val draw = body(layer, "drawGreeting")
-        assertTrue("真机绘制问候语", draw.contains("GREETING_TEXT"))
+        assertTrue("真机绘制问候语", draw.contains("AodStageHook.greetingText") && draw.contains("greetingPainter.draw("))
         assertTrue("问候语只在息屏面", draw.contains("if (face != SceneState.AOD) return"))
         assertTrue("落画日志可取证", draw.contains("greeting-draw"))
     }

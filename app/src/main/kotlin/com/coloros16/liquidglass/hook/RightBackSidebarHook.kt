@@ -31,6 +31,7 @@ internal object RightBackSidebarHook {
     private var api: XposedInterface? = null
     private var loader: ClassLoader? = null
     @Volatile private var active = false
+    @Volatile private var holdMs = RightBackHold.HOLD_MS.toInt()
     private var session: Session? = null
     @Volatile private var waiting: PendingArrow? = null
     private var downTime = -1L
@@ -56,9 +57,19 @@ internal object RightBackSidebarHook {
     fun refreshSettings() = onMain {
         val bridge = api ?: return@onMain
         val classes = loader ?: return@onMain
-        if (!enabled(bridge)) {
+        val prefs = enabledPrefs(bridge)
+        if (prefs == null) {
             unmount()
-        } else if (!active) {
+            return@onMain
+        }
+        val next = RightBackHold.normalize(Prefs.readIntCompat(
+            prefs, Prefs.KEY_RIGHT_BACK_SIDEBAR_HOLD_MS, RightBackHold.HOLD_MS.toInt(),
+        ))
+        if (!active || holdMs != next) {
+            holdMs = next
+            Lg.i(TAG, "holdMs=$next")
+        }
+        if (!active) {
             try {
                 mount(bridge, classes)
                 active = true
@@ -76,10 +87,13 @@ internal object RightBackSidebarHook {
         loader = null
     }
 
-    private fun enabled(bridge: XposedInterface) = runCatching {
-        val prefs = Prefs.read(bridge)
-        prefs.getBoolean(Prefs.KEY_MASTER, false) && prefs.getBoolean(Prefs.KEY_RIGHT_BACK_SIDEBAR, false)
-    }.getOrDefault(false)
+    private fun enabledPrefs(bridge: XposedInterface) = runCatching {
+        Prefs.read(bridge).takeIf {
+            it.getBoolean(Prefs.KEY_MASTER, false) && it.getBoolean(Prefs.KEY_RIGHT_BACK_SIDEBAR, false)
+        }
+    }.getOrNull()
+
+    private fun enabled(bridge: XposedInterface) = enabledPrefs(bridge) != null
 
     private fun onMain(block: () -> Unit) {
         if (Looper.myLooper() == main.looper) block() else main.post { block() }
@@ -452,7 +466,7 @@ internal object RightBackSidebarHook {
         }
         val old = s.hold.due
         val pulled = host.pulled(owner, left)
-        val due = s.hold.move(SystemClock.uptimeMillis(), x, y, arrow = pulled)
+        val due = s.hold.move(SystemClock.uptimeMillis(), x, y, arrow = pulled, holdMs = holdMs)
         if (due == RightBackHold.NONE) {
             if (old != RightBackHold.NONE) {
                 main.removeCallbacks(s.timer)

@@ -54,6 +54,7 @@ import com.coloros16.liquidglass.engine.RevealDimPolicy
 import com.coloros16.liquidglass.engine.SceneState
 import com.coloros16.liquidglass.engine.SkyBranchPolicy
 import com.coloros16.liquidglass.engine.SystemSceneMotion
+import com.coloros16.liquidglass.engine.DirectUnlockPolicy
 import com.coloros16.liquidglass.engine.TransitionEdge
 import com.coloros16.liquidglass.engine.TransitionParams
 import com.coloros16.liquidglass.engine.WorldDrawPolicy
@@ -185,6 +186,7 @@ class AodTransitionLayer(context: Context) : View(context) {
     private var greetingLoggedAt = 0L
     private var greetingOffsetCache: Triple<String, Long, com.coloros16.liquidglass.engine.edit.ElementOffset>? = null
     private var greetingOffsetAt = 0L
+    private val greetingPainter = com.coloros16.liquidglass.ui.aod.AodGreetingPainter()
     private val greetingPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var infoBattery = true
     private var infoNotificationIcon = true
@@ -461,6 +463,14 @@ class AodTransitionLayer(context: Context) : View(context) {
 
     /** 自绘钟是否在场：系统锁屏钟的压制守卫按它判断，撤钟当帧就要放行。 */
     val selfClockBound: Boolean get() = selfClock != null
+    val visibleClock: Boolean get() = (selfClock?.alpha ?: 0f) > 0.002f
+
+    internal var unlockPaint = DirectUnlockPolicy.Paint.NORMAL
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
 
     /** 当前绑定的自绘钟：上下文瞬时不可用时原样沿用，避免钟整颗消失。 */
     val boundSelfClock: SelfDrawnClock? get() = selfClock
@@ -779,12 +789,14 @@ class AodTransitionLayer(context: Context) : View(context) {
         val offset = greetingElementOffset(now)
         val cx = w / 2f + offset.dx * w
         val cy = h * 0.34f + drift * h + offset.dy * h
-        canvas.drawText(GREETING_TEXT, cx, cy, greetingPaint)
+        val message = AodStageHook.greetingText
+        greetingPainter.set(message)
+        greetingPainter.draw(canvas, greetingPaint, w, cx, cy)
         if (now - greetingLoggedAt < FRAME_REVEAL_LOG_MS) return
         greetingLoggedAt = now
         Lg.i(
             TAG,
-            "greeting-draw text=$GREETING_TEXT cx=${"%.0f".format(cx)} cy=${"%.0f".format(cy)} " +
+            "greeting-draw length=${message.length} cx=${"%.0f".format(cx)} cy=${"%.0f".format(cy)} " +
                 "dy=${"%.4f".format(drift)} ox=${"%.4f".format(offset.dx)} " +
                 "oy=${"%.4f".format(offset.dy)} api=${worldApi != null} " +
                 "size=${"%.1f".format(greetingPaint.textSize)} face=$face",
@@ -999,6 +1011,15 @@ class AodTransitionLayer(context: Context) : View(context) {
             return
         }
         if (curtainCovered) return
+        // 直达桌面的独立窗只交接已显示的时钟，不再铺底。
+        when (unlockPaint) {
+            DirectUnlockPolicy.Paint.HIDDEN -> return
+            DirectUnlockPolicy.Paint.CLOCK_ONLY -> {
+                drawSelfClock(canvas, w, h)
+                return
+            }
+            DirectUnlockPolicy.Paint.NORMAL -> Unit
+        }
         if (!WorldDrawPolicy.allowPaint(active, surface)) {
             // 锁屏/桌面面静止期整层透明：效果贴图与整屏压暗同样会盖住系统内容。
             // 自绘时钟不在门内——它替换的就是系统时钟，静止期必须继续出像素。
@@ -1618,7 +1639,6 @@ class AodTransitionLayer(context: Context) : View(context) {
         const val FRAME_REVEAL_LOG_MS = 2000L
         const val MASK_VEIL_LOG_MS = 400L
         const val PAD_PX = 0f
-        const val GREETING_TEXT = "晚安，好梦"
         val FALLBACK_GREETING_COLOR = 0xFFA9D3C2.toInt()
         /** 解锁界面背景压暗：35% 黑，键盘区可读又不至于把壁纸压死。 */
         const val BOUNCER_VEIL_COLOR = 0x59000000

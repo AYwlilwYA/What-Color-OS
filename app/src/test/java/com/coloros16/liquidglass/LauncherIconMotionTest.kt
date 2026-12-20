@@ -4,12 +4,56 @@ import com.coloros16.liquidglass.engine.LauncherIconMotion
 import com.coloros16.liquidglass.engine.LauncherIconMotion.Body
 import com.coloros16.liquidglass.engine.LauncherIconMotion.Gravity
 import com.coloros16.liquidglass.engine.LauncherIconMotion.Shake
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LauncherIconMotionTest {
+    @Test fun rebindCanUseActualPageSpacingBeforeLauncherPublishesScrollOffsets() {
+        val span = LauncherIconMotion.PageSpan()
+        val laidOut = listOf(68, 1204, 2340)
+        assertTrue(span.locate(1704, 3, { 0 }, { laidOut[it] }))
+        assertTrue(span.fromLayout)
+        assertEquals(1, span.left)
+        assertEquals(2, span.right)
+        assertEquals(1136, span.lo)
+        assertEquals(2272, span.hi)
+        assertFalse(span.locate(1136, 3, { 0 }, { laidOut[it] }))
+        assertFalse(span.locate(600, 3, { 0 }, { null }))
+        assertFalse(span.locate(100, 1, { 0 }, { laidOut[it] }))
+    }
+
+    @Test fun preferRealAnchorsAndRestoreAtBoundariesEvenWithReversedPageOrder() {
+        val span = LauncherIconMotion.PageSpan()
+        val real = listOf(2076, 1038, 0)
+        fun resolve(x: Int) = span.locate(x, real.size, { real[it] }, { error("不应读取布局") })
+        assertTrue(resolve(400))
+        assertFalse(span.fromLayout)
+        assertEquals(2, span.left)
+        assertEquals(1, span.right)
+        assertEquals(0, span.lo)
+        assertEquals(1038, span.hi)
+        for (x in listOf(-30, 0, 1038, 2076, 2222)) assertFalse(resolve(x))
+    }
+
+    @Test fun launcherBindsAfterModelLoadAndReleasesResourcesOnExit() {
+        val code = File("src/main/kotlin/com/coloros16/liquidglass/hook/LauncherIconMotionHook.kt").readText()
+        assertFalse(code.contains("workspace.declaredMethods"))
+        assertTrue(code.contains("""bind(activity, "finishBindingItems", "util.IntSet")"""))
+        assertTrue(code.contains("""bind(activity, "onResume")"""))
+        assertTrue(code.contains("""bind(activity, "onPause")"""))
+        assertTrue(code.contains("""bind(workspace, "onAttachedToWindow")"""))
+        assertTrue(code.contains("""bind(workspace, "onDetachedFromWindow")"""))
+        assertTrue(code.contains("pendingView !== ticket"))
+        assertTrue(code.contains("previous.ensureSensor()"))
+        assertTrue(code.contains("addOnScrollChangedListener(this)"))
+        assertTrue(code.contains("removeOnScrollChangedListener(this)"))
+        assertTrue(code.contains("sensors?.unregisterListener(this)"))
+        assertTrue(code.contains("handle.unhook()"))
+    }
+
     @Test fun orbitRestoresPositionsAtPageAnchors() {
         for (t in listOf(-1f, 0f, 1f, Float.NaN)) {
             assertEquals(LauncherIconMotion.Offset(0f, 0f, 0f), LauncherIconMotion.orbit(42f, 30f, t, 400f, 108f, 0, 24))

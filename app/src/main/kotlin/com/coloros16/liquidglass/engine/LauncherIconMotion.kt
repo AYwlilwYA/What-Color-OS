@@ -7,6 +7,65 @@ import kotlin.math.min
 import kotlin.math.sin
 
 object LauncherIconMotion {
+    // 在当前滚动位置两侧选择相邻页，系统尚未生成页锚时采用已布局页的实际间距。
+    class PageSpan {
+        var left = -1
+            private set
+        var right = -1
+            private set
+        var lo = Int.MIN_VALUE
+            private set
+        var hi = Int.MAX_VALUE
+            private set
+        var fromLayout = false
+            private set
+
+        fun locate(x: Int, count: Int, anchor: (Int) -> Int, laidOutLeft: (Int) -> Int?): Boolean {
+            left = -1
+            right = -1
+            lo = Int.MIN_VALUE
+            hi = Int.MAX_VALUE
+            fromLayout = false
+            if (count < 2) return false
+            var zeroes = true
+            for (index in 0 until count) {
+                val pos = anchor(index)
+                if (x == pos) return false
+                if (pos != 0) zeroes = false
+                include(index, pos, x)
+            }
+            if (zeroes) {
+                var start = Int.MAX_VALUE
+                for (index in 0 until count) {
+                    start = minOf(start, laidOutLeft(index) ?: continue)
+                }
+                if (start == Int.MAX_VALUE) return false
+                fromLayout = true
+                left = -1
+                right = -1
+                lo = Int.MIN_VALUE
+                hi = Int.MAX_VALUE
+                for (index in 0 until count) {
+                    val pos = (laidOutLeft(index) ?: continue) - start
+                    if (x == pos) return false
+                    include(index, pos, x)
+                }
+            }
+            return left >= 0 && right >= 0
+        }
+
+        private fun include(index: Int, pos: Int, x: Int) {
+            if (pos < x && pos > lo) {
+                lo = pos
+                left = index
+            }
+            if (pos > x && pos < hi) {
+                hi = pos
+                right = index
+            }
+        }
+    }
+
     class Shake {
         private var start = -1L
         private var last = -1L

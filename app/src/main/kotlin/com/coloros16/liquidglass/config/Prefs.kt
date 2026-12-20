@@ -38,8 +38,7 @@ object Prefs {
     const val DEFAULT_IOS_NOTIFICATION_CENTER = false
     const val KEY_QUICK_BACK = "quick_back_in_app"
     const val KEY_LAUNCHER_FOLDER_STYLE_ENABLE = "launcher_folder_style_enable"
-    const val KEY_LAUNCHER_FOLDER_SPAN_X = "launcher_folder_span_x"
-    const val KEY_LAUNCHER_FOLDER_SPAN_Y = "launcher_folder_span_y"
+    const val KEY_LAUNCHER_FOLDER_RESIZE = "launcher_folder_resize"
     const val KEY_LIST_FOLD_ENABLE = "list_fold_enable"
     const val KEY_ICON_ORBIT_ENABLE = "icon_orbit_enable"
     const val KEY_ICON_GRAVITY_ENABLE = "icon_gravity_enable"

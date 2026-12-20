@@ -1,43 +1,38 @@
 package com.coloros16.liquidglass.engine
 
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal object LauncherFolderStyle {
     const val COLUMNS = 3
     const val ROWS = 3
     const val PER_PAGE = COLUMNS * ROWS
 
-    data class Cells(val x: Int, val y: Int, val w: Int, val h: Int) {
-        val endX get() = x + w
-        val endY get() = y + h
-        fun contains(col: Int, row: Int) = col in x until endX && row in y until endY
-        fun fits(cols: Int, rows: Int) = w in 1..cols && h in 1..rows && x in 0..cols - w && y in 0..rows - h
-    }
+    // 按本次拖动的起点换算跨度，保留起点前已被占用的区域。
+    class DragAxis private constructor(
+        private val span: Int, private val baseline: Int, private val pitch: Int, private val limit: Int,
+    ) {
+        private var last = span
+        private var earlyStep = false
 
-    // 优先向右下扩展，受阻时寻找仍覆盖原区域且移动最少的连续空格。
-    fun place(
-        original: Cells, cols: Int, rows: Int, requestedX: Int, requestedY: Int,
-        blocked: (Int, Int) -> Boolean,
-    ): Cells {
-        if (!original.fits(cols, rows) || original.w == 1 && original.h == 1) return original
-        val w = requestedX.coerceIn(original.w, cols)
-        val h = requestedY.coerceIn(original.h, rows)
-        if (w == original.w && h == original.h) return original
-        var best = original
-        var distance = Int.MAX_VALUE
-        for (y in minOf(original.y, rows - h) downTo maxOf(0, original.endY - h)) {
-            candidate@ for (x in minOf(original.x, cols - w) downTo maxOf(0, original.endX - w)) {
-                val cost = abs(original.x - x) + abs(original.y - y)
-                if (cost >= distance) continue
-                for (row in y until y + h) for (col in x until x + w) {
-                    if (!original.contains(col, row) && blocked(col, row)) continue@candidate
-                }
-                best = Cells(x, y, w, h)
-                distance = cost
-                if (cost == 0) return best
+        fun target(point: Int, accepted: Int = last): Int {
+            val position = span + (point - baseline).toFloat() / pitch
+            val current = accepted.takeIf { it in 1..limit } ?: last
+            // 原生弹簧已切换时保留新尺寸，直到手指明确跨过相邻格的边界。
+            if (current != last) earlyStep = abs(current - span) == 1
+            if (abs(position - span) >= 0.5f) earlyStep = false
+            val margin = if (earlyStep) 0.84f else 0.60f
+            last = if (abs(position - current) < margin) current else position.roundToInt().coerceIn(1, limit)
+            if (last != current) earlyStep = false
+            return last
+        }
+
+        companion object {
+            fun start(count: Int, cell: Int, span: Int, baseline: Int, pitch: Int): DragAxis? {
+                if (cell !in 0 until count || span !in 1..(count - cell) || pitch <= 0 || baseline <= 0) return null
+                return DragAxis(span, baseline, pitch, count - cell)
             }
         }
-        return best
     }
 
     data class Frame(val left: Float, val top: Float, val right: Float, val bottom: Float, val radius: Float)

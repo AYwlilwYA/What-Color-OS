@@ -67,12 +67,9 @@
     <string name="quick_back_desc">从桌面或最近任务进入应用时，在动画结束前按返回，交给应用处理。已经在首页时仍可能退出应用。</string>
     <string name="folder_style_title">文件夹</string>
     <string name="folder_style_enable">连续边框与 3×3 分页</string>
-    <string name="folder_style_desc">展开时边框跟随文件夹一起放大。桌面占格仅扩展已放大的文件夹，以当前网格为限。空位不足时保留原尺寸，不改写已保存的布局。</string>
-    <string name="folder_style_size">桌面占格</string>
-    <string name="folder_style_columns">列数</string>
-    <string name="folder_style_rows">行数</string>
-    <string name="folder_style_invalid">请输入正整数</string>
-    <string name="folder_style_value">%1$d × %2$d</string>
+    <string name="folder_style_desc">打开文件夹时边框随之放大，每页显示 3 行 3 列。</string>
+    <string name="folder_resize_enable">解除文件夹大小限制</string>
+    <string name="folder_resize_desc">在桌面长按文件夹，拖动调整框即可单独改变宽高，最大可铺满当前桌面网格。</string>
     <string name="settings_func_fun_effects">趣味效果</string>
     <string name="settings_func_fun_effects_desc">列表折叠 · 滑动时从中间展开</string>
     <string name="settings_func_seedling">流体云</string>

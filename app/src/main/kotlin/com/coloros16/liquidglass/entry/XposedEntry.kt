@@ -2,6 +2,7 @@ package com.coloros16.liquidglass.entry
 
 import android.os.Build
 import com.coloros16.liquidglass.config.Prefs
+import com.coloros16.liquidglass.engine.LauncherRegistration
 import com.coloros16.liquidglass.hook.AodHandoffHook
 import com.coloros16.liquidglass.hook.AppGlassHook
 import com.coloros16.liquidglass.hook.BlurDrawHook
@@ -9,6 +10,7 @@ import com.coloros16.liquidglass.hook.DemoGlassHook
 import com.coloros16.liquidglass.hook.DesktopClockAnchorBridge
 import com.coloros16.liquidglass.hook.DesktopClockAnchorHook
 import com.coloros16.liquidglass.hook.LauncherAnimHook
+import com.coloros16.liquidglass.hook.LauncherFolderStyleHook
 import com.coloros16.liquidglass.hook.LauncherIconMotionHook
 import com.coloros16.liquidglass.hook.QuickBackHook
 import com.coloros16.liquidglass.hook.ListFoldHook
@@ -30,6 +32,7 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 
 /**
  * LibXposed 模块入口。
@@ -48,6 +51,21 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
  * - [doc/spec/110] onHotReloading / onHotReloaded：热重载两段回调（见下）
  */
 class XposedEntry : XposedModule() {
+
+    private var launcherLifecycle: LauncherLifecycle? = null
+
+    @Synchronized
+    private fun launcher(): LauncherLifecycle = launcherLifecycle ?: LauncherLifecycle(this) { loader ->
+        cacheClassLoader(PACKAGE_LAUNCHER, loader)
+        doInstall(PACKAGE_LAUNCHER, loader)
+    }.also { launcherLifecycle = it }
+
+    override fun onPackageReady(param: PackageReadyParam) {
+        if (basePackage(param.packageName) != PACKAGE_LAUNCHER) return
+        val loader = param.getClassLoader() ?: return
+        val lifecycle = launcher()
+        if (!lifecycle.mount(loader)) lifecycle.start(loader, "ready-fallback")
+    }
 
     override fun onModuleLoaded(param: io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam) {
         // 先装文件日志门控，后面的日志才按「运行日志」开关入文件
@@ -92,6 +110,13 @@ class XposedEntry : XposedModule() {
         // [doc/spec/110] 存宿主 classLoader：同 ClassLoader 复用重载时 onHotReloaded 直接取用；
         // 新 ClassLoader 场景下新类静态为空，由 resolveClassLoader 的兜底链接管。
         cacheClassLoader(pkg, classLoader)
+        if (pkg == PACKAGE_LAUNCHER) {
+            val lifecycle = launcher()
+            if (!lifecycle.mount(classLoader) && LauncherRegistration.resolve(sequenceOf(classLoader)) != null) {
+                lifecycle.start(classLoader, "loaded-fallback")
+            }
+            return
+        }
         if (pkg == PACKAGE_SYSTEMUI) {
             // 等应用初始化完成再装 hook；装载点挂失败时不锁死、不往未知时序里硬装
             val mounted = SystemUiLifecycle.install(this, classLoader) {
@@ -133,8 +158,14 @@ class XposedEntry : XposedModule() {
         } catch (t: Throwable) {
             Lg.w(TAG, "hot-reload: aod handoff shutdown failed", t)
         }
+        launcherLifecycle?.let {
+            it.close()
+            launcherLifecycle = null
+            installStep("LauncherFolderStyleHook shutdown") { LauncherFolderStyleHook.shutdownForHotReload() }
+            installStep("LauncherHook shutdown") { LauncherHook.shutdownForHotReload() }
+        }
+        installStep("QuickBack shutdown") { QuickBackHook.shutdownForHotReload() }
         try {
-            QuickBackHook.shutdownForHotReload()
             LauncherIconMotionHook.shutdownForHotReload()
         } catch (t: Throwable) {
             Lg.w(TAG, "hot-reload: icon motion shutdown failed", t)
@@ -201,7 +232,8 @@ class XposedEntry : XposedModule() {
         }
         Lg.i(TAG, "hot-reload: old hooks unhooked=$unhooked/$pkg, reinstalling into $basePkg")
         try {
-            doInstall(basePkg, cl, hotReload = true)
+            if (basePkg == PACKAGE_LAUNCHER) launcher().start(cl, "hot-reload")
+            else doInstall(basePkg, cl, hotReload = true)
         } catch (t: Throwable) {
             Lg.e(TAG, "hot-reload: reinstall threw ${t.javaClass.name}: ${t.message}", t)
         }
@@ -212,7 +244,8 @@ class XposedEntry : XposedModule() {
     private fun doInstall(packageName: String, classLoader: ClassLoader, hotReload: Boolean = false) {
         Lg.e("lg-boot", "host=$packageName pid=${android.os.Process.myPid()}")
         // 模块默认全关（Prefs.masterEnabled=false 直接跳过，零侵入）。
-        if (!Prefs.masterEnabled(this)) {
+        // 桌面的总开关已由生命周期入口读取并监听迟到同步。
+        if (packageName != PACKAGE_LAUNCHER && !Prefs.masterEnabled(this)) {
             Lg.d(TAG, "package loaded but master disabled, skip install")
             return
         }
@@ -252,22 +285,26 @@ class XposedEntry : XposedModule() {
             // >=17.3.12 禁用 anim hook，tilt 改走原生 zuyqa 参数注入路径。
             PACKAGE_LAUNCHER -> {
                 val hostVer = VersionPool.readVersion(PACKAGE_LAUNCHER)
-                val profile = VersionPool.query(PACKAGE_LAUNCHER, hostVer).profile
-                if (profile.tiltPath == TiltPath.NATIVE_ZUYQA) {
-                    Lg.i(TAG, "host version: pkg=$PACKAGE_LAUNCHER versionCode=$hostVer, branch=17.3.12+: skip LauncherAnimHook (17.x fields obfuscated), tilt=native zuyqa path")
-                    if (profile.launcherMainHook) LauncherHook.install(this, classLoader)
-                    LauncherTiltHook.installNativeZuyqa(this, classLoader)
-                } else {
-                    Lg.i(TAG, "host version: pkg=$PACKAGE_LAUNCHER versionCode=$hostVer, branch=<17.3.12 (or unknown -1): install all 3 hooks")
-                    if (profile.launcherMainHook) LauncherHook.install(this, classLoader)
-                    if (profile.launcherAnimHook) LauncherAnimHook.install(this, classLoader)
-                    LauncherTiltHook.install(this, classLoader)
+                val decision = VersionPool.query(PACKAGE_LAUNCHER, hostVer)
+                val profile = decision.profile
+                Lg.i(TAG, "host version: pkg=$PACKAGE_LAUNCHER versionCode=$hostVer profile=${profile.name} match=${decision.match}")
+                if (profile.launcherMainHook) {
+                    installStep("LauncherFolderStyleHook") { LauncherFolderStyleHook.install(this, classLoader) }
+                    installStep("LauncherHook") { LauncherHook.install(this, classLoader) }
+                }
+                if (profile.launcherAnimHook) {
+                    installStep("LauncherAnimHook") { LauncherAnimHook.install(this, classLoader) }
+                }
+                installStep("LauncherTiltHook") {
+                    if (profile.tiltPath == TiltPath.NATIVE_ZUYQA) LauncherTiltHook.installNativeZuyqa(this, classLoader)
+                    else LauncherTiltHook.install(this, classLoader)
                 }
                 if (profile.launcherMainHook) {
-                    LauncherIconMotionHook.install(this, classLoader)
+                    installStep("LauncherIconMotionHook") { LauncherIconMotionHook.install(this, classLoader) }
                     installStep("QuickBack") { QuickBackHook.install(this, classLoader) }
                 }
-                DesktopClockAnchorHook.install(this, classLoader)
+                installStep("DesktopClockAnchorHook") { DesktopClockAnchorHook.install(this, classLoader) }
+                Lg.i(TAG, "launcher-entry registration complete profile=${profile.name}")
             }
             // 第三方 App（相册/计算器/侧边栏/速览/搜索/日历/笔记/天气）：A/B 族 + COUI 弹窗 + 背板玻璃，见 AppGlassHook 头注。
             PACKAGE_GALLERY, PACKAGE_CALCULATOR, PACKAGE_SMART_SIDEBAR, PACKAGE_ASSISTANT_SCREEN,
@@ -447,6 +484,17 @@ class XposedEntry : XposedModule() {
     // 本尊，不依赖任何静态字段或线程状态（boot 类返回 null 由 firstNotNullOfOrNull 自动跳过）。
 
     private fun resolveClassLoader(pkg: String, param: HotReloadedParam): ClassLoader? {
+        if (pkg == PACKAGE_LAUNCHER) {
+            val candidates = sequence {
+                yield(runCatching { Lg.processContext()?.classLoader }.getOrNull())
+                yield(cachedClassLoader(pkg))
+                for (handle in param.oldHookHandles) {
+                    yield(runCatching { handle.executable?.declaringClass?.classLoader }.getOrNull())
+                }
+                yield(runCatching { Thread.currentThread().contextClassLoader }.getOrNull())
+            }
+            return LauncherRegistration.resolve(candidates)
+        }
         cachedClassLoader(pkg)?.let { return it }
         param.oldHookHandles.firstNotNullOfOrNull { h ->
             try {
@@ -467,7 +515,6 @@ class XposedEntry : XposedModule() {
                     "com.android.systemui.application.impl.SystemUIApplicationImpl",
                     "com.android.systemui.SystemUIApplication",
                 )
-                PACKAGE_LAUNCHER -> arrayOf("com.android.launcher3.LauncherApplication")
                 else -> emptyArray<String>()
             }
             candidates.firstNotNullOfOrNull { name ->

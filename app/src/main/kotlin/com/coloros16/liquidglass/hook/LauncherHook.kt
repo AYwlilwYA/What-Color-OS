@@ -617,9 +617,14 @@ object LauncherHook {
     private const val POWER_SAVE_STATE_CACHE_MS = 500L
     @Volatile
     private var launcherAppContext: android.content.Context? = null
+    private var powerReceiver: android.content.BroadcastReceiver? = null
+    private var wallpaperReceiver: android.content.BroadcastReceiver? = null
+    private var materialPrefsSource: android.content.SharedPreferences? = null
 
     // 主线程在应用绑定后登记一次，冷启动时允许已挂载的桌面宿主补齐上下文。
+    @Synchronized
     private fun bindLauncherContext(host: View? = null) {
+        if (api == null) return
         if (launcherAppContext != null) return
         val context = try {
             hostForName("android.app.ActivityThread")
@@ -803,6 +808,25 @@ object LauncherHook {
         return if (cl != null) Class.forName(name, true, cl) else Class.forName(name)
     }
 
+    @Synchronized
+    fun shutdownForHotReload() {
+        api = null
+        val app = launcherAppContext?.applicationContext
+        powerReceiver?.let { receiver -> runCatching { app?.unregisterReceiver(receiver) } }
+        wallpaperReceiver?.let { receiver -> runCatching { app?.unregisterReceiver(receiver) } }
+        materialPrefsListener?.let { listener ->
+            runCatching { materialPrefsSource?.unregisterOnSharedPreferenceChangeListener(listener) }
+        }
+        powerReceiver = null
+        wallpaperReceiver = null
+        materialPrefsListener = null
+        materialPrefsSource = null
+        launcherAppContext = null
+        zoomAnimRunning = false
+        mainHandler?.removeCallbacks(zoomTick)
+        Lg.i(TAG, "launcher-entry listeners detached")
+    }
+
     fun install(api: XposedInterface, classLoader: ClassLoader) {
         this.api = api
         hostClassLoader = classLoader
@@ -822,7 +846,6 @@ object LauncherHook {
         mountDrawBlurShader(api, classLoader)
         mountPreviewBackground(api, classLoader)
         mountFolderRoundImageView(api, classLoader)
-        LauncherFolderStyleHook.install(api, classLoader)
         // [doc/spec/66] 桌面 Dock 栏液态玻璃化（借壳：解开系统门控让 Dock 拿到 LayerBlurDrawable，
         // 再补映射交给现有 drawBlurShader 替换链渲染玻璃）
         mountDockGlass(api, classLoader)
@@ -4864,6 +4887,7 @@ object LauncherHook {
                 }
             }
             prefs.registerOnSharedPreferenceChangeListener(listener)
+            materialPrefsSource = prefs
             materialPrefsListener = listener
             Lg.i(TAG, "material-prefs: change listener registered")
         } catch (t: Throwable) {
@@ -5232,6 +5256,7 @@ object LauncherHook {
             } else {
                 ctx.applicationContext.registerReceiver(receiver, filter)
             }
+            powerReceiver = receiver
             Lg.i(TAG, "power-save: broadcast receiver registered (on=${isPowerSaveGlassOff()})")
         } catch (t: Throwable) {
             Lg.e(TAG, "power-save: register broadcast receiver failed", t)
@@ -5269,6 +5294,7 @@ object LauncherHook {
             } else {
                 ctx.applicationContext.registerReceiver(receiver, filter)
             }
+            wallpaperReceiver = receiver
             Lg.i(TAG, "bg-wallpaper-changed: receiver registered")
         } catch (t: Throwable) {
             Lg.e(TAG, "bg-wallpaper-changed: register receiver failed", t)

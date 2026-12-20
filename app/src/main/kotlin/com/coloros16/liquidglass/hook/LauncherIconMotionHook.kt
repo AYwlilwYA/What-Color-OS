@@ -13,11 +13,13 @@ import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.LauncherIconMotion
 import com.coloros16.liquidglass.log.Lg
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
+import java.lang.reflect.Method
 import java.util.IdentityHashMap
 import kotlin.math.abs
 
@@ -26,8 +28,11 @@ object LauncherIconMotionHook {
     private const val PREFIX = "com.android.launcher3."
     private var active: Session? = null
     @Volatile private var installed = false
+    @Volatile private var boundHost: Host? = null
+    private val unhooks = mutableListOf<() -> Unit>()
     private val main by lazy { Handler(Looper.getMainLooper()) }
     private var foreground = WeakReference<ViewGroup>(null)
+    private var pendingView = WeakReference<ViewGroup>(null)
     private var stopWatching: (() -> Unit)? = null
     private val diagnostics = HashMap<String, Long>()
     private var gravityAvailable = false
@@ -46,14 +51,13 @@ object LauncherIconMotionHook {
         val workspace = type("OplusWorkspace")
         val cell = type("CellLayout")
         val icon = type("BubbleTextView")
-        val folder = type("folder.FolderIcon")
+        val folder = runCatching { type("folder.FolderIcon") }.getOrNull()
         val normal by lazy { type("LauncherState").getField("NORMAL").get(null) }
         fun existing(): ViewGroup? {
             val cls = launcher.returnType
             val tracker = cls.getField("ACTIVITY_TRACKER").get(null) ?: return null
             val activity = tracker.javaClass.getMethod("getCreatedActivity").invoke(tracker) ?: return null
-            val view = cls.getMethod("getWorkspace").invoke(activity) as? ViewGroup
-            return view?.takeIf { workspace.isInstance(it) }
+            return workspaceOf(activity)
         }
         val current = workspace.getMethod("getCurrentPage")
         val anchor = workspace.getMethod("getScrollForPage", Integer.TYPE)
@@ -61,8 +65,56 @@ object LauncherIconMotionHook {
         val scrolling = workspace.getMethod("isPageInTransition")
         val switching = workspace.getMethod("isSwitchingState")
         private val launcher = workspace.getMethod("getLauncher")
+        private val getWorkspace = launcher.returnType.getMethod("getWorkspace")
         private val manager = launcher.returnType.getMethod("getStateManager")
         private val state = manager.returnType.getMethod("getState")
+
+        fun workspaceOf(owner: Any?): ViewGroup? {
+            val view = when {
+                workspace.isInstance(owner) -> owner
+                launcher.returnType.isInstance(owner) -> getWorkspace.invoke(owner)
+                else -> null
+            }
+            return (view as? ViewGroup)?.takeIf { workspace.isInstance(it) }
+        }
+
+        // 只查需要的签名，桌面生命周期从 Activity 的无参回调接入。
+        fun events(): List<Method> = buildList {
+            fun bind(owner: Class<*>, name: String, vararg types: String) {
+                runCatching {
+                    val args = types.map {
+                        when (it) {
+                            "int" -> Integer.TYPE
+                            "boolean" -> java.lang.Boolean.TYPE
+                            "touch" -> MotionEvent::class.java
+                            else -> type(it)
+                        }
+                    }.toTypedArray()
+                    val method = if (name == "onAttachedToWindow" || name == "onDetachedFromWindow") {
+                        owner.getMethod(name, *args).also {
+                            check(it.declaringClass == workspace || it.declaringClass.name == PREFIX + "Workspace")
+                        }
+                    } else owner.getDeclaredMethod(name, *args)
+                    add(method)
+                }.onFailure {
+                    Lg.w(TAG, "icon-motion missing ${owner.simpleName}.$name ${it.javaClass.simpleName}")
+                }
+            }
+            val activity = launcher.returnType
+            bind(activity, "onResume")
+            bind(activity, "onPause")
+            bind(activity, "finishBindingItems", "util.IntSet")
+            bind(activity, "onWindowFocusChanged", "boolean")
+            bind(workspace, "onAttachedToWindow")
+            bind(workspace, "onDetachedFromWindow")
+            bind(workspace, "onWindowFocusChanged", "boolean")
+            bind(workspace, "onPageBeginTransition")
+            bind(workspace, "onPageEndTransition")
+            bind(workspace, "onScrollChanged", "int", "int", "int", "int")
+            bind(workspace, "dispatchTouchEvent", "touch")
+            bind(workspace, "setState", "LauncherState")
+            bind(workspace, "setStateWithAnimation", "LauncherState", "states.StateAnimationConfig", "anim.PendingAnimation")
+        }
 
         fun normalState(view: ViewGroup) = state.invoke(manager.invoke(launcher.invoke(view))) === normal
 
@@ -72,11 +124,17 @@ object LauncherIconMotionHook {
 
     fun shutdownForHotReload() {
         installed = false
+        boundHost = null
+        unhooks.forEach { runCatching { it() } }
+        unhooks.clear()
         runCatching { stopWatching?.invoke() }
         stopWatching = null
         val cleanup = Runnable {
-            foreground.clear()
-            active?.close()
+            if (boundHost == null) {
+                foreground.clear()
+                pendingView.clear()
+            }
+            active?.takeIf { it.host !== boundHost }?.close()
         }
         if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run() else main.post(cleanup)
     }
@@ -85,70 +143,71 @@ object LauncherIconMotionHook {
         if (installed) return
         try {
             val host = Host(classLoader)
-            val events = setOf("onResume", "onPause", "onWindowFocusChanged", "setState", "setStateWithAnimation",
-                "onScrollChanged", "onPageBeginTransition", "onPageEndTransition", "dispatchTouchEvent")
-            val methods = host.workspace.declaredMethods.filter { method ->
-                method.name in events && !method.isBridge && !method.isSynthetic &&
-                    when (method.name) {
-                        "onScrollChanged" -> method.parameterTypes.contentEquals(Array(4) { Integer.TYPE })
-                        "dispatchTouchEvent" -> method.parameterTypes.contentEquals(arrayOf(MotionEvent::class.java))
-                        "onPageBeginTransition", "onPageEndTransition" -> method.parameterCount == 0
-                        "setState", "setStateWithAnimation" -> method.parameterTypes.firstOrNull()?.name == PREFIX + "LauncherState"
-                        else -> method.parameterCount == 1
-                    }
-            }
+            val methods = host.events()
             val mounted = mutableSetOf<String>()
             for (method in methods) {
                 val name = method.name
                 try {
-                    api.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                    if (!installed) return@intercept chain.proceed()
-                    val view = chain.getThisObject() as? ViewGroup ?: return@intercept chain.proceed()
-                    val current = active?.takeIf { it.workspace === view }
-                    if (name == "dispatchTouchEvent") {
-                        val event = chain.getArg(0) as? MotionEvent
-                        if (event?.actionMasked == MotionEvent.ACTION_DOWN && current == null) {
-                            runCatching { activate(api, host, view, source = "down") }
-                                .onFailure { trace("down") { "activate down failed=${it.javaClass.simpleName}" } }
-                        }
-                        if (event != null && current?.consume(event) == true) return@intercept true
-                        return@intercept chain.proceed()
-                    }
-                    val result = chain.proceed()
-                    try {
-                        when (name) {
-                            "onPageBeginTransition" -> activate(api, host, view, source = "page")
-                            "onScrollChanged" -> {
-                                val x = chain.getArg(0) as Int
-                                if (x != chain.getArg(2)) current?.scroll(x)
+                    val handle = api.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                        if (!installed || boundHost !== host) return@intercept chain.proceed()
+                        val owner = chain.getThisObject()
+                        if (name == "dispatchTouchEvent") {
+                            val view = owner as? ViewGroup ?: return@intercept chain.proceed()
+                            val event = chain.getArg(0) as? MotionEvent
+                            if (event?.actionMasked == MotionEvent.ACTION_DOWN && active?.workspace !== view) {
+                                runCatching { activate(api, host, view, source = "down") }
+                                    .onFailure { trace("down") { "activate down failed=${it.javaClass.simpleName}" } }
                             }
-                            "onPageEndTransition" -> current?.finishScroll()
-                            "onPause" -> leave(view)
-                            "onWindowFocusChanged" -> if (chain.getArg(0) == true) activate(api, host, view, source = name) else leave(view)
-                            "onResume" -> activate(api, host, view, source = name)
-                            else -> if (chain.getArg(0) === host.normal) activate(api, host, view, true, name) else leave(view)
+                            val session = active?.takeIf { it.workspace === view }
+                            if (event != null && session?.consume(event) == true) return@intercept true
+                            return@intercept chain.proceed()
                         }
-                    } catch (t: Throwable) {
-                        current?.close()
-                        Lg.w(TAG, "icon-motion event=$name", t)
+                        val result = chain.proceed()
+                        try {
+                            val view = host.workspaceOf(owner) ?: return@intercept result
+                            val current = active?.takeIf { it.workspace === view }
+                            when (name) {
+                                "onPageBeginTransition" -> activate(api, host, view, source = "page")
+                                "onScrollChanged" -> {
+                                    val x = chain.getArg(0) as Int
+                                    if (x != chain.getArg(2)) {
+                                        if (current == null && foreground.get() !== view) {
+                                            activate(api, host, view, source = "scroll")
+                                        }
+                                        active?.takeIf { it.workspace === view }?.scroll(x)
+                                    }
+                                }
+                                "onPageEndTransition" -> current?.finishScroll()
+                                "onPause", "onDetachedFromWindow" -> leave(view)
+                                "onWindowFocusChanged" -> if (chain.getArg(0) == true) {
+                                    bindWhenReady(api, host, view, name)
+                                } else leave(view)
+                                "onResume", "finishBindingItems", "onAttachedToWindow" ->
+                                    bindWhenReady(api, host, view, name)
+                                else -> if (chain.getArg(0) === host.normal) activate(api, host, view, true, name) else leave(view)
+                            }
+                        } catch (t: Throwable) {
+                            trace("event-$name") { "event=$name failed=${t.javaClass.simpleName}" }
+                        }
+                        result
                     }
-                    result
-                    }
+                    unhooks.add { handle.unhook() }
                     mounted.add(name)
                 } catch (failure: Throwable) {
                     Lg.w(TAG, "icon-motion skip event=$name reason=${failure.javaClass.simpleName}")
                 }
             }
-            orbitAvailable = "onScrollChanged" in mounted && "onPageEndTransition" in mounted
+            orbitAvailable = "onPageEndTransition" in mounted || "onScrollChanged" in mounted
             gravityAvailable = "dispatchTouchEvent" in mounted && "onWindowFocusChanged" in mounted
             check(orbitAvailable || gravityAvailable) { "no complete motion channel: $mounted" }
+            boundHost = host
             installed = true
             try {
                 val prefs = Prefs.read(api)
                 val watcher = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                     if (key == null || key == Prefs.KEY_MASTER || key == Prefs.KEY_ICON_ORBIT_ENABLE ||
                         key == Prefs.KEY_ICON_GRAVITY_ENABLE) main.post {
-                        if (installed) reconnect(api, host, "prefs")
+                        if (installed && boundHost === host) reconnect(api, host, "prefs")
                     }
                 }
                 prefs.registerOnSharedPreferenceChangeListener(watcher)
@@ -156,33 +215,55 @@ object LauncherIconMotionHook {
             } catch (t: Throwable) {
                 Lg.w(TAG, "icon-motion prefs listener unavailable", t)
             }
-            Lg.i(TAG, "icon-motion mounted count=${mounted.size} orbit=$orbitAvailable gravity=$gravityAvailable missing=${events - mounted}")
-            main.post { if (installed) reconnect(api, host, "install") }
+            Lg.i(TAG, "icon-motion mounted count=${unhooks.size} orbit=$orbitAvailable gravity=$gravityAvailable events=$mounted")
+            main.post { if (installed && boundHost === host) reconnect(api, host, "install") }
         } catch (t: Throwable) {
+            shutdownForHotReload()
             Lg.w(TAG, "icon-motion unavailable", t)
+        }
+    }
+
+    // 绑定完成回调可能比焦点标志早一帧，排一次主线程任务重新核验。
+    private fun bindWhenReady(api: XposedInterface, host: Host, view: ViewGroup, source: String) {
+        if (view.isAttachedToWindow && view.hasWindowFocus() && view.isShown && host.normalState(view)) {
+            pendingView.clear()
+            activate(api, host, view, source = source)
+            return
+        }
+        if (pendingView.get() === view) return
+        val ticket = WeakReference(view)
+        pendingView = ticket
+        main.post {
+            if (!installed || boundHost !== host || pendingView !== ticket) return@post
+            val target = ticket.get() ?: return@post
+            ticket.clear()
+            runCatching { activate(api, host, target, source = "$source-post") }
+                .onFailure { trace("late") { "late bind failed=${it.javaClass.simpleName}" } }
         }
     }
 
     private fun reconnect(api: XposedInterface, host: Host, source: String) {
         try {
-            val view = foreground.get()?.takeIf { it.isAttachedToWindow } ?: host.existing()
+            val view = runCatching { host.existing() }.getOrNull()?.takeIf { it.isAttachedToWindow }
+                ?: foreground.get()?.takeIf { it.isAttachedToWindow }
             if (view == null) {
                 trace("wait") { "waiting workspace source=$source" }
                 return
             }
-            activate(api, host, view, source = source)
+            bindWhenReady(api, host, view, source)
         } catch (failure: Throwable) {
             Lg.w(TAG, "icon-motion reconnect $source failed", failure)
         }
     }
 
     private fun leave(view: ViewGroup) {
+        if (pendingView.get() === view) pendingView.clear()
         if (foreground.get() === view) foreground.clear()
         active?.takeIf { it.workspace === view }?.close()
     }
 
     private fun activate(api: XposedInterface, host: Host, view: ViewGroup, entering: Boolean = false, source: String) {
-        if (!installed || !view.isAttachedToWindow || !view.hasWindowFocus()) {
+        if (!installed || boundHost !== host || !view.isAttachedToWindow || !view.hasWindowFocus()) {
             trace("detached") { "wait source=$source attached=${view.isAttachedToWindow} focus=${view.hasWindowFocus()}" }
             leave(view)
             return
@@ -201,7 +282,11 @@ object LauncherIconMotionHook {
             "config source=$source master=$master orbit=$orbit gravity=$gravity pages=${view.childCount} shown=${view.isShown}"
         }
         val previous = active
-        if (previous != null && previous.workspace === view && previous.orbit == orbit && previous.gravity == gravity) return
+        if (previous != null && previous.host === host && previous.workspace === view &&
+            previous.orbit == orbit && previous.gravity == gravity) {
+            previous.ensureSensor()
+            return
+        }
         previous?.close()
         if (!orbit && !gravity) return
         val session = Session(view, host, orbit, gravity)
@@ -249,9 +334,14 @@ object LauncherIconMotionHook {
 
     private class Session(
         val workspace: ViewGroup, val host: Host, val orbit: Boolean, val gravity: Boolean,
-    ) : SensorEventListener, View.OnAttachStateChangeListener, Runnable {
+    ) : SensorEventListener, View.OnAttachStateChangeListener, ViewTreeObserver.OnScrollChangedListener, Runnable {
         private val poses = IdentityHashMap<View, Pose>()
         private val clipping = IdentityHashMap<ViewGroup, Pair<Boolean, Boolean>>()
+        private val span = LauncherIconMotion.PageSpan()
+        private val anchor: (Int) -> Int = { host.anchor.invoke(workspace, it) as Int }
+        private val laidOutLeft: (Int) -> Int? = { index ->
+            workspace.getChildAt(index)?.takeIf { it.isLaidOut && it.width > 0 && it.visibility != View.GONE }?.left
+        }
 
         // 翻页时允许两页的图标跨越页界。
         private fun allowOverlap(group: ViewGroup) {
@@ -269,6 +359,8 @@ object LauncherIconMotionHook {
         private val falling = ArrayList<Pose>()
         private val shake = LauncherIconMotion.Shake()
         private var sensors: SensorManager? = null
+        private var observer: ViewTreeObserver? = null
+        private var observedX = workspace.scrollX
         private var world: LauncherIconMotion.Gravity? = null
         private var frameQueued = false
         private var lastFrame = 0L
@@ -281,7 +373,16 @@ object LauncherIconMotionHook {
 
         fun start() {
             workspace.addOnAttachStateChangeListener(this)
-            if (!gravity) return
+            if (orbit) {
+                observer = workspace.viewTreeObserver.also { it.addOnScrollChangedListener(this) }
+                runCatching { if (host.scrolling.invoke(workspace) == true) scroll(observedX) }
+                    .onFailure { trace("resume-page") { "resume page failed=${it.javaClass.simpleName}" } }
+            }
+            ensureSensor()
+        }
+
+        fun ensureSensor() {
+            if (!gravity || sensors != null) return
             runCatching {
                 val manager = workspace.context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
                 val sensor = manager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -293,6 +394,8 @@ object LauncherIconMotionHook {
 
         fun close() {
             if (active === this) active = null
+            observer?.takeIf { it.isAlive }?.removeOnScrollChangedListener(this)
+            observer = null
             sensors?.unregisterListener(this)
             sensors = null
             workspace.removeOnAttachStateChangeListener(this)
@@ -301,6 +404,14 @@ object LauncherIconMotionHook {
 
         override fun onViewAttachedToWindow(v: View) = Unit
         override fun onViewDetachedFromWindow(v: View) = leave(workspace)
+
+        override fun onScrollChanged() {
+            if (active !== this || workspace.scrollX == observedX) return
+            runCatching { scroll(workspace.scrollX) }.onFailure {
+                restore()
+                trace("scroll-tree") { "tree scroll failed=${it.javaClass.simpleName}" }
+            }
+        }
 
         fun restore() {
             workspace.removeCallbacks(this)
@@ -338,7 +449,7 @@ object LauncherIconMotionHook {
             for (i in 0 until group.childCount) {
                 val v = group.getChildAt(i) ?: continue
                 if (v.visibility == View.VISIBLE && v.width > 0 && v.height > 0 &&
-                    (host.icon.isInstance(v) || host.folder.isInstance(v))) block(v)
+                    (host.icon.isInstance(v) || host.folder?.isInstance(v) == true)) block(v)
             }
         }
 
@@ -347,6 +458,7 @@ object LauncherIconMotionHook {
         }
 
         fun scroll(x: Int) {
+            observedX = x
             if (world != null) restore()
             if (!orbit) return
             if (!host.onDesktop(workspace)) {
@@ -354,24 +466,14 @@ object LauncherIconMotionHook {
                 if (poses.isNotEmpty() || clipping.isNotEmpty()) restore()
                 return
             }
-            var left = -1
-            var right = -1
-            var lo = Int.MIN_VALUE
-            var hi = Int.MAX_VALUE
-            for (i in 0 until workspace.childCount) {
-                val pos = host.anchor.invoke(workspace, i) as Int
-                if (pos == x) {
-                    restore()
-                    return
-                }
-                if (pos < x && pos > lo) { lo = pos; left = i }
-                if (pos > x && pos < hi) { hi = pos; right = i }
-            }
-            if (left < 0 || right < 0) {
-                trace("anchor") { "orbit outside x=$x pages=${workspace.childCount} anchors=$lo/$hi" }
+            if (!span.locate(x, workspace.childCount, anchor, laidOutLeft)) {
                 restore()
                 return
             }
+            val left = span.left
+            val right = span.right
+            val lo = span.lo
+            val hi = span.hi
             val t = (x - lo).toFloat() / (hi - lo)
             turnFrame++
             val outgoing = container(left)
@@ -380,7 +482,7 @@ object LauncherIconMotionHook {
             if (outgoing != null) forIcons(outgoing) { count++ }
             val startRight = count
             if (incoming != null) forIcons(incoming) { count++ }
-            trace("orbit") { "orbit x=$x anchors=$lo/$hi icons=$startRight/${count - startRight} pages=${workspace.childCount}" }
+            trace("orbit") { "orbit x=$x anchors=$lo/$hi icons=$startRight/${count - startRight} pages=${workspace.childCount} fromLayout=${span.fromLayout}" }
             val stride = (hi - lo).toFloat()
             if (outgoing != null) turn(outgoing, -t, stride, startRight)
             if (incoming != null) turn(incoming, 1f - t, stride, count - startRight)

@@ -1109,7 +1109,7 @@ class SettingsActivity : AppCompatActivity() {
         FuncSub(R.string.settings_edit_toolbar_glass, "deskedit", "整理 完成"),
         FuncSub(R.string.settings_edit_toolbtn_glass, "deskedit", "工具条"),
         FuncSub(R.string.quick_back_title, "cat/misc", "返回 上一级 退出 最近任务 动画"),
-        FuncSub(R.string.folder_style_title, "launcher", "文件夹 大小 占格 边框 分页"),
+        FuncSub(R.string.folder_style_title, "launcher", "文件夹 大小 限制 自由调整 拖动 缩放 边框 分页"),
         FuncSub(R.string.motion_list_fold, "cat/fun-effects", "滑动列表 折叠 展开 作用域"),
         FuncSub(R.string.motion_icon_orbit, "launcher", "图标 翻页 旋转 聚散"),
         FuncSub(R.string.motion_icon_gravity, "launcher", "图标 重力 物理 摇晃"),
@@ -4101,64 +4101,11 @@ class SettingsActivity : AppCompatActivity() {
         )
     }
 
-    // 同一次保存提交列数与行数。
-    private fun bindFolderSize(view: View) {
-        val value = view.findViewById<TextView>(R.id.folderSizeValue)
-        val prefs = Prefs.read(this)
-        var x = Prefs.readIntCompat(prefs, Prefs.KEY_LAUNCHER_FOLDER_SPAN_X, 4).coerceAtLeast(1)
-        var y = Prefs.readIntCompat(prefs, Prefs.KEY_LAUNCHER_FOLDER_SPAN_Y, 3).coerceAtLeast(1)
-        fun render() { value.text = getString(R.string.folder_style_value, x, y) }
-        render()
-        view.findViewById<View>(R.id.rowFolderSize).setOnClickListener {
-            val box = LinearLayout(this).apply {
-                val inset = (resources.displayMetrics.density * 22).toInt()
-                setPadding(inset, 0, inset, 0)
-                orientation = LinearLayout.HORIZONTAL
-            }
-            fun field(label: Int, initial: Int) = EditText(this).apply {
-                setHint(label)
-                contentDescription = getString(label)
-                inputType = android.text.InputType.TYPE_CLASS_NUMBER
-                setText(initial.toString())
-                setSelectAllOnFocus(true)
-                box.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
-            }
-            val columns = field(R.string.folder_style_columns, x)
-            box.addView(TextView(this).apply { text = " × " })
-            val rows = field(R.string.folder_style_rows, y)
-            val dialog = MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.folder_style_size)
-                .setView(box)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, null)
-                .show()
-            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-                fun positive(input: EditText): Int? {
-                    val n = input.text.toString().toIntOrNull()?.takeIf { it > 0 }
-                    if (n == null) input.error = getString(R.string.folder_style_invalid)
-                    return n
-                }
-                val w = positive(columns)
-                val h = positive(rows)
-                if (w != null && h != null) {
-                    putConfig(Prefs.KEY_LAUNCHER_FOLDER_SPAN_X) {
-                        it.putInt(Prefs.KEY_LAUNCHER_FOLDER_SPAN_X, w)
-                            .putInt(Prefs.KEY_LAUNCHER_FOLDER_SPAN_Y, h).apply()
-                    }
-                    x = w
-                    y = h
-                    render()
-                    dialog.dismiss()
-                }
-            }
-        }
-    }
-
     private fun bindLauncherPage(view: View) {
         bindAnim(view)
         bindAnimTiltControls(view)
         bindGlassSwitch(view, R.id.switchFolderStyle, Prefs.KEY_LAUNCHER_FOLDER_STYLE_ENABLE, false)
-        bindFolderSize(view)
+        bindGlassSwitch(view, R.id.switchFolderResize, Prefs.KEY_LAUNCHER_FOLDER_RESIZE, false)
         bindGlassSwitch(view, R.id.switchIconOrbit, Prefs.KEY_ICON_ORBIT_ENABLE, false)
         bindGlassSwitch(view, R.id.switchIconGravity, Prefs.KEY_ICON_GRAVITY_ENABLE, false)
     }

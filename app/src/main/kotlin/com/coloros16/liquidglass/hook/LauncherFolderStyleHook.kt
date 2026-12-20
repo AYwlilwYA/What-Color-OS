@@ -8,7 +8,6 @@ import android.graphics.Canvas
 import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
@@ -19,7 +18,6 @@ import android.view.ViewTreeObserver
 import android.view.animation.LinearInterpolator
 import com.coloros16.liquidglass.config.Prefs
 import com.coloros16.liquidglass.engine.LauncherFolderStyle
-import com.coloros16.liquidglass.engine.LauncherFolderStyle.Cells
 import com.coloros16.liquidglass.engine.LauncherFolderStyle.Frame
 import com.coloros16.liquidglass.log.Lg
 import io.github.libxposed.api.XposedInterface
@@ -30,15 +28,14 @@ internal object LauncherFolderStyleHook {
     private const val TAG = "LiquidGlass"
     private const val DESKTOP = -100
     private val main by lazy { Handler(Looper.getMainLooper()) }
-    private val pages = WeakHashMap<ViewGroup, Boolean>()
     private val settingsKeys = setOf(Prefs.KEY_MASTER, Prefs.KEY_LAUNCHER_FOLDER_STYLE_ENABLE,
-        Prefs.KEY_LAUNCHER_FOLDER_SPAN_X, Prefs.KEY_LAUNCHER_FOLDER_SPAN_Y)
+        Prefs.KEY_LAUNCHER_FOLDER_RESIZE)
     private val times = HashMap<String, Long>()
     private var watching: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    private var source: SharedPreferences? = null
     private var installed = false
     private var enabled = false
-    private var spanX = 4
-    private var spanY = 3
+    private var resizeEnabled = false
 
     private inline fun trace(key: String, text: () -> String) {
         val now = SystemClock.uptimeMillis()
@@ -50,28 +47,42 @@ internal object LauncherFolderStyleHook {
     private class Symbols(private val loader: ClassLoader) {
         fun type(name: String) = Class.forName("com.android.launcher3." + name, false, loader)
         val folder = type("folder.Folder")
-        val folderIcon = type("folder.FolderIcon")
-        val icon = folder.getMethod("getFolderIcon")
+        val folderIcon by lazy { type("folder.FolderIcon") }
+        val icon by lazy { folder.getMethod("getFolderIcon") }
         val info = folder.getMethod("getInfo")
         val container = type("model.data.ItemInfo").getField("container")
-        val background = folderIcon.getMethod("getPreviewBackground")
-        val preview = type("folder.OplusPreviewBackground").getField("mBgView")
+        val background by lazy { folderIcon.getMethod("getPreviewBackground") }
+        val preview by lazy { type("folder.OplusPreviewBackground").getField("mBgView") }
         val cell = type("CellLayout")
-        val page = type("ShortcutAndWidgetContainer")
-        val workspace = type("Workspace")
         val countX = cell.getMethod("getCountX")
         val countY = cell.getMethod("getCountY")
         fun desktop(item: Any?) = item != null && container.declaringClass.isInstance(item) && container.getInt(item) == DESKTOP
         fun backgroundView(view: View): View? = background.invoke(view)?.let { preview.get(it) as? View }
     }
 
+    fun refresh(prefs: SharedPreferences) {
+        if (installed) configure(prefs)
+    }
+
     private fun configure(prefs: SharedPreferences) {
-        enabled = prefs.getBoolean(Prefs.KEY_MASTER, false) && prefs.getBoolean(Prefs.KEY_LAUNCHER_FOLDER_STYLE_ENABLE, false)
-        spanX = prefs.getInt(Prefs.KEY_LAUNCHER_FOLDER_SPAN_X, 4)
-        spanY = prefs.getInt(Prefs.KEY_LAUNCHER_FOLDER_SPAN_Y, 3)
+        val master = prefs.getBoolean(Prefs.KEY_MASTER, false)
+        val style = master && prefs.getBoolean(Prefs.KEY_LAUNCHER_FOLDER_STYLE_ENABLE, false)
+        val resize = master && prefs.getBoolean(Prefs.KEY_LAUNCHER_FOLDER_RESIZE, false)
+        if (installed && enabled == style && resizeEnabled == resize) return
+        enabled = style
+        resizeEnabled = resize
         if (!enabled) dismiss()
-        pages.keys.toList().forEach { if (it.isAttachedToWindow) it.requestLayout() }
-        Lg.i(TAG, "launcher-folder enabled=$enabled span=${spanX}x$spanY")
+        Lg.i(TAG, "launcher-folder style=$enabled resize=$resizeEnabled")
+    }
+
+    fun shutdownForHotReload() {
+        watching?.let { source?.unregisterOnSharedPreferenceChangeListener(it) }
+        source = null
+        watching = null
+        installed = false
+        enabled = false
+        resizeEnabled = false
+        main.post { dismiss() }
     }
 
     fun install(api: XposedInterface, loader: ClassLoader) {
@@ -79,7 +90,6 @@ internal object LauncherFolderStyleHook {
         try {
             val pkg = VersionPool.PKG_LAUNCHER
             if (!VersionPool.query(pkg, VersionPool.readVersion(pkg)).profile.launcherMainHook) return
-            val host = Symbols(loader)
             val prefs = Prefs.read(api)
             configure(prefs)
             installed = true
@@ -92,14 +102,17 @@ internal object LauncherFolderStyleHook {
                     Lg.w(TAG, "launcher-folder skip $name", t)
                 }
             }
-            mount("workspace") { Workspace(host).mount(api) }
+            mount("resize") { LauncherFolderResizeHook.install(api, loader) { resizeEnabled } }
+            val host by lazy { Symbols(loader) }
             mount("paging") { Paging(host).mount(api) }
             mount("transition") { mountTransition(api, host) }
             val observer = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                 if (key == null || key in settingsKeys) main.post {
+                    if (source !== prefs) return@post
                     runCatching { configure(prefs) }.onFailure { Lg.w(TAG, "launcher-folder prefs", it) }
                 }
             }
+            source = prefs
             watching = observer
             prefs.registerOnSharedPreferenceChangeListener(observer)
         } catch (t: Throwable) {
@@ -150,7 +163,7 @@ internal object LauncherFolderStyleHook {
                     trace("paging") { "grid=3x3 capacity=${LauncherFolderStyle.PER_PAGE}" }
                 } else if (original != null) {
                     val current = organizer.get(view)
-                    restore(current, original)
+                    restore(current ?: return@after, original)
                     native.remove(current)
                     gridX.setInt(view, original[0])
                     gridY.setInt(view, original[1])
@@ -318,86 +331,5 @@ internal object LauncherFolderStyleHook {
         override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
         @Deprecated("Android")
         override fun getOpacity() = PixelFormat.TRANSLUCENT
-    }
-
-    private class Workspace(val host: Symbols) {
-        private val lp = host.type("celllayout.CellLayoutLayoutParams")
-        private val x = lp.getField("cellX")
-        private val y = lp.getField("cellY")
-        private val w = lp.getField("cellHSpan")
-        private val h = lp.getField("cellVSpan")
-        private val dragging = host.cell.getDeclaredField("mDragging").apply { isAccessible = true }
-        private val dirty = host.cell.getMethod("isItemPlacementDirty")
-        private val idle = host.cell.getMethod("isReorderAnimatorsEmpty")
-        private val big = host.folderIcon.getMethod("isBigFolderIcon")
-        private val resizing = host.folderIcon.getMethod("isResizeAnimating")
-        private val vacant = host.cell.getMethod("isRegionVacant", Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE)
-        private val rect = host.cell.getMethod("cellToRect", Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE, Rect::class.java)
-        private val children = host.cell.getMethod("getShortcutsAndWidgets")
-
-        fun mount(api: XposedInterface) {
-            after(api, host.page.getDeclaredMethod("onLayout", java.lang.Boolean.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE)) { obj, _, _ ->
-                val page = obj as ViewGroup
-                val cell = page.parent as? ViewGroup ?: return@after
-                if (!host.cell.isInstance(cell) || !host.workspace.isInstance(cell.parent)) return@after
-                pages[page] = true
-                if (enabled && !dragging.getBoolean(cell) && dirty.invoke(cell) == false && idle.invoke(cell) == true) layout(page, cell)
-            }
-            for (method in host.cell.declaredMethods.filter { it.name == "onDragEnterLocal" || it.name == "onDragExitLocal" }) {
-                after(api, method) { cell, _, _ ->
-                    if (enabled && host.workspace.isInstance((cell as View).parent)) (children.invoke(cell) as? View)?.requestLayout()
-                }
-            }
-        }
-
-        private fun box(cell: View, area: Cells) = Rect().also { rect.invoke(cell, area.x, area.y, area.w, area.h, it) }
-
-        private fun layout(page: ViewGroup, cell: ViewGroup) {
-            val cols = host.countX.invoke(cell) as Int
-            val rows = host.countY.invoke(cell) as Int
-            if (cols !in 1..32 || rows !in 1..32) return
-            val used = ArrayList<Cells>()
-            val targets = ArrayList<Pair<View, Cells>>()
-            for (i in 0 until page.childCount) {
-                val child = page.getChildAt(i)
-                val p = child.layoutParams
-                if (!lp.isInstance(p)) return
-                val area = Cells(x.getInt(p), y.getInt(p), w.getInt(p), h.getInt(p))
-                if (!area.fits(cols, rows)) return
-                used.add(area)
-                if (area.w == 1 && area.h == 1 || !host.folderIcon.isInstance(child) || child.visibility != View.VISIBLE) continue
-                if (host.desktop(child.tag) && big.invoke(child) == true && resizing.invoke(child) == false) targets.add(child to area)
-            }
-            for ((child, original) in targets) {
-                val bg = host.backgroundView(child) ?: continue
-                if (bg.parent !== child || bg.width <= 0 || bg.height <= 0) continue
-                val area = LauncherFolderStyle.place(original, cols, rows, spanX, spanY) { col, row ->
-                    used.any { it.contains(col, row) } || vacant.invoke(cell, col, row, 1, 1) != true
-                }
-                if (area == original) {
-                    trace("blocked") { "keep native=${original.w}x${original.h} grid=${cols}x$rows" }
-                    continue
-                }
-                val old = box(cell, original)
-                val next = box(cell, area)
-                val dw = next.width() - old.width()
-                val dh = next.height() - old.height()
-                val dx = if (page.layoutDirection == View.LAYOUT_DIRECTION_RTL) old.right - next.right else next.left - old.left
-                val dy = next.top - old.top
-                val left = child.left + dx
-                val top = child.top + dy
-                val right = child.right + dx + dw
-                val bottom = child.bottom + dy + dh
-                if (dw < 0 || dh < 0 || left < 0 || top < 0 || right > page.width || bottom > page.height) continue
-                val marginX = bg.left
-                val marginY = bg.top
-                val bgRight = bg.right + dw
-                val bgBottom = bg.bottom + dh
-                child.layout(left, top, right, bottom)
-                bg.layout(marginX, marginY, bgRight, bgBottom)
-                used.add(area)
-                trace("span") { "span=${area.w}x${area.h} grid=${cols}x$rows size=${child.width}x${child.height}" }
-            }
-        }
     }
 }
